@@ -176,9 +176,18 @@ def one_plus_z_from_codes(
         (codes == V_KIND_KMS) | (codes == V_KIND_REDSHIFT) | (codes == V_KIND_BETA)
     )
     codes = torch.where(recognized, codes, default_code)
-    from_kms = one_plus_z_from_velocity_kms(value, relativistic=relativistic)
-    from_redshift = one_plus_z_from_redshift(value)
-    from_beta = one_plus_z_from_beta(value, relativistic=relativistic)
+    # Every branch is evaluated on every row, so each one only sees the rows of
+    # its own kind: a 30 km/s label must not be validated as beta = 30.
+    is_beta = codes == V_KIND_BETA
+    beta = torch.where(is_beta, value, torch.zeros_like(value))
+    from_kms = one_plus_z_from_velocity_kms(
+        torch.where(codes == V_KIND_KMS, value, torch.zeros_like(value)),
+        relativistic=relativistic,
+    )
+    from_redshift = one_plus_z_from_redshift(
+        torch.where(codes == V_KIND_REDSHIFT, value, torch.zeros_like(value))
+    )
+    from_beta = one_plus_z_from_beta(beta, relativistic=relativistic)
     return torch.where(
         codes == V_KIND_REDSHIFT,
         from_redshift,

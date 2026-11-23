@@ -1,20 +1,20 @@
 #pragma once
 
-#include "torchsky/native.h"
+#include "torchsky_torch.h"
 
 namespace torchsky {
 
-native::Tensor sphere_planar_point_in_polygon_cpu(
-    const native::Tensor& points_xy,
-    const native::Tensor& polygon_xy,
+torch::Tensor sphere_planar_point_in_polygon_cpu(
+    const torch::Tensor& points_xy,
+    const torch::Tensor& polygon_xy,
     double eps
 );
 
-native::Tensor sphere_arc_intersections_matrix_cpu(
-    const native::Tensor& a0,
-    const native::Tensor& a1,
-    const native::Tensor& b0,
-    const native::Tensor& b1,
+torch::Tensor sphere_arc_intersections_matrix_cpu(
+    const torch::Tensor& a0,
+    const torch::Tensor& a1,
+    const torch::Tensor& b0,
+    const torch::Tensor& b1,
     double tol_rad
 );
 

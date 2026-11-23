@@ -333,16 +333,10 @@ def _angular_distance_arcsec(
         + torch.cos(dec) * torch.cos(reference_dec) * torch.sin(delta_ra / 2).square()
     )
     # atan2 form: finite gradients at coincident points (asin(sqrt(.)) is not).
-    # sqrt(h) has an infinite derivative at h = 0, and 0 * inf is NaN on
-    # PyTorch < 2.14, so coincident points take the (sub)gradient 0 explicitly.
     haversine = haversine.clamp(0.0, 1.0)
-    positive = haversine > 0.0
-    root = torch.where(
-        positive,
-        torch.sqrt(torch.where(positive, haversine, torch.ones_like(haversine))),
-        torch.zeros_like(haversine),
+    angle = 2.0 * torch.atan2(
+        torch.sqrt(haversine), torch.sqrt((1.0 - haversine).clamp_min(0.0))
     )
-    angle = 2.0 * torch.atan2(root, torch.sqrt((1.0 - haversine).clamp_min(0.0)))
     return angle * (180.0 / math.pi) * 3600.0
 
 
@@ -1148,22 +1142,6 @@ def plan_ifu_cube_response(
     )
 
 
-def _plane_contributor_counts(plan: IndexedResponsePlan) -> Tensor:
-    """Number of distinct exposures with a response entry in each spectral plane."""
-    depth = int(plan.target.shape[0])
-    plane_size = max(int(plan.target.numel) // max(depth, 1), 1)
-    counts = torch.zeros(depth, dtype=torch.int64)
-    contributors = plan.contributor_ids
-    if contributors is None or contributors.numel() == 0:
-        return counts
-    planes = (plan.target_indices // plane_size).to(device="cpu")
-    exposures = contributors.to(device="cpu")
-    stride = int(exposures.max()) + 1
-    pairs = torch.unique(planes * stride + exposures)
-    counts.index_add_(0, pairs // stride, torch.ones_like(pairs))
-    return counts
-
-
 def build_ifu_cube(
     observations: Sequence[IFUObservation],
     target: CubeTarget,
@@ -1193,7 +1171,8 @@ def build_ifu_cube(
             torch.zeros_like(total_variance),
         )
     band_metadata = target.band_metadata
-    band_metadata.observation_count.copy_(_plane_contributor_counts(response.plan))
+    observation_count = products.nexp.any(dim=(-2, -1)).to(torch.int64)
+    band_metadata.observation_count.copy_(observation_count.cpu())
     band_metadata.spectral_weight_sum.copy_(
         response.weight.sum(dim=(-2, -1)).cpu().to(torch.float64)
     )

@@ -14,7 +14,7 @@ from __future__ import annotations
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-__version__ = "0.6.0"
+__version__ = "0.5.0"
 
 _NAMESPACES: dict[str, str] = {
     "wcs": "torchsky.wcs",
@@ -23,6 +23,8 @@ _NAMESPACES: dict[str, str] = {
     "spectrophotometry": "torchsky.spectrophotometry",
     "redshift": "torchsky.redshift",
     "log_lambda": "torchsky.log_lambda",
+    "spectral_operator": "torchsky.spectral_operator",
+    "redshift_scan": "torchsky.redshift_scan",
     "extinction": "torchsky.extinction",
     "cosmology": "torchsky.cosmology",
     "map": "torchsky.map",
@@ -44,6 +46,8 @@ __all__ = (
     "spectrophotometry",
     "redshift",
     "log_lambda",
+    "spectral_operator",
+    "redshift_scan",
     "extinction",
     "cosmology",
     "map",
@@ -91,8 +95,10 @@ if TYPE_CHECKING:
         map as map,
         quality as quality,
         redshift as redshift,
+        redshift_scan as redshift_scan,
         scene as scene,
         spectral as spectral,
+        spectral_operator as spectral_operator,
         spectrophotometry as spectrophotometry,
         sphere as sphere,
         transforms as transforms,

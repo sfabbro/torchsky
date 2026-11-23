@@ -15,8 +15,6 @@ import torch
 from torch import Tensor
 from typing import Tuple
 
-from ._math import _hypot
-
 D2R = 0.017453292519943295
 R2D = 57.29577951308232
 _INV_SQRT2 = 0.7071067811865476
@@ -301,9 +299,7 @@ def _xy_to_face(x: Tensor, y: Tensor) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
 
 
 def _lmn_to_native(lx: Tensor, m: Tensor, n: Tensor) -> Tuple[Tensor, Tensor]:
-    # atan2 keeps theta accurate next to the poles (|n| -> 1), where asin(n)
-    # loses half the digits (2e-3 deg in float32).
-    theta = torch.atan2(n, _hypot(lx, m)) * R2D
+    theta = torch.asin(torch.clamp(n, -1.0, 1.0)) * R2D
     pole = (lx == 0.0) & (m == 0.0)
     phi = torch.where(pole, torch.zeros_like(lx), torch.atan2(m, lx) * R2D)
     return phi, theta
@@ -484,7 +480,15 @@ def _csc_inverse_poly(xf: Tensor, yf: Tensor) -> Tensor:
     return _madd(xf_f, xf_f * one_minus_xx, chi)
 
 
+def _csc_cpp_pair(fn_name: str, a: Tensor, b: Tensor) -> Tuple[Tensor, Tensor] | None:
+    del fn_name, a, b
+    return None
+
+
 def _csc_s2x(phi: Tensor, theta: Tensor) -> Tuple[Tensor, Tensor]:
+    cpp_out = _csc_cpp_pair("wcs_csc_s2x", phi, theta)
+    if cpp_out is not None:
+        return cpp_out
     lx, m, n = _direction_cosines(phi, theta)
     face, chi, psi, _ = _face_from_lmn(lx, m, n)
     xf = torch.clamp(_csc_forward_poly(chi, psi), -1.0, 1.0)
@@ -495,6 +499,9 @@ def _csc_s2x(phi: Tensor, theta: Tensor) -> Tuple[Tensor, Tensor]:
 
 
 def _csc_x2s(xi: Tensor, eta: Tensor) -> Tuple[Tensor, Tensor]:
+    cpp_out = _csc_cpp_pair("wcs_csc_x2s", xi, eta)
+    if cpp_out is not None:
+        return cpp_out
     face, xf, yf, valid = _xy_to_face_f32(xi, eta)
     chi = _csc_inverse_poly(xf, yf)
     psi = _csc_inverse_poly(yf, xf)
@@ -598,10 +605,7 @@ def _qsc_s2x(phi: Tensor, theta: Tensor) -> Tuple[Tensor, Tensor]:
             ),
         ),
     )
-    # 1 - zeta = (xi^2 + eta^2) / (1 + zeta) for unit direction cosines: no
-    # cancellation next to the face centre (zeta -> 1), where 1 - zeta lost
-    # most float32 digits (WCSLIB switches to a small-angle form there).
-    zeco = (xi * xi + eta * eta) / (1.0 + zeta)
+    zeco = 1.0 - zeta
     origin = (xi == 0.0) & (eta == 0.0)
     direct = xi.abs() >= eta.abs()
 
@@ -653,13 +657,11 @@ def _qsc_x2s(xi: Tensor, eta: Tensor) -> Tuple[Tensor, Tensor]:
         cw = torch.cos(w)
         o = sw / (cw - _INV_SQRT2)
         t = 1.0 + o * o
-        # 1 - zeta directly (t >= 1, so no cancellation): recovering it as
-        # 1 - zeta lost the float32 digits next to the face centre.
-        zc = u * u * (1.0 - 1.0 / torch.sqrt(1.0 + t))
-        return o, t, zc
+        z = 1.0 - u * u * (1.0 - 1.0 / torch.sqrt(1.0 + t))
+        return o, t, z
 
-    omega_d, tau_d, zeco_d = _omega_tau_zeta(xf, yf)
-    omega_i, tau_i, zeco_i = _omega_tau_zeta(yf, xf)
+    omega_d, tau_d, zeta_d = _omega_tau_zeta(xf, yf)
+    omega_i, tau_i, zeta_i = _omega_tau_zeta(yf, xf)
     zero = (xf == 0.0) & (yf == 0.0)
     omega = torch.where(
         zero,
@@ -679,17 +681,17 @@ def _qsc_x2s(xi: Tensor, eta: Tensor) -> Tuple[Tensor, Tensor]:
             torch.where((~direct) & (yf != 0.0), tau_i, torch.ones_like(xf)),
         ),
     )
-    zeco = torch.where(
+    zeta = torch.where(
         zero,
-        torch.zeros_like(xf),
+        torch.ones_like(xf),
         torch.where(
             direct & (xf != 0.0),
-            zeco_d,
-            torch.where((~direct) & (yf != 0.0), zeco_i, torch.zeros_like(xf)),
+            zeta_d,
+            torch.where((~direct) & (yf != 0.0), zeta_i, torch.ones_like(xf)),
         ),
     )
-    zeco = torch.clamp(zeco, 0.0, 2.0)
-    zeta = 1.0 - zeco
+    zeta = torch.clamp(zeta, -1.0, 1.0)
+    zeco = 1.0 - zeta
     w = torch.sqrt(torch.clamp(zeco * (2.0 - zeco) / tau, min=0.0))
 
     # Reconstruct (lx, m, n) per face — matches fitsy/WCSLIB qscx2s.

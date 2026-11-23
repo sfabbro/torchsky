@@ -112,21 +112,6 @@ def resolve_device(
     return first
 
 
-def resolve_module_device(module: object, *fallback: object) -> torch.device:
-    """Device of ``module``'s parameters and buffers, else of ``fallback``.
-
-    A model with no tensors (an analytic or fixed field) carries no placement,
-    so the device follows the other inputs (for example the observation) under
-    :func:`resolve_device`; only when those carry no tensor either does
-    :func:`default_compute_device` apply.
-    """
-    found: list[torch.device] = []
-    _collect_devices(module, found)
-    if found:
-        return resolve_device(None, module)
-    return resolve_device(None, *fallback)
-
-
 def require_float64(device: torch.device | str | None, *, what: str) -> None:
     """Raise early when a float64-only path is asked to run on MPS.
 
@@ -218,9 +203,7 @@ def _as_tensor(
     """
     if isinstance(data, torch.Tensor):
         return _to(data, device=device, dtype=dtype)
-    from ._dtype import writable
-
-    return torch.as_tensor(writable(data), dtype=dtype, device=device)
+    return torch.as_tensor(data, dtype=dtype, device=device)
 
 
 _INT32_MIN = -(2**31)
@@ -243,8 +226,7 @@ def _scatter_reduce_int(
     GitHub's macOS runners) lack: pipeline creation fails with
     ``CompilerError``. On MPS, int64 operands are reduced in int32 when every
     value fits, which only needs 32-bit atomics and gives identical results;
-    otherwise (or when MPS has no int32 scatter, as on PyTorch < 2.14 under
-    macOS < 15) the reduction runs on the CPU and the result is moved back. Every
+    otherwise the reduction runs on the CPU and the result is moved back. Every
     other device and dtype calls ``scatter_reduce`` unchanged.
     """
     if target.device.type != "mps" or target.dtype != torch.int64:
@@ -256,15 +238,10 @@ def _scatter_reduce_int(
             lo, hi = torch.aminmax(values)
             fits = fits and int(lo) >= _INT32_MIN and int(hi) <= _INT32_MAX
     if fits:
-        try:
-            reduced = target.to(torch.int32).scatter_reduce(
-                dim, index, src.to(torch.int32), reduce, include_self=include_self
-            )
-            return reduced.to(torch.int64)
-        except RuntimeError:
-            # PyTorch < 2.14 on macOS < 15 has no int32 MPS scatter either
-            # ("torch.int32 is only supported on MacOS15+"): reduce on the CPU.
-            pass
+        reduced = target.to(torch.int32).scatter_reduce(
+            dim, index, src.to(torch.int32), reduce, include_self=include_self
+        )
+        return reduced.to(torch.int64)
     reduced = target.cpu().scatter_reduce(
         dim, index.cpu(), src.cpu(), reduce, include_self=include_self
     )

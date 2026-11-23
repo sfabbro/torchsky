@@ -1,90 +1,42 @@
-import functools
 import math
 
 import torch
 from torch import Tensor
-from typing import Tuple
+from typing import Tuple, Optional
 
-from ._math import PVParams, _hypot, _pv_value, _sincos
+from ._math import _sincos
+from ..device import _as_tensor, _to
 
 D2R = 0.017453292519943295
 R2D = 57.29577951308232
 
 
-def _zpn_coefficients(pv2: PVParams) -> tuple[float, ...] | None:
-    """ZPN polynomial ``PV2_0..PV2_m`` up to the last non-zero term, or None."""
-    if pv2 is None:
-        return None
-    values = [_pv_value(pv2, m, 0.0) for m in range(31)]
-    # A plain reverse scan: torch 2.13 Dynamo cannot trace ``max(genexpr,
-    # default=...)`` under ``fullgraph=True``.
-    last = len(values) - 1
-    while last >= 0 and abs(values[last]) <= 1e-15:
-        last -= 1
-    if last < 0:
-        return None
-    return tuple(values[: last + 1])
-
-
-@functools.lru_cache(maxsize=64)
-def _zpn_colatitude_limit(coeffs: tuple[float, ...]) -> float:
-    """Colatitude (radians) where the ZPN radius first stops increasing.
-
-    WCSLIB ``zpnset``: beyond this turning point ``r(w)`` folds back, so sky
-    points there have no unique plane position and are rejected (``zpns2x``),
-    and the plane-to-sphere root is sought below it. ``pi`` when the polynomial
-    is monotonic over the whole sphere (or of order < 2).
-    """
-    k = len(coeffs) - 1
-    if k < 2:
-        return math.pi
-
-    def slope(w: float) -> float:
-        d = 0.0
-        for m in range(k, 0, -1):
-            d = d * w + m * coeffs[m]
-        return d
-
-    zd1, d1 = 0.0, coeffs[1]
-    if d1 <= 0.0:
-        # WCSLIB zpnset rejects these; WCS() does too. Direct callers of the
-        # projection kernels (e.g. IRAF ZPX) get no fold limit.
-        return math.pi
-    zd2, d2 = 0.0, d1
-    for j in range(180):
-        zd2 = j * D2R
-        d2 = slope(zd2)
-        if d2 <= 0.0:
-            break
-        zd1, d1 = zd2, d2
-    else:
-        return math.pi
-    zd = zd1
-    for _ in range(10):
-        zd = zd1 - d1 * (zd2 - zd1) / (d2 - d1)
-        d = slope(zd)
-        if abs(d) < 1.0e-13:
-            break
-        if d < 0.0:
-            zd2, d2 = zd, d
-        else:
-            zd1, d1 = zd, d
-    return zd
+def _pv_param(
+    params: Tensor | None,
+    idx: int,
+    default: float,
+    *,
+    like: Tensor,
+) -> Tensor:
+    """Return PV parameter *idx* with a default, matching cylindrical.py."""
+    if params is None or idx >= int(params.numel()):
+        return _as_tensor(default, dtype=like.dtype, device=like.device)
+    return _to(params[idx], dtype=like.dtype, device=like.device)
 
 
 def project_zenithal(
     xi: Tensor,
     eta: Tensor,
     projection_code: str,
-    pv1: PVParams = None,
-    pv2: PVParams = None,
+    pv1: Optional[Tensor] = None,
+    pv2: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor]:
     """
     Project intermediate world coordinates (xi, eta) to spherical coordinates (phi, theta)
     for Zenithal projections.
     """
     # 1. R and Phi
-    r = _hypot(xi, eta)
+    r = torch.hypot(xi, eta)
 
     # Handle R=0 case to avoid division/singularities
     # If R=0, phi is undefined (usually 0), theta = 90.
@@ -121,9 +73,11 @@ def project_zenithal(
     elif projection_code == "SIN":
         x = xi * D2R
         y = eta * D2R
-        a = _pv_value(pv2, 1, 0.0)
-        b = _pv_value(pv2, 2, 0.0)
-        if abs(a) > 1e-15 or abs(b) > 1e-15:
+        a = pv2[1] if pv2 is not None and pv2.numel() > 1 else 0.0
+        b = pv2[2] if pv2 is not None and pv2.numel() > 2 else 0.0
+        if pv2 is not None and bool(
+            (torch.as_tensor(a).abs() > 1e-15) | (torch.as_tensor(b).abs() > 1e-15)
+        ):
             # Slant orthographic SIN (WCS Paper II): solve for z = sin(theta)
             # from the sphere constraint after subtracting the slant terms.
             x0 = x - a
@@ -144,7 +98,7 @@ def project_zenithal(
             x_comp = x - a * omz
             y_comp = y - b * omz
             phi = torch.atan2(-x_comp, -y_comp) * R2D
-            theta = torch.atan2(z, _hypot(x_comp, y_comp)) * R2D
+            theta = torch.atan2(z, torch.hypot(x_comp, y_comp)) * R2D
             theta = theta.masked_fill(~valid, float("nan"))
             phi = phi.masked_fill(~valid, float("nan"))
         else:
@@ -182,61 +136,72 @@ def project_zenithal(
         theta = torch.where(valid, theta, nan)
 
     elif projection_code == "ZPN":
-        # ZPN stores the radial polynomial as PV2_m coefficients:
-        # r(rad) = sum_m PV2_m * w(rad)**m, where w is colatitude.
-        coeffs = _zpn_coefficients(pv2)
-        if coeffs is None:
+        if pv2 is None:
             w = r * D2R
         else:
-            max_m = len(coeffs) - 1
-            r_rad_target = r * D2R
-            if max_m == 1 and abs(coeffs[1]) > 1e-15:
-                w = (r_rad_target - coeffs[0]) / coeffs[1]
+            # ZPN stores the radial polynomial as PV2_m coefficients:
+            # r(rad) = sum_m PV2_m * w(rad)**m, where w is colatitude.
+            p_coeffs = pv2[:31]
+            mask_valid = p_coeffs != 0.0
+            if not mask_valid.any():
+                w = r * D2R
             else:
-                rev_c = coeffs[::-1]
+                # Find last valid coefficient for order
+                # Use a small epsilon to detect non-zero coefficients
+                valid_indices = torch.nonzero(p_coeffs.abs() > 1e-15, as_tuple=True)[0]
+                if valid_indices.numel() == 0:
+                    w = r * D2R
+                else:
+                    max_m = valid_indices[-1].item()
+                    coeffs = p_coeffs[: max_m + 1]
 
-                def _poly_and_slope(wv: Tensor) -> Tuple[Tensor, Tensor]:
-                    val = torch.full_like(wv, rev_c[0])
-                    der = torch.zeros_like(wv)
-                    for c in rev_c[1:]:
-                        der = der * wv + val
-                        val = val * wv + c
-                    return val, der
+                    r_rad_target = r * D2R
+                    if max_m == 1 and coeffs[1].abs() > 1e-15:
+                        w = (r_rad_target - coeffs[0]) / coeffs[1]
+                    else:
+                        rev_c = torch.flip(coeffs, dims=(0,))
 
-                # Newton-Raphson on a detached copy (no in-place updates, so
-                # autograd never sees the iteration), then one differentiable
-                # out-of-place Newton step: dw/dr = 1/P'(w) at the root.
-                w0 = r_rad_target.detach().clone()
-                for _ in range(12):
-                    val, der = _poly_and_slope(w0)
-                    safe = der.abs() > 1e-15
-                    step = torch.where(
-                        safe,
-                        (val - r_rad_target.detach())
-                        / torch.where(safe, der, torch.ones_like(der)),
-                        torch.zeros_like(der),
+                        def _poly_and_slope(wv: Tensor) -> Tuple[Tensor, Tensor]:
+                            val = torch.full_like(wv, rev_c[0].item())
+                            der = torch.zeros_like(wv)
+                            for c in rev_c[1:]:
+                                der = der * wv + val
+                                val = val * wv + c
+                            return val, der
+
+                        # Newton-Raphson on a detached copy (no in-place updates, so
+                        # autograd never sees the iteration), then one differentiable
+                        # out-of-place Newton step: dw/dr = 1/P'(w) at the root.
+                        w0 = r_rad_target.detach().clone()
+                        for _ in range(12):
+                            val, der = _poly_and_slope(w0)
+                            safe = der.abs() > 1e-15
+                            step = torch.where(
+                                safe,
+                                (val - r_rad_target.detach())
+                                / torch.where(safe, der, torch.ones_like(der)),
+                                torch.zeros_like(der),
+                            )
+                            w0 = w0 - step
+                        val, der = _poly_and_slope(w0)
+                        safe = der.abs() > 1e-15
+                        w = w0 - torch.where(
+                            safe,
+                            (val - r_rad_target)
+                            / torch.where(safe, der, torch.ones_like(der)),
+                            torch.zeros_like(der),
+                        )
+
+                    val = torch.zeros_like(w)
+                    for c in torch.flip(coeffs, dims=(0,)):
+                        val.mul_(w).add_(c)
+                    valid = (
+                        torch.isfinite(w)
+                        & (w >= 0.0)
+                        & (w <= torch.pi)
+                        & ((val - r_rad_target).abs() <= 1e-10)
                     )
-                    w0 = w0 - step
-                val, der = _poly_and_slope(w0)
-                safe = der.abs() > 1e-15
-                w = w0 - torch.where(
-                    safe,
-                    (val - r_rad_target) / torch.where(safe, der, torch.ones_like(der)),
-                    torch.zeros_like(der),
-                )
-
-            val = torch.zeros_like(w)
-            for c in coeffs[::-1]:
-                val = val * w + c
-            # Roots past the turning point of r(w) are not the WCSLIB solution.
-            w_limit = min(_zpn_colatitude_limit(coeffs), math.pi)
-            valid = (
-                torch.isfinite(w)
-                & (w >= 0.0)
-                & (w <= w_limit + 1e-12)
-                & ((val - r_rad_target).abs() <= 1e-10)
-            )
-            w = w.masked_fill(~valid, float("nan"))
+                    w = w.masked_fill(~valid, float("nan"))
 
         # 57.29577951308232 = 180.0 / math.pi
         theta = 90.0 - w * R2D
@@ -244,29 +209,33 @@ def project_zenithal(
     elif projection_code == "AZP":
         # Zenithal perspective (WCS Paper II / WCSLIB azpx2s).
         # Parameters: mu = PV2_1 (distance), gamma = PV2_2 (tilt deg).
-        mu = _pv_value(pv2, 1, 0.0)
-        gamma = _pv_value(pv2, 2, 0.0)
-        cos_g = math.cos(gamma * D2R)
-        sin_g = math.sin(gamma * D2R)
+        mu = _pv_param(pv2, 1, 0.0, like=xi)
+        gamma = _pv_param(pv2, 2, 0.0, like=eta)
+        cos_g = torch.cos(gamma * D2R)
+        sin_g = torch.sin(gamma * D2R)
         r0 = R2D
         w0 = r0 * (mu + 1.0)
         yc = eta * cos_g
         q = w0 + eta * sin_g
-        r = _hypot(xi, yc)
+        r = torch.hypot(xi, yc)
         # Torchsky zenithal convention: phi = atan2(-xi, -yc) (not atan2(xi, -yc))
         phi = torch.where(r == 0.0, torch.zeros_like(r), torch.atan2(-xi, -yc) * R2D)
         s = r / q
         t = s * mu / torch.sqrt(s * s + 1.0)
         s_angle = torch.atan2(torch.ones_like(s), s) * R2D
-        # WCSLIB azpx2s: |t| within 1e-13 of 1 is snapped to +-90 deg; beyond
-        # it the plane point lies outside the perspective horizon (invalid).
-        t_angle = torch.asin(torch.clamp(t, -1.0, 1.0)) * R2D
+        t_clamped = torch.clamp(t, -1.0 - 1e-13, 1.0 + 1e-13)
+        t_angle = torch.asin(torch.clamp(t_clamped, -1.0, 1.0)) * R2D
+        t_angle = torch.where(
+            t_clamped.abs() > 1.0 + 1e-13,
+            torch.sign(t_clamped) * 90.0,
+            t_angle,
+        )
         a = s_angle - t_angle
         b = s_angle + t_angle + 180.0
         a = torch.where(a > 90.0, a - 360.0, a)
         b = torch.where(b > 90.0, b - 360.0, b)
         theta = torch.where(a > b, a, b)
-        valid = (r != 0.0) & torch.isfinite(theta) & (t.abs() <= 1.0 + 1e-13)
+        valid = (r != 0.0) & torch.isfinite(theta) & (t_clamped.abs() <= 1.0 + 1e-13)
         theta = torch.where(r == 0.0, torch.full_like(r, 90.0), theta)
         theta = torch.where(
             valid | (r == 0.0), theta, torch.full_like(theta, float("nan"))
@@ -276,13 +245,13 @@ def project_zenithal(
     elif projection_code == "SZP":
         # Slant zenithal perspective (WCSLIB szpx2s).
         # Parameters: mu = PV2_1, phi_c = PV2_2, theta_c = PV2_3.
-        mu = _pv_value(pv2, 1, 0.0)
-        phi_c = _pv_value(pv2, 2, 0.0)
-        theta_c = _pv_value(pv2, 3, 90.0)
+        mu = _pv_param(pv2, 1, 0.0, like=xi)
+        phi_c = _pv_param(pv2, 2, 0.0, like=xi)
+        theta_c = _pv_param(pv2, 3, 90.0, like=xi)
         inv_r0 = 1.0 / R2D
-        zp = mu * math.sin(theta_c * D2R) + 1.0
-        xp = mu * math.cos(theta_c * D2R) * math.sin(phi_c * D2R)
-        yp = mu * math.cos(theta_c * D2R) * math.cos(phi_c * D2R)
+        zp = mu * torch.sin(theta_c * D2R) + 1.0
+        xp = mu * torch.cos(theta_c * D2R) * torch.sin(phi_c * D2R)
+        yp = mu * torch.cos(theta_c * D2R) * torch.cos(phi_c * D2R)
         # Torchsky zenithal convention: x_wcslib = -xi, so xr = -xi/r0
         xr = -xi * inv_r0
         yr = eta * inv_r0
@@ -295,27 +264,20 @@ def project_zenithal(
         b_coef = xy - t_val
         c_coef = r2 - xy - xy + t_val - 1.0
         disc = b_coef * b_coef - a_coef * c_coef
+        valid = (disc >= 0.0) & (r2 >= 1e-10)
         sqrt_disc = torch.sqrt(torch.clamp(disc, min=0.0))
-        # WCSLIB takes the larger root sin(theta) = (-b + d) / a (a > 0) and
-        # theta = asin(sin(theta)), which loses half the digits near the pole
-        # (arcminutes in float32). Since (a + b)^2 - d^2 = a (a + 2b + c) and
-        # a + 2b + c = r2, the same root gives 1 - sin(theta) = r2 / (a + b + d)
-        # without cancellation, and theta = 90 - 2 asin(sqrt((1 - sin) / 2)).
-        z = r2 / (a_coef + b_coef + sqrt_disc)
-        valid = (disc >= 0.0) & (r2 >= 1e-10) & (z >= -1e-13) & (z <= 2.0 + 1e-13)
-        z = torch.clamp(z, 0.0, 2.0)
-        small = r2 < 1e-10
-        # The general branch is discarded near the pole, but autograd still
-        # differentiates it: sqrt at z = 0 has an infinite derivative, and
-        # 0 * inf is NaN. Feed it a regular point there.
-        half_z = torch.where(small, torch.ones_like(z), 0.5 * z)
-        theta_val = 90.0 - 2.0 * torch.asin(torch.sqrt(half_z)) * R2D
+        sinth1 = (-b_coef + sqrt_disc) / a_coef
+        sinth2 = (-b_coef - sqrt_disc) / a_coef
+        sinthe = torch.maximum(sinth1, sinth2)
+        sinthe = torch.clamp(sinthe, -1.0, 1.0)
+        theta_val = torch.asin(sinthe) * R2D
+        z = 1.0 - sinthe
         phi_val = torch.atan2(xr - x1 * z, -(yr - y1 * z)) * R2D
         # Small-angle formula for r2 < 1e-10
         theta_small = 90.0 - R2D * torch.sqrt(torch.clamp(r2 / (1.0 + xy), min=0.0))
         phi_small = torch.atan2(xr, -yr) * R2D
-        theta = torch.where(small, theta_small, theta_val)
-        phi_out = torch.where(small, phi_small, phi_val)
+        theta = torch.where(r2 < 1e-10, theta_small, theta_val)
+        phi_out = torch.where(r2 < 1e-10, phi_small, phi_val)
         theta = torch.where(
             valid | (r2 < 1e-10), theta, torch.full_like(theta, float("nan"))
         )
@@ -327,20 +289,20 @@ def project_zenithal(
     elif projection_code == "AIR":
         # Airy's zenithal (WCSLIB airx2s).
         # Parameter: theta_b = PV2_1 (default 90.0).
-        theta_b = _pv_value(pv2, 1, 90.0)
+        theta_b = _pv_param(pv2, 1, 90.0, like=xi)
         r0 = R2D
         w0 = 2.0 * r0
-        if theta_b == 90.0:
+        if float(theta_b.item()) == 90.0:
             w1 = -0.5
             w2 = 1.0
         else:
-            cosxi_b = math.cos((90.0 - theta_b) * 0.5 * D2R)
+            cosxi_b = math.cos((90.0 - float(theta_b.item())) * 0.5 * D2R)
             cosxi_b_sq = cosxi_b * cosxi_b
             w1 = math.log(cosxi_b) * cosxi_b_sq / (1.0 - cosxi_b_sq)
             w2 = 0.5 - w1
         w5 = w2 * 1e-4  # tolerance-scaled small-r threshold
         w6 = R2D / w2
-        r = _hypot(xi, eta) / w0
+        r = torch.hypot(xi, eta) / w0
         # Torchsky zenithal convention: phi = atan2(-xi, -eta)
         phi = torch.where(r == 0.0, torch.zeros_like(r), torch.atan2(-xi, -eta) * R2D)
         # Small-r linear approximation: r ≈ xi when xi is small,
@@ -352,7 +314,7 @@ def project_zenithal(
         #   d/dt [0.5*log1p(t^2)/t - w1*t] = (t^2/(1+t^2) - 0.5*log1p(t^2))/t^2 - w1
         # Start from the small-angle root t ~ r/w2 and use a fixed iteration
         # count (no host-side convergence syncs).
-        t_val = torch.clamp(r / w2, min=torch.finfo(r.dtype).tiny)
+        t_val = torch.clamp(r / w2, min=1.0e-300)
         for _ in range(8):
             t2 = t_val * t_val
             log1p_t = torch.log1p(t2)
@@ -367,15 +329,8 @@ def project_zenithal(
 
         xi_rad = torch.where(r < w5, xi_small, xi_val)
         theta = 90.0 - 2.0 * xi_rad
-        # Valid: small-r path, or iterative path converged. The residual is
-        # judged against 1e-10 or, if larger, the rounding of its own terms
-        # in the working dtype (float32 on MPS cannot reach 1e-10).
-        rounding = (
-            16.0
-            * torch.finfo(r.dtype).eps
-            * (0.5 * log1p_final / t_val + abs(w1) * t_val + r)
-        )
-        converged = torch.abs(rt_final) < torch.clamp(rounding, min=1e-10)
+        # Valid: small-r path, or iterative path converged (residual small)
+        converged = torch.abs(rt_final) < 1e-10
         valid = (r < w5) | converged
         theta = torch.where(valid, theta, torch.full_like(theta, float("nan")))
         phi = torch.where(valid, phi, torch.full_like(phi, float("nan")))
@@ -390,8 +345,8 @@ def deproject_zenithal(
     phi: Tensor,
     theta: Tensor,
     projection_code: str,
-    pv1: PVParams = None,
-    pv2: PVParams = None,
+    pv1: Optional[Tensor] = None,
+    pv2: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor]:
     """
     Inverse: Spherical (phi, theta) -> Intermediate (xi, eta).
@@ -426,19 +381,11 @@ def deproject_zenithal(
         sin_phi, cos_phi = _sincos(phi_rad)
         cos_theta = torch.cos(theta_rad)
         z = torch.sin(theta_rad)
-        a = _pv_value(pv2, 1, 0.0)
-        b = _pv_value(pv2, 2, 0.0)
+        a = pv2[1] if pv2 is not None and pv2.numel() > 1 else 0.0
+        b = pv2[2] if pv2 is not None and pv2.numel() > 2 else 0.0
         xi = (-cos_theta * sin_phi + a * (1.0 - z)) * R2D
         eta = (-cos_theta * cos_phi + b * (1.0 - z)) * R2D
-        # Far side of the sphere (WCSLIB sins2x): the projection direction is
-        # (a, b, 1), so points with p . (a, b, 1) < 0 are hidden behind the
-        # visible hemisphere and have no plane position.
-        if a == 0.0 and b == 0.0:
-            visible = theta >= 0.0
-        else:
-            visible = theta >= torch.atan(a * sin_phi + b * cos_phi) * R2D
-        nan = torch.full_like(xi, float("nan"))
-        return torch.where(visible, xi, nan), torch.where(visible, eta, nan)
+        return xi, eta
 
     elif projection_code == "ARC":
         valid = torch.isfinite(theta) & (theta >= -90.0) & (theta <= 90.0)
@@ -455,37 +402,39 @@ def deproject_zenithal(
         r = 2.0 * torch.tan((90.0 - theta) * (0.5 * D2R)) * R2D
 
     elif projection_code == "ZPN":
-        coeffs = _zpn_coefficients(pv2)
-        if coeffs is None:
-            r = 90.0 - theta
+        if pv2 is not None:
+            p_coeffs = pv2[:31]
+            mask_valid = p_coeffs.abs() > 1e-15
+            if not mask_valid.any():
+                r = 90.0 - theta
+            else:
+                # Find last valid coefficient for order
+                valid_indices = torch.nonzero(mask_valid, as_tuple=True)[0]
+                max_m = valid_indices[-1].item()
+                coeffs = p_coeffs[: max_m + 1]
+
+                # Horner's method for P(w), where w and the result are radians.
+                w = (90.0 - theta) * D2R
+                rev_c = torch.flip(coeffs, dims=(0,))
+                c0 = rev_c[0]
+                val = torch.full_like(w, c0.item())
+                for c in rev_c[1:]:
+                    val.mul_(w).add_(c)
+                r = val * R2D
         else:
-            # Horner's method for P(w), where w and the result are radians.
-            w = (90.0 - theta) * D2R
-            rev_c = coeffs[::-1]
-            val = torch.full_like(w, rev_c[0])
-            for c in rev_c[1:]:
-                val = val * w + c
-            # Past the turning point r(w) folds back (WCSLIB zpns2x).
-            r = torch.where(
-                w > _zpn_colatitude_limit(coeffs),
-                torch.full_like(val, float("nan")),
-                val * R2D,
-            )
+            r = 90.0 - theta
 
     elif projection_code == "AZP":
         # Forward AZP (WCSLIB azps2x).
         # Parameters: mu = PV2_1, gamma = PV2_2.
-        mu = _pv_value(pv2, 1, 0.0)
-        gamma = _pv_value(pv2, 2, 0.0)
+        mu = _pv_param(pv2, 1, 0.0, like=phi)
+        gamma = _pv_param(pv2, 2, 0.0, like=phi)
         r0 = R2D
         w0 = r0 * (mu + 1.0)
-        cos_g = math.cos(gamma * D2R)
-        sin_g = math.sin(gamma * D2R)
+        cos_g = math.cos(float(gamma.item()) * D2R)
+        sin_g = math.sin(float(gamma.item()) * D2R)
         w1 = sin_g / cos_g  # tan(gamma)
         w2 = 1.0 / cos_g  # sec(gamma)
-        # WCSLIB azpset: overlap latitude and whether a divergence exists.
-        w5 = math.degrees(math.asin(-1.0 / mu)) if abs(mu) > 1.0 else -90.0
-        diverges = abs(mu * cos_g) < 1.0
         phi_rad = phi * D2R
         sin_phi, cos_phi = _sincos(phi_rad)
         theta_rad = theta * D2R
@@ -498,32 +447,27 @@ def deproject_zenithal(
         # Torchsky zenithal convention: xi = -x = -r*sin(phi)
         xi = -r_val * sin_phi
         eta = -r_val * cos_phi * w2
-        # WCSLIB azps2x bounds: overlapping (theta < w5) and diverging
-        # (beyond the horizon of the tilted perspective plane) points.
-        invalid = (t == 0.0) | (theta < w5)
-        if diverges:
-            tt = mu / torch.sqrt(1.0 + s * s)
-            sa = torch.atan(-s) * R2D
-            ta = torch.asin(torch.clamp(tt, -1.0, 1.0)) * R2D
-            lo = sa - ta
-            hi = sa + ta + 180.0
-            lo = torch.where(lo > 90.0, lo - 360.0, lo)
-            hi = torch.where(hi > 90.0, hi - 360.0, hi)
-            invalid = invalid | ((tt.abs() <= 1.0) & (theta < torch.maximum(lo, hi)))
-        nan = torch.full_like(xi, float("nan"))
-        return torch.where(invalid, nan, xi), torch.where(invalid, nan, eta)
+        xi = torch.where(t == 0.0, torch.full_like(xi, float("nan")), xi)
+        eta = torch.where(t == 0.0, torch.full_like(eta, float("nan")), eta)
+        return xi, eta
 
     elif projection_code == "SZP":
         # Forward SZP (WCSLIB szps2x).
-        mu = _pv_value(pv2, 1, 0.0)
-        phi_c = _pv_value(pv2, 2, 0.0)
-        theta_c = _pv_value(pv2, 3, 90.0)
+        mu = _pv_param(pv2, 1, 0.0, like=phi)
+        phi_c = _pv_param(pv2, 2, 0.0, like=phi)
+        theta_c = _pv_param(pv2, 3, 90.0, like=phi)
         r0 = R2D
-        zp = mu * math.sin(theta_c * D2R) + 1.0
-        xp = mu * math.cos(theta_c * D2R) * math.sin(phi_c * D2R)
-        yp = mu * math.cos(theta_c * D2R) * math.cos(phi_c * D2R)
-        # WCSLIB szpset: divergence latitude.
-        w8 = math.degrees(math.asin(1.0 - zp)) if abs(zp - 1.0) < 1.0 else -90.0
+        zp = float(mu.item()) * math.sin(float(theta_c.item()) * D2R) + 1.0
+        xp = (
+            float(mu.item())
+            * math.cos(float(theta_c.item()) * D2R)
+            * math.sin(float(phi_c.item()) * D2R)
+        )
+        yp = (
+            float(mu.item())
+            * math.cos(float(theta_c.item()) * D2R)
+            * math.cos(float(phi_c.item()) * D2R)
+        )
         w4 = r0 * xp
         w5 = r0 * yp
         w6 = r0 * zp
@@ -538,27 +482,16 @@ def deproject_zenithal(
         # Torchsky zenithal convention: xi = -x = -(r*sin(phi) - u)
         xi = -r_val * sin_phi + u
         eta = -r_val * cos_phi - v
-        # WCSLIB szps2x bounds: diverging (theta < w8) and, for |mu| > 1,
-        # overlapping points.
-        invalid = (t == 0.0) | (theta < w8)
-        if abs(mu) > 1.0:
-            s2 = xp * sin_phi - yp * cos_phi
-            tt = 1.0 / torch.sqrt(((zp - 1.0) * zp - 1.0) + s2 * s2)
-            sa = torch.atan2(s2, torch.full_like(s2, zp - 1.0)) * R2D
-            ta = torch.asin(torch.clamp(tt, -1.0, 1.0)) * R2D
-            lo = sa - ta
-            hi = sa + ta + 180.0
-            lo = torch.where(lo > 90.0, lo - 360.0, lo)
-            hi = torch.where(hi > 90.0, hi - 360.0, hi)
-            invalid = invalid | ((tt.abs() <= 1.0) & (theta < torch.maximum(lo, hi)))
-        nan = torch.full_like(xi, float("nan"))
-        return torch.where(invalid, nan, xi), torch.where(invalid, nan, eta)
+        xi = torch.where(t == 0.0, torch.full_like(xi, float("nan")), xi)
+        eta = torch.where(t == 0.0, torch.full_like(eta, float("nan")), eta)
+        return xi, eta
 
     elif projection_code == "AIR":
         # Forward AIR (WCSLIB airs2x).
-        tb = _pv_value(pv2, 1, 90.0)
+        theta_b = _pv_param(pv2, 1, 90.0, like=phi)
         r0 = R2D
         w0 = 2.0 * r0
+        tb = float(theta_b.item())
         if tb == 90.0:
             w1 = -0.5
             w2 = 1.0
@@ -575,14 +508,13 @@ def deproject_zenithal(
         safe_theta = torch.where(valid, theta, torch.zeros_like(theta))
         # Compute r for each theta: xi_half = (90 - theta)/2 in radians
         xi_half = (90.0 - safe_theta) * 0.5 * D2R
+        cos_xi = torch.cos(xi_half)
         tan_xi = torch.tan(xi_half)
         # Small-r approximation: r = xi_half * w3 (linear)
         r_small = xi_half * w3
         # Full formula: r = -w0 * (log(cos(xi))/tan(xi) + w1*tan(xi))
         safe_tan = torch.where(tan_xi == 0.0, torch.ones_like(tan_xi), tan_xi)
-        # log(cos xi) = -log1p(tan^2 xi) / 2: no cancellation for small xi,
-        # where log(cos xi) lost most of its digits in float32.
-        r_large = w0 * (0.5 * torch.log1p(tan_xi * tan_xi) / safe_tan - w1 * tan_xi)
+        r_large = -(w0 * (torch.log(cos_xi) / safe_tan + w1 * tan_xi))
         r = torch.where(xi_half.abs() < w4, r_small, r_large)
         r = torch.where(valid, r, torch.full_like(r, float("nan")))
         # Torchsky zenithal convention: xi = -x = -r*sin(phi)

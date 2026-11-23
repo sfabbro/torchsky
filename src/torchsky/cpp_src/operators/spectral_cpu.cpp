@@ -1,26 +1,26 @@
-#include "torchsky/native_nb.h"
+#include <torch/library.h>
 
 #include "torchsky/healpix.h"
 
 namespace torchsky {
 
-std::tuple<native::Tensor, native::Tensor> spectral_ring_fourier_modes_spin_conj_cpu(
-    const native::Tensor& row,
-    const native::Tensor& starts,
-    const native::Tensor& lengths,
+std::tuple<torch::Tensor, torch::Tensor> spectral_ring_fourier_modes_spin_conj_cpu(
+    const torch::Tensor& row,
+    const torch::Tensor& starts,
+    const torch::Tensor& lengths,
     int64_t mmax
 ) {
     auto stacked = healpix_ring_fourier_modes_spin_conj_cpu(row, starts, lengths, mmax);
     return std::make_tuple(stacked.select(0, 0).clone(), stacked.select(0, 1).clone());
 }
 
-std::tuple<native::Tensor, native::Tensor> spectral_spin_map2alm_ring_concat_cpu(
-    const native::Tensor& p_plus,
-    const native::Tensor& starts,
-    const native::Tensor& lengths,
-    const native::Tensor& phase0_neg,
-    const native::Tensor& y_plus,
-    const native::Tensor& y_minus,
+std::tuple<torch::Tensor, torch::Tensor> spectral_spin_map2alm_ring_concat_cpu(
+    const torch::Tensor& p_plus,
+    const torch::Tensor& starts,
+    const torch::Tensor& lengths,
+    const torch::Tensor& phase0_neg,
+    const torch::Tensor& y_plus,
+    const torch::Tensor& y_minus,
     int64_t lmax,
     int64_t mmax,
     double pixel_weight
@@ -31,11 +31,11 @@ std::tuple<native::Tensor, native::Tensor> spectral_spin_map2alm_ring_concat_cpu
     return std::make_tuple(std::move(out.first), std::move(out.second));
 }
 
-std::tuple<native::Tensor, native::Tensor> spectral_spin_interpolate_concat_cpu(
-    const native::Tensor& coeff_plus,
-    const native::Tensor& coeff_minus,
-    const native::Tensor& y_plus,
-    const native::Tensor& y_minus,
+std::tuple<torch::Tensor, torch::Tensor> spectral_spin_interpolate_concat_cpu(
+    const torch::Tensor& coeff_plus,
+    const torch::Tensor& coeff_minus,
+    const torch::Tensor& y_plus,
+    const torch::Tensor& y_minus,
     int64_t lmax,
     int64_t mmax
 ) {
@@ -45,11 +45,11 @@ std::tuple<native::Tensor, native::Tensor> spectral_spin_interpolate_concat_cpu(
     return std::make_tuple(std::move(out.first), std::move(out.second));
 }
 
-std::tuple<native::Tensor, native::Tensor> spectral_spin_integrate_concat_cpu(
-    const native::Tensor& s_plus,
-    const native::Tensor& s_minus,
-    const native::Tensor& y_plus,
-    const native::Tensor& y_minus,
+std::tuple<torch::Tensor, torch::Tensor> spectral_spin_integrate_concat_cpu(
+    const torch::Tensor& s_plus,
+    const torch::Tensor& s_minus,
+    const torch::Tensor& y_plus,
+    const torch::Tensor& y_minus,
     int64_t lmax,
     int64_t mmax,
     double pixel_weight
@@ -60,9 +60,20 @@ std::tuple<native::Tensor, native::Tensor> spectral_spin_integrate_concat_cpu(
     return std::make_tuple(std::move(out.first), std::move(out.second));
 }
 
-native::Tensor spectral_spin_interpolate_recurrence_cpu(
-    const native::Tensor& alms,
-    const native::Tensor& theta,
+std::tuple<torch::Tensor, torch::Tensor> spectral_spin_map2alm_from_basis_cpu(
+    const torch::Tensor& q,
+    const torch::Tensor& u,
+    const torch::Tensor& ycp_t,
+    const torch::Tensor& ycm_t,
+    double pixel_weight
+) {
+    auto out = healpix_spin_map2alm_from_basis_cpu(q, u, ycp_t, ycm_t, pixel_weight);
+    return std::make_tuple(std::move(out.first), std::move(out.second));
+}
+
+torch::Tensor spectral_spin_interpolate_recurrence_cpu(
+    const torch::Tensor& alms,
+    const torch::Tensor& theta,
     int64_t lmax,
     int64_t mmax,
     int64_t spin
@@ -70,67 +81,74 @@ native::Tensor spectral_spin_interpolate_recurrence_cpu(
     return healpix_spin_interpolate_recurrence_cpu(alms, theta, lmax, mmax, spin);
 }
 
-native::Tensor spectral_ring_fourier_synthesis_cpu(
-    const native::Tensor& modes,
-    const native::Tensor& starts,
-    const native::Tensor& lengths,
+torch::Tensor spectral_ring_fourier_synthesis_cpu(
+    const torch::Tensor& modes,
+    const torch::Tensor& starts,
+    const torch::Tensor& lengths,
     int64_t npix
 ) {
-    TS_CHECK(npix >= 0, "npix must be non-negative");
+    TORCH_CHECK(npix >= 0, "npix must be non-negative");
     auto out = healpix_ring_fourier_synthesis_cpu(modes, starts, lengths);
-    TS_CHECK(out.size(-1) == npix, "npix does not match ring layout");
+    TORCH_CHECK(out.size(-1) == npix, "npix does not match ring layout");
     return out;
 }
 
-native::Tensor spectral_spin_ring_finalize_cpu(
-    const native::Tensor& s_plus,
-    const native::Tensor& s_minus,
-    const native::Tensor& starts,
-    const native::Tensor& lengths,
+torch::Tensor spectral_spin_ring_finalize_cpu(
+    const torch::Tensor& s_plus,
+    const torch::Tensor& s_minus,
+    const torch::Tensor& starts,
+    const torch::Tensor& lengths,
     int64_t npix
 ) {
-    TS_CHECK(npix >= 0, "npix must be non-negative");
+    TORCH_CHECK(npix >= 0, "npix must be non-negative");
     auto out = healpix_spin_ring_finalize_cpu(s_plus, s_minus, starts, lengths);
-    TS_CHECK(out.size(-1) == npix, "npix does not match ring layout");
+    TORCH_CHECK(out.size(-1) == npix, "npix does not match ring layout");
     return out;
 }
 
-native::Tensor spectral_spin_alm2map_ring_recurrence_cpu(
-    const native::Tensor& alm_plus,
-    const native::Tensor& starts,
-    const native::Tensor& lengths,
-    const native::Tensor& theta,
-    const native::Tensor& phase0_pos,
+torch::Tensor spectral_spin_alm2map_ring_recurrence_cpu(
+    const torch::Tensor& alm_plus,
+    const torch::Tensor& starts,
+    const torch::Tensor& lengths,
+    const torch::Tensor& theta,
+    const torch::Tensor& phase0_pos,
     int64_t lmax,
     int64_t mmax,
     int64_t spin,
-    const native::Tensor& alm_minus,
+    const torch::Tensor& alm_minus,
     int64_t npix
 ) {
-    TS_CHECK(npix >= 0, "npix must be non-negative");
+    TORCH_CHECK(npix >= 0, "npix must be non-negative");
     auto out = healpix_spin_alm2map_ring_recurrence_cpu(
         alm_plus, starts, lengths, theta, phase0_pos, lmax, mmax, spin, alm_minus
     );
-    TS_CHECK(out.size(-1) == npix, "npix does not match ring layout");
+    TORCH_CHECK(out.size(-1) == npix, "npix does not match ring layout");
     return out;
 }
 
-void register_spectral(nanobind::module_& m) {
-    using native::def;
-    def(m, "spectral_scalar_alm2map_direct", &healpix_scalar_alm2map_direct_cpu);
-    def(m, "spectral_ring_fourier_modes", &healpix_ring_fourier_modes_cpu);
-    def(m, "spectral_ring_fourier_modes_spin_conj", &spectral_ring_fourier_modes_spin_conj_cpu);
-    def(m, "spectral_ring_fourier_synthesis", &spectral_ring_fourier_synthesis_cpu);
-    def(m, "spectral_spin_ring_finalize", &spectral_spin_ring_finalize_cpu);
-    def(m, "spectral_spin_map2alm_ring_concat", &spectral_spin_map2alm_ring_concat_cpu);
-    def(m, "spectral_spin_interpolate_concat", &spectral_spin_interpolate_concat_cpu);
-    def(m, "spectral_spin_integrate_concat", &spectral_spin_integrate_concat_cpu);
-    def(m, "spectral_spin_integrate_recurrence", &healpix_spin_integrate_recurrence_cpu);
-    def(m, "spectral_spin_interpolate_recurrence", &spectral_spin_interpolate_recurrence_cpu);
-    def(m, "spectral_spin_map2alm_ring_recurrence", &healpix_spin_map2alm_ring_recurrence_cpu);
-    def(m, "spectral_spin_alm2map_ring_recurrence", &spectral_spin_alm2map_ring_recurrence_cpu);
-    def(m, "spectral_scalar_integrate_recurrence", &healpix_scalar_integrate_recurrence_cpu);
-    def(m, "spectral_scalar_interpolate_recurrence", &healpix_scalar_interpolate_recurrence_cpu);
 }
 
-}  // namespace torchsky
+TORCH_LIBRARY_IMPL(torchsky, CPU, m) {
+    m.impl("spectral_scalar_alm2map_direct", TORCH_FN(torchsky::healpix_scalar_alm2map_direct_cpu));
+    m.impl("spectral_ring_fourier_modes", TORCH_FN(torchsky::healpix_ring_fourier_modes_cpu));
+    m.impl("spectral_ring_fourier_modes_spin_conj", TORCH_FN(torchsky::spectral_ring_fourier_modes_spin_conj_cpu));
+    m.impl("spectral_ring_fourier_synthesis", TORCH_FN(torchsky::spectral_ring_fourier_synthesis_cpu));
+    m.impl("spectral_spin_ring_finalize", TORCH_FN(torchsky::spectral_spin_ring_finalize_cpu));
+    m.impl("spectral_spin_map2alm_ring_concat", TORCH_FN(torchsky::spectral_spin_map2alm_ring_concat_cpu));
+    m.impl("spectral_spin_interpolate_concat", TORCH_FN(torchsky::spectral_spin_interpolate_concat_cpu));
+    m.impl("spectral_spin_integrate_concat", TORCH_FN(torchsky::spectral_spin_integrate_concat_cpu));
+    m.impl("spectral_spin_integrate_recurrence", TORCH_FN(torchsky::healpix_spin_integrate_recurrence_cpu));
+    m.impl("spectral_spin_interpolate_recurrence", TORCH_FN(torchsky::spectral_spin_interpolate_recurrence_cpu));
+    m.impl("spectral_spin_map2alm_ring_recurrence", TORCH_FN(torchsky::healpix_spin_map2alm_ring_recurrence_cpu));
+    m.impl("spectral_spin_alm2map_ring_recurrence", TORCH_FN(torchsky::spectral_spin_alm2map_ring_recurrence_cpu));
+    m.impl("spectral_scalar_integrate_recurrence", TORCH_FN(torchsky::healpix_scalar_integrate_recurrence_cpu));
+    m.impl("spectral_scalar_interpolate_recurrence", TORCH_FN(torchsky::healpix_scalar_interpolate_recurrence_cpu));
+    m.impl("_spectral_spin_map2alm_from_basis", TORCH_FN(torchsky::spectral_spin_map2alm_from_basis_cpu));
+    m.impl("_spectral_spin_alm2map_from_basis", TORCH_FN(torchsky::healpix_spin_alm2map_from_basis_cpu));
+}
+
+namespace torchsky {
+
+void ensure_spectral_cpu_operators_linked() {}
+
+}

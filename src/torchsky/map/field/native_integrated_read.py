@@ -1,4 +1,4 @@
-"""Opt-in single-integrated-read source-quadrature photon/dark/read likelihoods."""
+"""Opt-in single-integrated-read native photon/dark/read likelihoods."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from ..operators.detector_response import LinearDetectorResponse
 from ..operators.noise import poisson_gaussian_nll
 from ..operators.pixel_calibration import PixelCalibrationOp
 from .gaussian import _revision_signature
-from .source_quadrature import SourceQuadratureResponse
+from .native_response import NativeFieldResponse
 from .types import FieldObservation, ForwardContext
 
 
@@ -56,10 +56,10 @@ def _pixel_parameter(value: Tensor, reference: Tensor, name: str) -> Tensor:
 
 
 @dataclass(frozen=True, kw_only=True)
-class SourceQuadratureReadLikelihood:
+class NativeIntegratedReadLikelihood:
     """Conditional normalized finite-mixture law for one integrated read.
 
-    Bind with ``bind_source_quadrature_read_likelihood``. This route reuses an empty-
+    Bind with ``bind_native_integrated_read_likelihood``. This route reuses an empty-
     additive ``FieldObservation`` with ``RAW_READS`` processing and the explicit
     ``single_integrated_read`` value semantics. Here that processing label means
     one continuous output per native pixel, not a nondestructive ramp, event
@@ -69,7 +69,7 @@ class SourceQuadratureReadLikelihood:
     observed units. ``CALIBRATED_OUTPUT`` components are allowed only in this
     route-local raw-read scope; legacy additive validators remain unchanged.
 
-    The source-quadrature photon response maps source spectral values to photon/s in
+    The native photon response maps source spectral values to photon/s in
     already integrated detector pixels. Its calibration input/output and
     quadrature output must be photon/s, with the declared physical convention
     ``photon_routing_qe_excluded``. This is a caller contract for independent
@@ -113,7 +113,7 @@ class SourceQuadratureReadLikelihood:
     """
 
     observation: FieldObservation
-    photon_response: SourceQuadratureResponse
+    photon_response: NativeFieldResponse
     output_calibration: PixelCalibrationOp
     exposure_time_s: Tensor
     electrons_per_photon: Tensor
@@ -137,11 +137,11 @@ class SourceQuadratureReadLikelihood:
         )
         if (
             not isinstance(observation, FieldObservation)
-            or not isinstance(response, SourceQuadratureResponse)
+            or not isinstance(response, NativeFieldResponse)
             or not isinstance(calibration, PixelCalibrationOp)
         ):
             raise TypeError(
-                "binding requires FieldObservation, SourceQuadratureResponse and PixelCalibrationOp"
+                "binding requires FieldObservation, NativeFieldResponse and PixelCalibrationOp"
             )
         response.validate_evidence()
         calibration.validate_evidence()
@@ -181,7 +181,7 @@ class SourceQuadratureReadLikelihood:
             observation.psf_spec is not None and observation.psf_spec.mode != "none"
         ):
             raise ValueError(
-                "source-quadrature photon response already owns PSF/pixel integration"
+                "native photon response already owns PSF/pixel integration"
             )
         if (
             observation.band_name != response.band_name
@@ -549,7 +549,7 @@ class SourceQuadratureReadLikelihood:
         reduction: Literal["sum", "mean", "none"] = "sum",
         mixture_chunk_size: int | None = None,
     ) -> Tensor:
-        """Actual monochromatic field client on source nodes, then the integrated-read NLL."""
+        """Actual monochromatic field client on source nodes, then native NLL."""
         self.validate_evidence()
         values = self.photon_response.sample_field(
             model, forward_context=forward_context, source_chunk_size=source_chunk_size
@@ -561,9 +561,9 @@ class SourceQuadratureReadLikelihood:
         return result
 
 
-def bind_source_quadrature_read_likelihood(
+def bind_native_integrated_read_likelihood(
     observation: FieldObservation,
-    photon_response: SourceQuadratureResponse,
+    photon_response: NativeFieldResponse,
     output_calibration: PixelCalibrationOp,
     *,
     exposure_time_s: Tensor,
@@ -579,7 +579,7 @@ def bind_source_quadrature_read_likelihood(
     read_noise_response: LinearDetectorResponse | None = None,
     tail_sigma: float = 12.0,
     max_terms: int = 4096,
-) -> SourceQuadratureReadLikelihood:
+) -> NativeIntegratedReadLikelihood:
     """Bind explicit independent physical collection/read law without a field.
 
     No legacy weight/noise/additive pipeline is used. Source-independent area/
@@ -592,7 +592,7 @@ def bind_source_quadrature_read_likelihood(
     """
     if charge_response is not None or read_noise_response is not None:
         raise ValueError("independent pixel likelihood rejects charge/read mixing maps")
-    return SourceQuadratureReadLikelihood(
+    return NativeIntegratedReadLikelihood(
         observation=observation,
         photon_response=photon_response,
         output_calibration=output_calibration,
@@ -610,4 +610,4 @@ def bind_source_quadrature_read_likelihood(
     )
 
 
-__all__ = ["SourceQuadratureReadLikelihood", "bind_source_quadrature_read_likelihood"]
+__all__ = ["NativeIntegratedReadLikelihood", "bind_native_integrated_read_likelihood"]

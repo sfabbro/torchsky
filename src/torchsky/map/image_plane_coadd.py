@@ -239,9 +239,12 @@ def _restore_to_compute_device(
             f"free on {device}"
         )
     else:
+        out_of_memory = getattr(torch, "OutOfMemoryError", RuntimeError)
         try:
             return [None if t is None else t.to(device=device) for t in tensors]
-        except torch.OutOfMemoryError:
+        except out_of_memory as exc:
+            if out_of_memory is RuntimeError and "out of memory" not in str(exc):
+                raise
             reason = f"copy to {device} ran out of memory"
     warnings.warn(
         f"coadd_image_plane: the tiled {label} stay on the host ({reason}); the "
@@ -2067,14 +2070,8 @@ def blot(
             include_quadrature=False,
             include_world_grid=False,
         )
-        # MPS has no float64: map destination pixels to coadd pixels in float64
-        # on the host (as the coadd projection does) and move only the pixel
-        # coordinates. A float32 world grid is off by tens of milliarcseconds.
-        coordinate_device = (
-            torch.device("cpu") if map_device.type == "mps" else map_device
-        )
         ra_grid, dec_grid = _build_target_world_grid(
-            dest_wcs, dest_shape[0], dest_shape[1], device=coordinate_device
+            dest_wcs, dest_shape[0], dest_shape[1], device=map_device
         )
         flat_ra = ra_grid.reshape(-1)
         flat_dec = dec_grid.reshape(-1)
@@ -2084,18 +2081,6 @@ def blot(
         src_x_flat, src_y_flat = coadd_wcs.world_to_pixel(flat_ra, flat_dec)
         src_x = src_x_flat.reshape(dest_shape)
         src_y = src_y_flat.reshape(dest_shape)
-        if coordinate_device != map_device:
-            src_x = _to(src_x, device=map_device, dtype=torch.float32)
-            src_y = _to(src_y, device=map_device, dtype=torch.float32)
-        # A destination pixel with no coadd pre-image (the SIP/TPV inverse did
-        # not converge: NaN) lies outside the coadd. Park it beyond every
-        # kernel tap so the samplers read nothing for it; ``in_bounds`` drops
-        # it and its flux area ratio is zeroed below.
-        finite_src = torch.isfinite(src_x) & torch.isfinite(src_y)
-        if not bool(finite_src.all()):
-            outside = -float(2 * max(h_c, w_c) + 16)
-            src_x = torch.where(finite_src, src_x, torch.full_like(src_x, outside))
-            src_y = torch.where(finite_src, src_y, torch.full_like(src_y, outside))
         in_bounds = (
             (src_x >= 0.0)
             & (src_x <= float(w_c - 1))
@@ -2143,9 +2128,6 @@ def blot(
             )
             area_ratio = dest_prep.pixel_area_sr / torch.clamp(
                 coadd_area_at_dest, min=torch.finfo(torch.float32).tiny
-            )
-            area_ratio = torch.where(
-                finite_src, area_ratio, torch.zeros_like(area_ratio)
             )
             sampled = sampled * area_ratio
         return sampled

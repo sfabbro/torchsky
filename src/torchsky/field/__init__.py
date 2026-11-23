@@ -15,13 +15,12 @@ from ..map.field.artifacts import (
     load_field_artifact as load_artifact,
     save_field_artifact as save_artifact,
 )
-from ..map.field._core_helpers import estimate_field_domain as estimate_domain
 from ..map.field.core import (
     FieldComponentDecomposition,
+    estimate_field_domain as estimate_domain,
     make_field_component_decomposition as component_decomposition,
     make_field_model as model,
 )
-from ..map.field.exposure_io import field_observation_from_exposure_file
 from ..map.field.observation_builders import (
     field_observations_from_bin_centers,
     field_observations_from_bin_edges,
@@ -226,7 +225,6 @@ __all__ = [
     "component_decomposition",
     "distribution",
     "estimate_domain",
-    "field_observation_from_exposure_file",
     "field_observations_from_bin_centers",
     "field_observations_from_bin_edges",
     "field_observations_from_ifu_cube",

@@ -1,4 +1,4 @@
-"""Opt-in source-quadrature rendering and fixed Gaussian evidence.
+"""Opt-in native source-quadrature rendering and fixed Gaussian evidence.
 
 This route uses caller-supplied source nodes and a calibrated response. It does
 not sample the field at detector centers and convolve, infer quadrature rules,
@@ -40,7 +40,7 @@ def _identifier(value: str, name: str) -> None:
 
 
 @dataclass(frozen=True, kw_only=True)
-class SourceQuadratureResponse:
+class NativeFieldResponse:
     """Fixed source-node response, sky registration and product calibration.
 
     ``source_ra_deg/dec_deg[N]`` register the quadrature's source nodes on the
@@ -192,7 +192,7 @@ class SourceQuadratureResponse:
         self.calibration.validate_evidence()
         if self._bindings() != self._binding:
             raise RuntimeError(
-                "stale evidence response binding; rebuild the source-quadrature response"
+                "stale evidence response binding; rebuild the native field response"
             )
 
     @property
@@ -273,7 +273,7 @@ class SourceQuadratureResponse:
 
 
 def _validate_observation(
-    observation: FieldObservation, response: SourceQuadratureResponse
+    observation: FieldObservation, response: NativeFieldResponse
 ) -> None:
     response.validate_evidence()
     if (
@@ -289,28 +289,28 @@ def _validate_observation(
         or observation.band_name != response.band_name
     ):
         raise ValueError(
-            "observation units and band must match the declared source-quadrature response"
+            "observation units and band must match the declared native response"
         )
     if (
         observation.psf_spec is not None and observation.psf_spec.mode != "none"
     ) or observation.psf_sigma_pix != 0:
         raise ValueError(
-            "source-quadrature response already owns PSF/pixel integration; a second PSF is invalid"
+            "native response already owns PSF/pixel integration; a second PSF is invalid"
         )
     if observation.detector_law not in (None, "gaussian"):
         raise ValueError(
-            "this calibrated source-quadrature route requires a fixed Gaussian law"
+            "this calibrated native field route requires a fixed Gaussian law"
         )
     if observation.processing_state != AdditiveProcessingState.CALIBRATED_IMAGE:
         raise ValueError(
-            "source-quadrature route requires an explicit calibrated_image processing state"
+            "native field route requires an explicit calibrated_image processing state"
         )
     if any(
         component.stage != AdditiveStage.CALIBRATED_OUTPUT
         for component in observation.additive_components
     ):
         raise ValueError(
-            "source-quadrature route supports only calibrated_output additive means"
+            "native field route supports only calibrated_output additive means"
         )
     validate_additive_components(
         observation.additive_components,
@@ -349,10 +349,10 @@ def _output_background(observation: FieldObservation) -> Tensor:
     return mean
 
 
-def render_source_quadrature_observation(
+def render_native_field_observation(
     model: nn.Module,
     observation: FieldObservation,
-    response: SourceQuadratureResponse,
+    response: NativeFieldResponse,
     *,
     forward_context: ForwardContext | None = None,
     source_chunk_size: int = 4096,
@@ -372,19 +372,19 @@ def render_source_quadrature_observation(
         observation.image.shape
     ) + _output_background(observation)
     if not bool(torch.isfinite(prediction).all()):
-        raise ValueError("combined source-quadrature prediction must be finite")
+        raise ValueError("combined native prediction must be finite")
     return prediction
 
 
-def bind_source_quadrature_likelihood(
+def bind_native_field_likelihood(
     observation: FieldObservation,
-    response: SourceQuadratureResponse,
+    response: NativeFieldResponse,
     *,
     measurement_ids: tuple[str, ...],
     provenance_id: str,
     revision: Callable[[], object] | None = None,
 ) -> GaussianLikelihoodFactor:
-    """Bind sampled [N,L] values to conditional source-quadrature Gaussian evidence.
+    """Bind sampled [N,L] values to conditional native Gaussian evidence.
 
     No nn.Module or global field is required. Precision is fixed diagonal
     inverse variance in observed product units, restricted to observation
@@ -405,7 +405,7 @@ def bind_source_quadrature_likelihood(
         or observation.weight.device != observation.image.device
     ):
         raise ValueError(
-            "source-quadrature Gaussian binding requires image-shaped inverse-variance weights"
+            "native Gaussian binding requires image-shaped inverse-variance weights"
         )
     tensors = {"image": observation.image, "weight": observation.weight}
     for name in (
@@ -458,7 +458,7 @@ def bind_source_quadrature_likelihood(
         snapshot.validate()
         if not isinstance(scene, DiscreteTargetImage):
             raise TypeError(
-                "source-quadrature linear likelihood expects sampled [N,L] tensor values"
+                "native linear likelihood expects sampled [N,L] tensor values"
             )
         result = response.forward(scene.data)
         snapshot.validate()
@@ -497,7 +497,7 @@ def bind_source_quadrature_likelihood(
 
 
 __all__ = [
-    "SourceQuadratureResponse",
-    "render_source_quadrature_observation",
-    "bind_source_quadrature_likelihood",
+    "NativeFieldResponse",
+    "render_native_field_observation",
+    "bind_native_field_likelihood",
 ]
