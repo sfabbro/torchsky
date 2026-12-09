@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `native_operator(..., layout="band", response_derivatives=True)` also
+  returns the first and second derivatives of every entry along `ζ`, the
+  stretch of each pixel's response about its centre and the LSF's log width
+  (`BandOperator.response_values`, in `RESPONSE_DERIVATIVES` order;
+  `BandOperator.apply_response_derivatives`). They come from the same kernel
+  moments, at about twice the cost of a build with the `ζ` derivative, and
+  need a spline whose `S''` is continuous (degree 3 or more, no interior
+  knot repeated more than `degree - 2` times).
+
 ### Changed
 
 - numpy 2.0 is the minimum (`numpy>=2.0`). The old `numpy>=1.20` floor was
