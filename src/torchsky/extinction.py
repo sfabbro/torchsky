@@ -192,35 +192,31 @@ def _f99_kknots(r_v: Tensor) -> Tensor:
     return torch.cat([k0, k1, k2, k3, k4, k5, k6, _f99_uv_k(x_uv, rv)], dim=-1)
 
 
-@lru_cache(maxsize=8)
-def _f99_spline_matrix(device: torch.device, dtype: torch.dtype) -> Tensor:
-    """7×7 natural-cubic system for the F99 knots (``m0 = m8 = 0``).
-
-    Cached because the knot abscissae are constants; callers solve against it
-    instead of forming an explicit inverse.
-    """
-    with torch.inference_mode(False):
-        return _f99_spline_matrix_build(device, dtype)
-
-
-def _f99_spline_matrix_build(device: torch.device, dtype: torch.dtype) -> Tensor:
-    xk = torch.tensor(_F99_XKNOTS, device=device, dtype=dtype)
-    h = xk[1:] - xk[:-1]
-    matrix = torch.zeros((7, 7), device=device, dtype=dtype)
+def _f99_spline_rows() -> tuple[tuple[float, ...], ...]:
+    """Rows of the 7×7 natural-cubic system for the F99 knots (``m0 = m8 = 0``)."""
+    xk = [float(x) for x in _F99_XKNOTS]
+    h = [b - a for a, b in zip(xk[:-1], xk[1:])]
+    rows = [[0.0] * 7 for _ in range(7)]
     for row, i in enumerate(range(1, 8)):
-        matrix[row, row] = (h[i - 1] + h[i]) / 3.0
+        rows[row][row] = (h[i - 1] + h[i]) / 3.0
         if row > 0:
-            matrix[row, row - 1] = h[i - 1] / 6.0
+            rows[row][row - 1] = h[i - 1] / 6.0
         if row < 6:
-            matrix[row, row + 1] = h[i] / 6.0
-    return matrix
+            rows[row][row + 1] = h[i] / 6.0
+    return tuple(tuple(r) for r in rows)
+
+
+#: The F99 spline system as Python floats. Callers make a tensor per call, as for
+#: the knots: a tensor cached from a first call inside a ``torch.func`` transform
+#: would belong to that transform's level and fail every later call.
+_F99_SPLINE_ROWS = _f99_spline_rows()
 
 
 def _natural_cubic_eval(x: Tensor, y_knots: Tensor) -> Tensor:
     """Evaluate the F99 natural cubic spline at inverse-micron ``x``."""
     xk = torch.tensor(_F99_XKNOTS, device=x.device, dtype=x.dtype)
     h = xk[1:] - xk[:-1]
-    matrix = _f99_spline_matrix(x.device, x.dtype)
+    matrix = torch.tensor(_F99_SPLINE_ROWS, device=x.device, dtype=x.dtype)
     rhs = (y_knots[..., 2:] - y_knots[..., 1:-1]) / h[1:] - (
         y_knots[..., 1:-1] - y_knots[..., :-2]
     ) / h[:-1]

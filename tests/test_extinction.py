@@ -162,6 +162,25 @@ def test_fitzpatrick99_matches_kbarbary_optical_anchors() -> None:
     )
 
 
+def test_fitzpatrick99_first_called_inside_nested_jvp() -> None:
+    """A first evaluation inside nested ``torch.func.jvp`` leaves nothing of the
+    transform's level behind: later calls inside and outside transforms work."""
+    wave = torch.linspace(4000.0, 9000.0, 16, dtype=torch.float64)
+    a_v = torch.tensor(0.3, dtype=torch.float64)
+    one = torch.ones_like(a_v)
+
+    def curve(a: torch.Tensor) -> torch.Tensor:
+        return fitzpatrick99(wave, a, 3.1)
+
+    (_, d1), (_, d2) = torch.func.jvp(
+        lambda z: torch.func.jvp(curve, (z,), (one,)), (a_v,), (one,)
+    )
+    _, again = torch.func.jvp(curve, (a_v,), (one,))
+    torch.testing.assert_close(d1, again)
+    torch.testing.assert_close(d1, curve(a_v) / a_v)
+    torch.testing.assert_close(d2, torch.zeros_like(d2))
+
+
 def test_calzetti_v_is_a_v() -> None:
     wave = torch.tensor([5500.0])
     mag = calzetti(wave, torch.tensor(1.0))

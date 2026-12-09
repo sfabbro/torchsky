@@ -53,6 +53,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`torch.func`, `torch.OutOfMemoryError` and the `torch.mps` RNG and memory
   helpers are used directly), and two stray FITS files under `tests/data/`.
 
+### Fixed
+
+- Fitzpatrick (1999) extinction (`fitzpatrick99`, `a_lambda(law="f99")`) no
+  longer caches its spline system as a tensor per device. A first call inside
+  a `torch.func` transform (nested `jvp`, say) cached a tensor of that
+  transform's level, and every later call failed (`escaped?`).
+
 ## [0.6.0] - 2026-11-21
 
 ### Added
