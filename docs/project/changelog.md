@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `profile_scan(..., return_variances=True)` returns the diagonal of `A⁻¹`
+  at every lag (`ScanResult.variances`, `[B, L, K, M]`): each coefficient's
+  variance at unit-weighted `χ²`. With it a sign constraint on one
+  coefficient is exact: where its estimate `â` violates it, the constrained
+  `χ²` is `χ² + â²/(A⁻¹)`. It costs one triangular inverse per lag.
 - `native_operator(..., layout="band", response_derivatives=True)` also
   returns the first and second derivatives of every entry along `ζ`, the
   stretch of each pixel's response about its centre and the LSF's log width

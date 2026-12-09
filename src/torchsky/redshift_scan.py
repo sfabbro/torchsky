@@ -83,6 +83,9 @@ class ScanResult:
             or ``None`` for ``reference="per-lag"``.
         coefficients: ``[B, L, K, M]`` float64 best-fit coefficients when
             requested, else ``None``.
+        variances: ``[B, L, K, M]`` float64 diagonal of ``A⁻¹``, each
+            coefficient's variance at unit-weighted ``χ²``, when requested,
+            else ``None``.
     """
 
     chi2: Tensor
@@ -92,6 +95,7 @@ class ScanResult:
     n_pixels: Tensor
     reference: Tensor | None = None
     coefficients: Tensor | None = None
+    variances: Tensor | None = None
 
 
 class ParabolicMinimum(NamedTuple):
@@ -506,8 +510,10 @@ def _solve(
     ridge: float,
     shape_km: tuple[int, int],
     return_coefficients: bool = True,
-) -> tuple[Tensor, Tensor | None, Tensor | None]:
-    """Reference-centred profile ``χ²`` and coefficients ``[B, L, P]``.
+    return_variances: bool = False,
+) -> tuple[Tensor, Tensor | None, Tensor | None, Tensor | None]:
+    """Reference-centred profile ``χ²``, coefficients and the diagonal of
+    ``A⁻¹`` (``[B, L, P]``: ``Σ_i (L⁻¹)_ij²``, times ``S²``).
 
     ``A`` is assembled, certified and factored in blocks of lags
     (``_SOLVE_BLOCK_BYTES``), so peak memory does not grow with ``L``. ``χ²``
@@ -579,6 +585,11 @@ def _solve(
         if return_coefficients
         else None
     )
+    variances = (
+        torch.empty(batch, n_lag, n_p, dtype=torch.float64, device=device)
+        if return_variances
+        else None
+    )
     for start, stop in blocks:
         part = _factor(
             equations,
@@ -602,8 +613,14 @@ def _solve(
         if coefficients is not None:
             step = _backward(part.factor, projected)
             coefficients[:, start:stop] = part.scale * (ref_eq + step)
+        if variances is not None:
+            eye = torch.eye(n_p, dtype=torch.float64, device=device)
+            inverse = torch.linalg.solve_triangular(
+                part.factor, eye.expand_as(part.factor), upper=False
+            )
+            variances[:, start:stop] = part.scale.square() * inverse.square().sum(-2)
     _raise_singular(singular, lags)
-    return chi2, coefficients, ref_out
+    return chi2, coefficients, ref_out, variances
 
 
 # ----------------------------------------------------------------------- public
@@ -622,6 +639,7 @@ def profile_scan(
     ridge: float = 0.0,
     outside: OutsidePolicy = "raise",
     return_coefficients: bool = False,
+    return_variances: bool = False,
 ) -> ScanResult:
     """Profile ``χ²`` of a linear template model at every integer lag, by FFT.
 
@@ -655,6 +673,10 @@ def profile_scan(
             every lag scores the same pixels. ``"raise"`` refuses positive
             weight elsewhere; ``"drop"`` zeroes it.
         return_coefficients: also return the ``[B, L, K, M]`` coefficients.
+        return_variances: also return the ``[B, L, K, M]`` diagonal of
+            ``A⁻¹``. With it, a sign constraint on one coefficient is exact:
+            where its estimate ``â`` violates it, the constrained ``χ²`` is
+            ``χ² + â²/(A⁻¹)``.
 
     Returns:
         A :class:`ScanResult`.
@@ -674,7 +696,8 @@ def profile_scan(
     ``Kp = K(K+1)/2``: ``A_(km),(k'm')`` and ``A_(km'),(k'm)`` are one
     correlation), ``~ Mp·Kp · n log n``, plus ``L · P³ / 3`` for each of two
     Cholesky factorizations per lag (the certification and the plain one) and
-    forward substitutions only, except with ``return_coefficients``. Memory is ``B · L · Mp·Kp`` float64 for the
+    forward substitutions only, except with ``return_coefficients`` (a back
+    substitution) and ``return_variances`` (``L⁻¹``, ``P³/6`` per lag). Memory is ``B · L · Mp·Kp`` float64 for the
     correlations; ``A`` is assembled, certified and factored in lag blocks of
     bounded size, and the FFT products are blocked. For an unconstrained
     redshift range the template must span the data at every lag, so
@@ -696,8 +719,14 @@ def profile_scan(
         flux, weight, templates, observed_basis, lag_tensor, template_offset, outside
     )
     shape_km = (templates.shape[0], observed_basis.shape[1])
-    chi2, coefficients, ref = _solve(
-        equations, lag_tensor, reference, ridge, shape_km, return_coefficients
+    chi2, coefficients, ref, variances = _solve(
+        equations,
+        lag_tensor,
+        reference,
+        ridge,
+        shape_km,
+        return_coefficients,
+        return_variances,
     )
     batch, n_lag = chi2.shape
     return ScanResult(
@@ -711,6 +740,9 @@ def profile_scan(
             None
             if coefficients is None
             else coefficients.reshape(batch, n_lag, *shape_km)
+        ),
+        variances=(
+            None if variances is None else variances.reshape(batch, n_lag, *shape_km)
         ),
     )
 
