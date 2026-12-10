@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - numpy 2.0 is the minimum (`numpy>=2.0`). The old `numpy>=1.20` floor was
   wrong: the bandpass integration calls `np.trapezoid`, which numpy 1.x lacks,
   and numpy 1.x has no Python 3.12 wheels before 1.26.
+- `f99_a_lambda` with a single `R_V` forms the F99 knots and spline system
+  once for every wavelength instead of once per wavelength: 4.4× faster at
+  750k wavelengths, values and derivatives unchanged.
 
 ### Removed
 

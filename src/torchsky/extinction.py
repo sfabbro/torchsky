@@ -213,7 +213,11 @@ _F99_SPLINE_ROWS = _f99_spline_rows()
 
 
 def _natural_cubic_eval(x: Tensor, y_knots: Tensor) -> Tensor:
-    """Evaluate the F99 natural cubic spline at inverse-micron ``x``."""
+    """Evaluate the F99 natural cubic spline at inverse-micron ``x`` ``[N]``.
+
+    ``y_knots`` is ``[N, 9]``, one curve per point, or ``[1, 9]``, one curve
+    for every point (one ``R_V``), whose knot system is solved once.
+    """
     xk = torch.tensor(_F99_XKNOTS, device=x.device, dtype=x.dtype)
     h = xk[1:] - xk[:-1]
     matrix = torch.tensor(_F99_SPLINE_ROWS, device=x.device, dtype=x.dtype)
@@ -225,7 +229,10 @@ def _natural_cubic_eval(x: Tensor, y_knots: Tensor) -> Tensor:
     m = torch.cat([zeros, m_int, zeros], dim=-1)
     idx = torch.searchsorted(xk, x, right=True).clamp(1, 8)
     i = idx - 1
-    batch_idx = torch.arange(x.shape[0], device=x.device)
+    if y_knots.shape[0] == 1:
+        batch_idx = torch.zeros_like(i)
+    else:
+        batch_idx = torch.arange(x.shape[0], device=x.device)
     hi = h[i]
     t = x - xk[i]
     yi = y_knots[batch_idx, i]
@@ -257,12 +264,18 @@ def _f99_uv_k(x: Tensor, r_v: Tensor) -> Tensor:
 
 
 def f99_a_lambda(wave_angstrom: Tensor, a_v: Tensor, r_v: Tensor) -> Tensor:
-    """Fitzpatrick (1999) ``A(λ)``; wavelengths in Angstrom."""
+    """Fitzpatrick (1999) ``A(λ)``; wavelengths in Angstrom.
+
+    A single ``R_V`` (``r_v.numel() == 1``) gives one curve, whose knots and
+    spline system are formed once for every wavelength.
+    """
     x = 10000.0 / wave_angstrom.clamp_min(1e-6)
     x_b, a_b, r_b = torch.broadcast_tensors(x, a_v, r_v)
     x_flat = x_b.reshape(-1)
     a_flat = a_b.reshape(-1)
     r_flat = r_b.reshape(-1)
+    if r_v.numel() == 1 and r_flat.numel() > 1:
+        r_flat = r_v.reshape(1)
     k_knots = _f99_kknots(r_flat)
     k_opt = _natural_cubic_eval(x_flat, k_knots)
     a_opt = (a_flat / r_flat) * (k_opt + r_flat)

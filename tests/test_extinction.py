@@ -198,6 +198,29 @@ def test_host_and_mw_laws_differ_in_uv() -> None:
     assert f99.item() != pytest.approx(ccm.item(), rel=0.02)
 
 
+def test_f99_one_r_v_equals_per_point_r_v() -> None:
+    from torchsky.extinction import f99_a_lambda
+
+    wave = torch.logspace(3.0, 4.5, 257, dtype=torch.float64)
+    a_v = torch.linspace(0.1, 2.0, 257, dtype=torch.float64)
+    r_one = torch.tensor(3.1, dtype=torch.float64, requires_grad=True)
+    r_each = torch.full((257,), 3.1, dtype=torch.float64, requires_grad=True)
+    one = f99_a_lambda(wave, a_v, r_one)
+    each = f99_a_lambda(wave, a_v, r_each)
+    assert torch.equal(one, each)
+    (g_one,) = torch.autograd.grad(one.sum(), r_one)
+    (g_each,) = torch.autograd.grad(each.sum(), r_each)
+    torch.testing.assert_close(g_one, g_each.sum(), rtol=1e-13, atol=0.0)
+    dw = torch.ones_like(wave)
+    _, t_one = torch.func.jvp(
+        lambda w: f99_a_lambda(w, a_v, r_one.detach()), (wave,), (dw,)
+    )
+    _, t_each = torch.func.jvp(
+        lambda w: f99_a_lambda(w, a_v, r_each.detach()), (wave,), (dw,)
+    )
+    assert torch.equal(t_one, t_each)
+
+
 def test_f99_optional_dust_extinction_parity() -> None:
     pytest.importorskip("dust_extinction")
     pytest.importorskip("astropy.units")
