@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `native_operator` forms each piece's entries for every output (the weight,
+  the `ζ` derivative and the response derivatives) from one set of
+  coefficients in its span's power basis, accumulated output by output and
+  placed in the band with one scatter. The `ζ` derivative is the response's
+  first row and is no longer computed twice. A band build with response
+  derivatives takes about 18% less time; values agree to `3e-13` relative.
 - numpy 2.0 is the minimum (`numpy>=2.0`). The old `numpy>=1.20` floor was
   wrong: the bandpass integration calls `np.trapezoid`, which numpy 1.x lacks,
   and numpy 1.x has no Python 3.12 wheels before 1.26.

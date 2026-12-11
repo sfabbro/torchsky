@@ -771,17 +771,23 @@ def _moments_by_parts(
     ratio = s / h
     ends = torch.stack([v0, v1], dim=-1)  # [M, end]
     xs = torch.stack([x0, x1], dim=-1)
-    # c_k(end) = Σ_e s_e (−side_e)^k σ (σ/h)^k j_{k+1}(y_e(end)), side +1 left of e.
-    coef = [torch.zeros_like(ends) for _ in range(p + 1)]
-    for edge, edge_sign in ((e_a, 1.0), (e_b, -1.0)):
-        side = torch.where(v0 < edge, 1.0, -1.0).to(dtype)
-        y = side.unsqueeze(-1) * (edge.unsqueeze(-1) - ends) / safe.unsqueeze(-1)
-        tails = _tail_integrals(y, p + 1)
-        factor = (edge_sign * s).unsqueeze(-1)  # σ = 0 removes the tails
-        step = (-side * ratio).unsqueeze(-1)
-        for k in range(p + 1):
-            coef[k] = torch.addcmul(coef[k], factor, tails[k])
-            factor = factor * step
+    # c_k(end) = Σ_e s_e (−side_e)^k σ (σ/h)^k j_{k+1}(y_e(end)), side +1 left
+    # of e; both edges at once on [M, edge, end].
+    edges = torch.stack([e_a, e_b], dim=-1)
+    side = torch.where(v0.unsqueeze(-1) < edges, 1.0, -1.0).to(dtype)
+    y = (
+        side.unsqueeze(-1)
+        * (edges.unsqueeze(-1) - ends.unsqueeze(-2))
+        / safe[:, None, None]
+    )
+    tails = _tail_integrals(y, p + 1)
+    edge_sign = torch.tensor([1.0, -1.0], dtype=dtype, device=v0.device)
+    factor = (edge_sign * s.unsqueeze(-1)).unsqueeze(-1)  # σ = 0 removes the tails
+    step = (-side * ratio.unsqueeze(-1)).unsqueeze(-1)
+    coef = []
+    for k in range(p + 1):
+        coef.append((factor * tails[k]).sum(dim=-2))
+        factor = factor * step
     powers = _powers(xs, p)
     inside = ((v0 >= e_a) & (v0 < e_b)).to(dtype) * h
     out = []
@@ -848,9 +854,8 @@ RESPONSE_DERIVATIVES: tuple[tuple[str, ...], ...] = (
 )
 
 
-def _response_weights(
+def _entry_terms(
     moments: Tensor,
-    tables: list[Tensor],
     mass: Tensor,
     h: Tensor,
     xc: Tensor,
@@ -860,8 +865,17 @@ def _response_weights(
     e_a: Tensor,
     e_b: Tensor,
     p: int,
-) -> Tensor:
-    """:data:`RESPONSE_DERIVATIVES` of each piece's entries, ``[9, M, p + 1]``.
+    *,
+    derivative: bool,
+    response: bool,
+) -> list[list[tuple[int, Tensor]]]:
+    """Each output's entries in the pieces' power bases, ``[[(m, g_m), ...], ...]``.
+
+    Entry ``b`` of output ``o`` on piece ``i`` is ``Σ g_m[i] C[m][i, b]`` over
+    the terms of ``o`` (:func:`_span_power_basis`). Output 0 is the weight,
+    ``g_m = μ_m`` over the kernel's mass ``mass``; with ``response`` the
+    :data:`RESPONSE_DERIVATIVES` follow, the first being ``∂weight/∂ζ``,
+    which ``derivative`` alone adds by itself.
 
     A pixel's model is ``m = ∫ K(w) S(c + w) dw``, ``K`` its kernel about its
     centre ``c``. ``ζ`` moves ``c`` by ``−1``; the stretch ``λ`` dilates
@@ -872,15 +886,21 @@ def _response_weights(
     combination of ``m!/(m − n)! h^{−n} μ_{m−n}`` and ``xc``, ``c`` in the
     piece's ``x``, except ``∫ K S''''`` at ``p = 3``: ``S'''`` is constant on
     the piece, so that one is ``S''' [ΔK(v0) − ΔK(v1)]``. ``s`` is the row's
-    ``σ``, ``mass`` its kernel's mass.
+    ``σ``.
     """
     mu = (moments / mass.unsqueeze(-1)).unbind(-1)
+    n_d = len(RESPONSE_DERIVATIVES) if response else int(derivative)
+    terms: list[list[tuple[int, Tensor]]] = [
+        [(m, mu[m]) for m in range(p + 1)],
+        *([] for _ in range(n_d)),
+    ]
+    if n_d == 0:
+        return terms
     inv_h = 1.0 / h
     inv_h2 = inv_h * inv_h
     s2 = s * s
-    out = moments.new_zeros(len(RESPONSE_DERIVATIVES), *moments.shape)
     ends = None
-    if p == 3:
+    if response and p == 3:
         # ΔK at the piece's ends, mirrored past the pixel's centre for precision.
         safe = torch.where(s > 0.0, s, torch.ones_like(s))
         centre = 0.5 * (e_a + e_b)
@@ -894,33 +914,34 @@ def _response_weights(
 
         ends = (kernel(v0) - kernel(v1)) / mass
     for m in range(1, p + 1):
-        table = tables[m]
 
-        def add(k: int, c: Tensor, table: Tensor = table) -> None:
-            out[k].addcmul_(c.unsqueeze(-1), table)
+        def add(o: int, g: Tensor, m: int = m) -> None:
+            terms[o].append((m, g))
 
-        add(0, -(m * inv_h) * mu[m - 1])
-        add(1, m * (mu[m] - xc * mu[m - 1]))
+        add(1, -(m * inv_h) * mu[m - 1])
+        if not response:
+            continue
+        add(2, m * (mu[m] - xc * mu[m - 1]))
         if m < 2:
             continue
         c2 = m * (m - 1)
         f2 = c2 * inv_h2 * mu[m - 2]
-        add(2, s2 * f2)
-        add(3, f2)
-        add(4, -(c2 * inv_h) * (mu[m - 1] - xc * mu[m - 2]))
-        add(6, c2 * (mu[m] - 2.0 * xc * mu[m - 1] + xc * xc * mu[m - 2]))
-        g3 = f4 = torch.zeros_like(f2)
+        add(3, s2 * f2)
+        add(4, f2)
+        add(5, -(c2 * inv_h) * (mu[m - 1] - xc * mu[m - 2]))
+        add(7, c2 * (mu[m] - 2.0 * xc * mu[m - 1] + xc * xc * mu[m - 2]))
+        g3 = f4 = None
         if m >= 3:
             c3 = c2 * (m - 2)
-            add(5, -s2 * (c3 * inv_h2 * inv_h) * mu[m - 3])
+            add(6, -s2 * (c3 * inv_h2 * inv_h) * mu[m - 3])
             g3 = c3 * inv_h2 * (mu[m - 2] - xc * mu[m - 3])
         if m >= 4:
             f4 = (c2 * (m - 2) * (m - 3)) * inv_h2 * inv_h2 * mu[m - 4]
         elif ends is not None and m == p:
             f4 = math.factorial(p) * inv_h2 * inv_h * ends
-        add(7, s2 * (2.0 * f2 + g3))
-        add(8, s2 * (2.0 * f2 + s2 * f4))
-    return out
+        add(8, s2 * (2.0 * f2 if g3 is None else 2.0 * f2 + g3))
+        add(9, s2 * (2.0 * f2 if f4 is None else 2.0 * f2 + s2 * f4))
+    return terms
 
 
 def _group_by_response(
@@ -1621,7 +1642,7 @@ def _operator_rows(
     With ``derivative`` the next tensor holds ``∂weight/∂ζ`` on the same
     entries (see :func:`native_operator`), and with ``response`` the last
     one ``[9, nnz]`` the response derivatives (:data:`RESPONSE_DERIVATIVES`,
-    :func:`_response_weights`). With ``as_band`` the first two are each
+    :func:`_entry_terms`). With ``as_band`` the first two are each
     row's first column and entry count instead (``[n_rows]``; 0 and 0 for
     rows without entries); the weights are the same, row by row.
 
@@ -1727,40 +1748,34 @@ def _operator_rows(
             p,
         )
         moments = moments.index_put((pick,), part)
-    weight = moments.new_zeros(moments.shape)
-    d_weight = moments.new_zeros(moments.shape) if derivative else None
-    tables = [power_basis[j][brk - power_offset] for j in range(p + 1)]
-    for j, table in enumerate(tables):
-        weight = torch.addcmul(weight, moments[:, j : j + 1], table)
-        if d_weight is not None and j >= 1:
-            # B' = Σ_j (j/h) C[j] x^{j−1}, so ∫ ΔK B' = Σ_j (j/h) C[j] μ_{j−1}.
-            scale = (moments[:, j - 1] * (j / h)).unsqueeze(-1)
-            d_weight = torch.addcmul(d_weight, scale, table)
     # Mass of the truncated kernel: Δ − 2σ (j_1(n) − j_1(n + Δ/σ)).
     delta = b - a
     n_t = torch.as_tensor(n_sigma, dtype=a.dtype, device=device)
     (j_n,) = _tail_integrals(n_t.expand_as(delta), 1)
     (j_far,) = _tail_integrals(n_t + delta / torch.where(sigma > 0.0, sigma, 1.0), 1)
     mass = delta - 2.0 * sigma * (j_n - j_far)
-    weight = weight / mass[row].unsqueeze(-1)
-    if d_weight is not None:
-        # m = ∫ ΔK S(v) dv / M with v = u − ζ: ∂m/∂ζ = −∫ ΔK S'(v) dv / M.
-        d_weight = -d_weight / mass[row].unsqueeze(-1)
-    r_weight = None
-    if response:
-        r_weight = _response_weights(
-            moments,
-            tables,
-            mass[row],
-            h,
-            (0.5 * (e_a + e_b) - t0) / h,
-            s,
-            v0,
-            v1,
-            e_a,
-            e_b,
-            p,
-        )
+    terms = _entry_terms(
+        moments,
+        mass[row],
+        h,
+        (0.5 * (e_a + e_b) - t0) / h,
+        s,
+        v0,
+        v1,
+        e_a,
+        e_b,
+        p,
+        derivative=derivative,
+        response=response,
+    )
+    # entries[o, b, i] = Σ g_m[i] C[m][i, b], output-major so that each term
+    # is one multiply-add over [p + 1, M] and the coalescing one scatter.
+    local = brk - power_offset
+    basis = [power_basis[m].index_select(1, local) for m in range(p + 1)]
+    entries = moments.new_zeros(len(terms), p + 1, v0.numel())
+    for o, output in enumerate(terms):
+        for m, g in output:
+            entries[o].addcmul_(basis[m], g)
 
     # Coalesce: each row's columns form one contiguous band.
     col0 = span - p
@@ -1773,11 +1788,15 @@ def _operator_rows(
     band = torch.where(has_pieces, band_hi - torch.where(has_pieces, band_lo, 0) + 1, 0)
     nnz = int(band.sum())
     band_off = band.cumsum(0) - band
+    n_out = entries.shape[0]
+    # Piece i's entry b goes to its row's column col0 − band_lo + b.
     target = (
-        (band_off[row] + col0 - band_lo[row]).unsqueeze(-1)
-        + torch.arange(p + 1, device=device)
+        torch.arange(p + 1, device=device).unsqueeze(-1)
+        + (band_off[row] + col0 - band_lo[row])
     ).reshape(-1)
-    values = weight.new_zeros(nnz).index_add(0, target, weight.reshape(-1))
+    summed = entries.new_zeros(n_out, nnz).index_add_(
+        1, target, entries.reshape(n_out, -1)
+    )
     if as_band:
         out_row, out_col = torch.where(has_pieces, band_lo, 0), band
     else:
@@ -1785,18 +1804,11 @@ def _operator_rows(
         out_col = (
             band_lo[out_row] + torch.arange(nnz, device=device) - band_off[out_row]
         )
-    out: tuple[Tensor, ...] = (out_row, out_col, values)
-    if d_weight is not None:
-        d_values = d_weight.new_zeros(nnz).index_add(0, target, d_weight.reshape(-1))
-        out = (*out, d_values)
-    if r_weight is not None:
-        n_r = r_weight.shape[0]
-        # One flat index_add over [n_r, nnz]: derivative k's entries at k·nnz.
-        r_target = (torch.arange(n_r, device=device) * nnz).unsqueeze(-1) + target
-        r_values = r_weight.new_zeros(n_r * nnz).index_add_(
-            0, r_target.reshape(-1), r_weight.reshape(-1)
-        )
-        out = (*out, r_values.reshape(n_r, nnz))
+    out: tuple[Tensor, ...] = (out_row, out_col, summed[0])
+    if derivative:
+        out = (*out, summed[1])
+    if response:
+        out = (*out, summed[1:])
     return out
 
 
@@ -1974,7 +1986,11 @@ def native_operator(
     brk_lo, brk_hi, n_total = (
         int(v) for v in torch.cat([brk_range, cum[-1:]]).tolist()
     )
-    power_basis = _span_power_basis(knots_t, break_span[brk_lo : brk_hi + 1], degree)
+    # Transposed, [p + 1, n_spans]: each piece gathers its span's column.
+    power_basis = [
+        c.T.contiguous()
+        for c in _span_power_basis(knots_t, break_span[brk_lo : brk_hi + 1], degree)
+    ]
     n_chunks = max(1, -(-n_total // _PIECE_CHUNK))
     budget = torch.arange(1, n_chunks, device=device) * _PIECE_CHUNK
     cuts = (torch.searchsorted(cum, budget) + 1).tolist()
