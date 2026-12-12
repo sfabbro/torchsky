@@ -36,16 +36,18 @@ static double ndtr(double x) {
     return y > 0.0 ? 1.0 - r : r;
 }
 
-/* out[k - 1] = j_k(y), k = 1..order: repeated integrals of the normal tail. */
+/* out[k] = j_k(y), k = 0..order: repeated integrals of the normal tail,
+ * j_0 = Φ(−y). */
 static void tail_integrals(double y, int order, double y_max, double *out) {
     if (y > y_max) y = y_max;
     double prev2 = exp(-0.5 * y * y) * INV_SQRT_2PI;
     double prev1 = ndtr(-y);
+    out[0] = prev1;
     for (int k = 1; k <= order; ++k) {
         double next = (prev2 - y * prev1) * (1.0 / k);
         prev2 = prev1;
         prev1 = next;
-        out[k - 1] = next;
+        out[k] = next;
     }
 }
 
@@ -119,10 +121,10 @@ void band_geometry(int64_t r0, int64_t r1, const double *a, const double *b,
     }
 }
 
-/* j_1 .. j_order of both edges at a bound v: y_e = |e − v|/σ, the distance
+/* j_0 .. j_order of both edges at a bound v: y_e = |e − v|/σ, the distance
  * on the piece's side of e, so neighbouring pieces share it. */
 static void bound_tails(double v, double ea, double eb, double safe, int order,
-                        double y_max, double t[2][P_MAX + 2]) {
+                        double y_max, double t[2][P_MAX + 3]) {
     tail_integrals(fabs(ea - v) / safe, order, y_max, t[0]);
     tail_integrals(fabs(eb - v) / safe, order, y_max, t[1]);
 }
@@ -131,7 +133,7 @@ static void bound_tails(double v, double ea, double eb, double safe, int order,
  * tails at the piece's ends. */
 static void moments_by_parts(double x0, double x1, double h, double v0,
                              double ea, double eb, double s, int p,
-                             double t0[2][P_MAX + 2], double t1[2][P_MAX + 2],
+                             double t0[2][P_MAX + 3], double t1[2][P_MAX + 3],
                              double *mu) {
     double ratio = s / h;
     double xs[2] = {x0, x1}, edges[2] = {ea, eb};
@@ -142,8 +144,8 @@ static void moments_by_parts(double x0, double x1, double h, double v0,
         double step = -side * ratio;
         double factor = (e == 0 ? 1.0 : -1.0) * s;
         for (int k = 0; k <= p; ++k) {
-            coef[k][0] += factor * t0[e][k];
-            coef[k][1] += factor * t1[e][k];
+            coef[k][0] += factor * t0[e][k + 1];
+            coef[k][1] += factor * t1[e][k + 1];
             factor *= step;
         }
     }
@@ -192,6 +194,16 @@ static void moments_by_quadrature(double x0, double x1, double v0, double v1,
 static double kernel_at(double v, double ea, double eb, double safe) {
     double side = v < 0.5 * (ea + eb) ? 1.0 : -1.0;
     return side * (ndtr(side * (v - ea) / safe) - ndtr(side * (v - eb) / safe));
+}
+
+/* kernel_at from the edges' j_0 = Φ(−|e − v|/σ) at v (bound_tails), as
+ * Φ(x) = j_0 for x <= 0 and 1 − j_0 above. */
+static double kernel_from_tails(double v, double ea, double eb,
+                                const double t[2][P_MAX + 3]) {
+    double side = v < 0.5 * (ea + eb) ? 1.0 : -1.0;
+    double fa = side * (v - ea) <= 0.0 ? t[0][0] : 1.0 - t[0][0];
+    double fb = side * (v - eb) <= 0.0 ? t[1][0] : 1.0 - t[1][0];
+    return side * (fa - fb);
 }
 
 /*
@@ -250,8 +262,8 @@ void band_fill(int64_t r0, int64_t r1, int64_t n_rows, const double *a,
     int pp = (int)p;
     int no = (int)n_out;
     int has_ends = no > 2 && pp == 3;
-    double j_n;
-    tail_integrals(n_sigma, 1, tail_y_max, &j_n);
+    double j_n[2];
+    tail_integrals(n_sigma, 1, tail_y_max, j_n);
     int64_t stride = (p + 1) * n_power;
     int64_t plane = n_rows * w;
     for (int64_t i = r0; i < r1; ++i) {
@@ -261,12 +273,12 @@ void band_fill(int64_t r0, int64_t r1, int64_t n_rows, const double *a,
         double ea = a[i], eb = b[i], s = sigma[i];
         double safe = s > 0.0 ? s : 1.0;
         /* Mass of the truncated kernel: Δ − 2σ (j_1(n) − j_1(n + Δ/σ)). */
-        double delta = eb - ea, j_far;
-        tail_integrals(n_sigma + delta / safe, 1, tail_y_max, &j_far);
-        double mass = delta - 2.0 * s * (j_n - j_far);
+        double delta = eb - ea, j_far[2];
+        tail_integrals(n_sigma + delta / safe, 1, tail_y_max, j_far);
+        double mass = delta - 2.0 * s * (j_n[1] - j_far[1]);
         /* The tails and ΔK at the piece's start, carried from the previous
          * piece's end when it computed them. */
-        double tails[2][2][P_MAX + 2];
+        double tails[2][2][P_MAX + 3];
         int cur = 0, have_tails = 0;
         double k_start = has_ends ? kernel_at(r.lo, ea, eb, safe) : 0.0;
         /* Merge [lo, a, b, hi] with the breakpoints; an edge goes before an
@@ -292,23 +304,25 @@ void band_fill(int64_t r0, int64_t r1, int64_t n_rows, const double *a,
             double h = knots[span + 1] - t0;
             double x0 = (v0 - t0) / h, x1 = (v1 - t0) / h;
             double mu[P_MAX + 1];
+            double k_end = 0.0;
             if (h < by_parts_sigma * s) {
                 moments_by_quadrature(x0, x1, v0, v1, ea, eb, s, pp, gauss_t, gauss_w,
                                       (int)n_gauss, mu);
                 have_tails = 0;
+                if (has_ends) k_end = kernel_at(v1, ea, eb, safe);
             } else {
                 if (!have_tails)
                     bound_tails(v0, ea, eb, safe, pp + 1, tail_y_max, tails[cur]);
                 bound_tails(v1, ea, eb, safe, pp + 1, tail_y_max, tails[1 - cur]);
                 moments_by_parts(x0, x1, h, v0, ea, eb, s, pp, tails[cur], tails[1 - cur],
                                  mu);
+                if (has_ends) k_end = kernel_from_tails(v1, ea, eb, tails[1 - cur]);
                 cur = 1 - cur;
                 have_tails = 1;
             }
             for (int m = 0; m <= pp; ++m) mu[m] /= mass;
             double ends = 0.0;
             if (has_ends) {
-                double k_end = kernel_at(v1, ea, eb, safe);
                 ends = (k_start - k_end) / mass;
                 k_start = k_end;
             }

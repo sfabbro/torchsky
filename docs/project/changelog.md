@@ -62,6 +62,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `native_operator` keeps a knot vector's breakpoints, the span starting at
+  each and every span's power basis while the knot tensor lives and is not
+  modified in place, instead of forming them at every build: an operator
+  rebuilt at each step of a fit forms them once. The run-time band kernel
+  takes the kernel at each piece boundary from the tail integrals it has
+  already evaluated there, and splits a build's rows over the threads by
+  their work, so one spectrum's rows reach every thread. A band build with
+  response derivatives of one BOSS-size spectrum takes 47 ms instead of 66
+  on one thread and 30 instead of 40 on four; values agree with the torch
+  build as before.
 - `native_operator` forms each piece's entries for every output (the weight,
   the `ζ` derivative and the response derivatives) from one set of
   coefficients in its span's power basis, accumulated output by output and

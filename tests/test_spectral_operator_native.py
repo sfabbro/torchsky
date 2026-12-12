@@ -9,6 +9,7 @@ import pytest
 import torch
 
 import torchsky._native_kernels as _native
+import torchsky.spectral_operator as so
 from torchsky.spectral_operator import native_operator, pixel_response
 
 F64 = torch.float64
@@ -78,6 +79,31 @@ def test_native_band_matches_the_torch_band(monkeypatch, fine):
     _close(got.values, ref.values)
     _close(got.zeta_values, ref.zeta_values)
     _close(got.response_values, ref.response_values)
+
+
+def test_knot_tables_are_kept_while_the_knots_live_unmodified(monkeypatch):
+    knots = _knots(60, 3)
+    response = _response(2, 90, float(knots[4] - knots[3]), seed=4)
+    zeta = torch.tensor(1.0e-4, dtype=F64)
+    kw = {"outside": "zero", "layout": "band", "response_derivatives": True}
+    first, ref = _both(monkeypatch, knots, response, zeta, **kw)
+    tables = so._knot_tables(knots, 3)
+    assert so._knot_tables(knots, 3) is tables
+    again = native_operator(knots, response, zeta, **kw)
+    assert torch.equal(again.values, first.values)
+    assert torch.equal(again.response_values, first.response_values)
+    # Moved in place: the tables follow the knots.
+    with torch.no_grad():
+        knots += 0.001
+    assert so._knot_tables(knots, 3) is not tables
+    moved = native_operator(knots, response, zeta - 0.001, **kw)
+    _close(moved.values, ref.values, 1e-9)
+    # Another degree, a gradient or a freed tensor keeps nothing stale.
+    assert so._knot_tables(knots, 2)[2].shape[:2] == (3, 3)
+    assert so._knot_tables(knots.clone().requires_grad_(), 3)[2] is None
+    key = id(knots)
+    del knots, tables
+    assert key not in so._KNOT_TABLES
 
 
 @pytest.mark.parametrize("degree", [1, 2, 4])

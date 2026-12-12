@@ -29,6 +29,7 @@ import ctypes
 import itertools
 import math
 import warnings
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Literal, overload
@@ -732,6 +733,50 @@ def _span_power_basis(knots: Tensor, span: Tensor, degree: int) -> list[Tensor]:
         * (h**m / math.factorial(m)).unsqueeze(-1)
         for m in range(p + 1)
     ]
+
+
+_KNOT_TABLES: dict[int, tuple[weakref.ref, int, int, tuple]] = {}
+
+
+def _knot_tables(knots: Tensor, degree: int) -> tuple[Tensor, Tensor, Tensor | None]:
+    """The breakpoints, the span that starts at each and every span's power basis.
+
+    Returns ``breaks``, ``break_span`` (knot index of the span starting at each
+    breakpoint, the last copy of a repeated knot; the domain end, which
+    starts none, is clamped to the last span) and ``table``
+    ``[p + 1 (power), p + 1 (entry), n_breaks]``, :func:`_span_power_basis`
+    of every ``break_span`` transposed, or ``None`` for knots with a gradient
+    (the rows are then built by torch on the spans they reach). They depend
+    on the knots alone, so they are kept while the knot tensor lives and is
+    not modified in place: an operator rebuilt at each step of a fit
+    computes them once. Nothing is kept under a ``torch.func`` transform or
+    for an inference tensor, which has no version counter.
+    """
+    keep = not (
+        knots.requires_grad
+        or knots.is_inference()
+        or torch._C._are_functorch_transforms_active()
+    )
+    key = id(knots)
+    hit = _KNOT_TABLES.get(key) if keep else None
+    if hit is not None and hit[0]() is knots and hit[1:3] == (knots._version, degree):
+        return hit[3]
+    n_basis = knots.numel() - degree - 1
+    breaks = torch.unique_consecutive(knots[degree : n_basis + 1])
+    break_span = (torch.searchsorted(knots, breaks, right=True) - 1).clamp(
+        degree, n_basis - 1
+    )
+    table = None
+    if not knots.requires_grad:
+        table = torch.stack(
+            [c.T for c in _span_power_basis(knots, break_span, degree)]
+        ).contiguous()
+    tables = (breaks, break_span, table)
+    if keep:
+        if hit is None or hit[0]() is not knots:
+            weakref.finalize(knots, _KNOT_TABLES.pop, key, None)
+        _KNOT_TABLES[key] = (weakref.ref(knots), knots._version, degree, tables)
+    return tables
 
 
 def _powers(x: Tensor, p: int) -> list[Tensor]:
@@ -1896,8 +1941,7 @@ def _native_band(
     knots: Tensor,
     breaks: Tensor,
     break_span: Tensor,
-    power_basis: list[Tensor],
-    power_offset: int,
+    table: Tensor | None,
     degree: int,
     n_out: int,
 ) -> tuple[Tensor, Tensor, Tensor] | None:
@@ -1909,13 +1953,15 @@ def _native_band(
     row on CPU threads. ``None`` where the kernel is not available or does
     not apply (a device other than the CPU, a gradient, a ``torch.func``
     transform, degree above 7); the caller then runs the torch code.
+    ``table`` is every breakpoint's span power basis (:func:`_knot_tables`).
     """
     if (
-        a.device.type != "cpu"
+        table is None
+        or a.device.type != "cpu"
         or degree > 7
         or (
             torch.is_grad_enabled()
-            and any(t.requires_grad for t in (a, b, sigma, *power_basis))
+            and any(t.requires_grad for t in (a, b, sigma, table))
         )
         or torch._C._are_functorch_transforms_active()
     ):
@@ -1927,7 +1973,7 @@ def _native_band(
     keep = keep.to(torch.bool).contiguous()
     knots, breaks = knots.detach().contiguous(), breaks.detach().contiguous()
     break_span = break_span.contiguous()
-    table = torch.stack([c.detach() for c in power_basis]).contiguous()
+    power = table.detach().contiguous()
     n_rows, n_breaks = a.numel(), breaks.numel()
     start = torch.zeros(n_rows, dtype=torch.int64)
     width = torch.zeros(n_rows, dtype=torch.int64)
@@ -1954,15 +2000,20 @@ def _native_band(
             i64(r0), i64(r1), i64(n_rows), ptr(a.data_ptr()), ptr(b.data_ptr()),
             ptr(sigma.data_ptr()), ptr(keep.data_ptr()), f64(n_sigma),
             ptr(knots.data_ptr()), ptr(breaks.data_ptr()), i64(n_breaks),
-            ptr(break_span.data_ptr()), ptr(table.data_ptr()), i64(power_offset),
-            i64(table.shape[-1]), i64(degree), ptr(gauss_t.data_ptr()),
+            ptr(break_span.data_ptr()), ptr(power.data_ptr()), i64(0),
+            i64(power.shape[-1]), i64(degree), ptr(gauss_t.data_ptr()),
             ptr(gauss_w.data_ptr()), i64(_GAUSS_NODES), f64(_BY_PARTS_SPAN_SIGMA),
             f64(_TAIL_Y_MAX), i64(n_out), ptr(start.data_ptr()), i64(w),
             ptr(values.data_ptr()),
         )  # fmt: skip
 
     if w:
-        _native_kernels.parallel_rows(fill, n_rows)
+        # A row fills about w pieces of (degree + 1)² entries an output, each
+        # piece after a handful of normal tail evaluations: chunks get the
+        # apply's work quantum (_native_apply), so one spectrum's rows reach
+        # every thread.
+        grain = max(16, 65536 // (w * n_out * (degree + 1) ** 2))
+        _native_kernels.parallel_rows(fill, n_rows, grain=grain)
     return start, width, values
 
 
@@ -2109,12 +2160,7 @@ def native_operator(
             "to model them with S = 0 there and mask them via covered"
         )
 
-    breaks = torch.unique_consecutive(knots_t[degree : n_basis + 1])
-    # Knot index of the span that starts at each breakpoint (last copy of a
-    # repeated knot); the domain end has none and is clamped to the last span.
-    break_span = (torch.searchsorted(knots_t, breaks, right=True) - 1).clamp(
-        degree, n_basis - 1
-    )
+    breaks, break_span, table = _knot_tables(knots_t, degree)
     n_pix = lower.shape[-1]
     flat = [t.reshape(-1) for t in (a, b, sigma.expand_as(a), keep.expand_as(a))]
     kept = flat[3]
@@ -2140,22 +2186,19 @@ def native_operator(
     brk_lo, brk_hi, n_total = (
         int(v) for v in torch.cat([brk_range, cum[-1:]]).tolist()
     )
-    # Transposed, [p + 1, n_spans]: each piece gathers its span's column.
-    power_basis = [
-        c.T.contiguous()
-        for c in _span_power_basis(knots_t, break_span[brk_lo : brk_hi + 1], degree)
-    ]
     n_out = 1 + (
         len(RESPONSE_DERIVATIVES) if response_derivatives else int(return_derivative)
     )
     built_band = _native_band(
-        *flat,
+        flat[0],
+        flat[1],
+        flat[2],
+        flat[3],
         response.n_sigma,
         knots_t,
         breaks,
         break_span,
-        power_basis,
-        brk_lo,
+        table,
         degree,
         n_out,
     )
@@ -2186,6 +2229,11 @@ def native_operator(
             n_coefficients=n_basis,
             zeta_derivative=values[1][in_band] if return_derivative else None,
         )
+    # Transposed, [p + 1, n_spans]: each piece gathers its span's column.
+    power_basis = [
+        c.T.contiguous()
+        for c in _span_power_basis(knots_t, break_span[brk_lo : brk_hi + 1], degree)
+    ]
     n_chunks = max(1, -(-n_total // _PIECE_CHUNK))
     budget = torch.arange(1, n_chunks, device=device) * _PIECE_CHUNK
     cuts = (torch.searchsorted(cum, budget) + 1).tolist()
