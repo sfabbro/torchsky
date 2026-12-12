@@ -185,10 +185,13 @@ def angular_pair_counts(
     cl = _classes(left_label, n_left_labels, n, dev, "left_label")
     cr = _classes(right_label, n_right_labels, m, dev, "right_label")
     nb = int(e.numel()) - 1
-    nr = 1 if rl is None else int(n_regions)
+    # _labels and _classes reject a count without its labels and labels without a count.
+    nr = 1 if n_regions is None else int(n_regions)
+    n_ll = 1 if n_left_labels is None else int(n_left_labels)
+    n_rl = 1 if n_right_labels is None else int(n_right_labels)
     shape = (
-        *(() if cl is None else (int(n_left_labels),)),
-        *(() if cr is None else (int(n_right_labels),)),
+        *(() if cl is None else (n_ll,)),
+        *(() if cr is None else (n_rl,)),
         *(() if rl is None else (nr, nr)),
         nb,
     )
@@ -216,12 +219,12 @@ def angular_pair_counts(
         if p != 0.0:
             pw = pw * (sep / e[0]).pow(-p)
         stride = nb
-        if rl is not None:
+        if rl is not None and rr is not None:
             b = (rl[li] * nr + rr[rj]) * nb + b
             stride *= nr * nr
         if cr is not None:
             b = cr[rj] * stride + b
-            stride *= int(n_right_labels)
+            stride *= n_rl
         if cl is not None:
             b = cl[li] * stride + b
         out = out.index_add(0, b, pw)
@@ -241,6 +244,8 @@ def _sums(w: Tensor, r: Tensor | None, n_regions: int | None):
     tot, sq = w.sum(), (w * w).sum()
     if r is None:
         return tot, sq, None, None
+    if n_regions is None:
+        raise ValueError("region labels need n_regions")
     per = torch.zeros(int(n_regions), dtype=w.dtype, device=w.device)
     per_sq = torch.zeros_like(per)
     per = per.index_add(0, r, w)
@@ -318,7 +323,7 @@ def angular_cross_correlation(
     w2, _, w2_k, _ = _sums(d2[2], d2[3], n_regions)
     wr, _, wr_k, _ = _sums(r2[2], r2[3], n_regions)
     e = _edges(edges_arcsec, dev)
-    if region_of is None:
+    if wr_k is None or w2_k is None:  # no region_of
         return AngularCorrelation(e, dd * wr / (dr * w2) - 1.0)
     w = dd.sum((0, 1)) * wr / (dr.sum((0, 1)) * w2) - 1.0
     jk = _leave_one_out(dd) * wr_k[:, None] / (_leave_one_out(dr) * w2_k[:, None]) - 1.0
@@ -334,7 +339,7 @@ def _landy_szalay(dd, dr, rr, d, r, n_regions, edges) -> AngularCorrelation:
         rrn = rr_ / (wr_ * wr_ - sr_)
         return (dd_ / (wd_ * wd_ - sd_) - 2.0 * dr_ / (wd_ * wr_) + rrn) / rrn
 
-    if d[3] is None:
+    if wd_k is None or sd_k is None or wr_k is None or sr_k is None:  # no regions
         return AngularCorrelation(edges, ls(dd, dr, rr, wd, sd, wr, sr))
     w = ls(dd.sum((0, 1)), dr.sum((0, 1)), rr.sum((0, 1)), wd, sd, wr, sr)
     jk = ls(_leave_one_out(dd), _leave_one_out(dr), _leave_one_out(rr),
@@ -396,6 +401,8 @@ def _label_sums(
     tot = torch.zeros(n_labels, dtype=w.dtype, device=w.device).index_add(0, lab, w)
     if region is None:
         return tot, None
+    if n_regions is None:
+        raise ValueError("region labels need n_regions")
     nr = int(n_regions)
     per = torch.zeros(n_labels * nr, dtype=w.dtype, device=w.device)
     per = per.index_add(0, lab * nr + region, w).reshape(n_labels, nr)
@@ -492,7 +499,7 @@ def clustering_redshift(
     labelled = unknown_label is not None
     ul = _classes(unknown_label, n_unknown_labels, int(u[0].numel()), dev,
                   "unknown_label")  # fmt: skip
-    ns = int(n_unknown_labels) if labelled else 1
+    ns = 1 if n_unknown_labels is None else int(n_unknown_labels)
     w_u, w_u_k = _label_sums(u[2], ul, ns, u[3], n_regions)
     if bool((w_u.detach() == 0).any()):
         raise ValueError("every unknown bin needs a nonzero total weight")
@@ -511,7 +518,7 @@ def clustering_redshift(
     dr_t = dr.sum((-3, -2)) if regions else dr
     w_ur = (du_t[..., 0] * w_r[0] / (dr_t[:, None, 0] * w_u[None, :]) - 1.0).T
     jk_ur = None
-    if regions:  # [R, K, S] -> [R, S, K]
+    if w_r_k is not None and w_u_k is not None:  # regions: [R, K, S] -> [R, S, K]
         jk_ur = (
             _leave_one_out(du)[..., 0] * w_r_k[:, None, :1]
             / (_leave_one_out(dr)[..., 0][:, :, None] * w_u_k[:, None, :])
@@ -547,7 +554,7 @@ def clustering_redshift(
         w_rr = torch.stack(rr_w)
         dz = ze[1:] - ze[:-1]
         amp = _ratio(w_ur, w_rr, dz)
-        if regions:
+        if jk_ur is not None:
             jk = _ratio(jk_ur, torch.stack(rr_jk, 1)[:, None, :], dz)
     else:
         amp, jk = w_ur, jk_ur

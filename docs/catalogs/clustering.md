@@ -30,8 +30,9 @@ from torchsky.catalogs import angular_pair_counts
 d = torch.float64
 ra = torch.tensor([10.0, 10.0 + 30 / 3600, 10.0 + 90 / 3600], dtype=d)
 dec = torch.zeros(3, dtype=d)
-counts = angular_pair_counts(ra, dec, ra, dec, [10.0, 60.0, 120.0], same=True)
-# separations 30", 60" and 90": one pair in [10, 60), two in [60, 120), each counted twice
+counts = angular_pair_counts(ra, dec, ra, dec, [10.0, 45.0, 120.0], same=True)
+# separations 30", 60" and 90": one pair in [10, 45), two in [45, 120), each counted twice
+# (keep separations off the bin edges: round-off decides which side a pair falls)
 assert counts.tolist() == [2.0, 4.0]
 ```
 
