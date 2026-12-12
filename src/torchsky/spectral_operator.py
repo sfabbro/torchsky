@@ -37,6 +37,7 @@ import torch
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
+from ._compile import compiled
 from .redshift import C_KM_S
 
 OutsidePolicy = Literal["raise", "zero"]
@@ -739,6 +740,7 @@ def _powers(x: Tensor, p: int) -> list[Tensor]:
     return out
 
 
+@compiled
 def _moments_by_parts(
     x0: Tensor,
     x1: Tensor,
@@ -854,6 +856,7 @@ RESPONSE_DERIVATIVES: tuple[tuple[str, ...], ...] = (
 )
 
 
+@compiled
 def _entry_terms(
     moments: Tensor,
     mass: Tensor,
@@ -938,10 +941,36 @@ def _entry_terms(
         if m >= 4:
             f4 = (c2 * (m - 2) * (m - 3)) * inv_h2 * inv_h2 * mu[m - 4]
         elif ends is not None and m == p:
-            f4 = math.factorial(p) * inv_h2 * inv_h * ends
+            f4 = c3 * inv_h2 * inv_h * ends  # c3 = p! at m = p = 3
         add(8, s2 * (2.0 * f2 if g3 is None else 2.0 * f2 + g3))
         add(9, s2 * (2.0 * f2 if f4 is None else 2.0 * f2 + s2 * f4))
     return terms
+
+
+@compiled
+def _contract_terms(
+    terms: list[list[tuple[int, Tensor]]],
+    power_basis: list[Tensor],
+    local: Tensor,
+    p: int,
+) -> Tensor:
+    """``entries[o, b, i] = Σ g_m[i] C[m][i, b]`` over the terms of output ``o``.
+
+    ``terms`` from :func:`_entry_terms`; ``power_basis[m]`` is ``[p + 1,
+    n_spans]``, gathered at each piece's span ``local``. Output-major, so each
+    term is one multiply-add over ``[p + 1, M]`` and the coalescing one scatter.
+    A separate kernel from :func:`_entry_terms`: compiled together, the terms
+    would be recomputed for every entry they feed.
+    """
+    basis = [power_basis[m].index_select(1, local) for m in range(p + 1)]
+    out = []
+    for output in terms:
+        (m0, g0), *rest = output
+        acc = basis[m0] * g0
+        for m, g in rest:
+            acc = torch.addcmul(acc, basis[m], g)
+        out.append(acc)
+    return torch.stack(out)
 
 
 def _group_by_response(
@@ -1768,14 +1797,7 @@ def _operator_rows(
         derivative=derivative,
         response=response,
     )
-    # entries[o, b, i] = Σ g_m[i] C[m][i, b], output-major so that each term
-    # is one multiply-add over [p + 1, M] and the coalescing one scatter.
-    local = brk - power_offset
-    basis = [power_basis[m].index_select(1, local) for m in range(p + 1)]
-    entries = moments.new_zeros(len(terms), p + 1, v0.numel())
-    for o, output in enumerate(terms):
-        for m, g in output:
-            entries[o].addcmul_(basis[m], g)
+    entries = _contract_terms(terms, power_basis, brk - power_offset, p)
 
     # Coalesce: each row's columns form one contiguous band.
     col0 = span - p

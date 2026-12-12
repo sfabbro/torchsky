@@ -22,6 +22,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   moments, at about twice the cost of a build with the `ζ` derivative, and
   need a spline whose `S''` is continuous (degree 3 or more, no interior
   knot repeated more than `degree - 2` times).
+- `TORCHSKY_COMPILE=1` compiles the band operator's elementwise kernels (the
+  kernel moments, each piece's entry coefficients and their contraction with
+  the power basis) with `torch.compile` on first use. A band build with
+  response derivatives then takes about half the time on CPU; values agree
+  with the eager build to `1e-11` of each matrix's scale. The kernels stay
+  eager by default, when a gradient is needed, under a `torch.func` transform
+  or an enclosing compilation, and after a compilation failure (reported once
+  with a `RuntimeWarning`, for example when inductor finds no C++ compiler).
 
 ### Changed
 
