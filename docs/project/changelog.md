@@ -30,6 +30,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   eager by default, when a gradient is needed, under a `torch.func` transform
   or an enclosing compilation, and after a compilation failure (reported once
   with a `RuntimeWarning`, for example when inductor finds no C++ compiler).
+- `TORCHSKY_NATIVE=1` builds `native_operator`'s rows on CPU with a C kernel
+  compiled at run time by the system compiler (`CC`, `cc`, `gcc` or
+  `clang`), cached in `TORCHSKY_NATIVE_CACHE` (default: a per-user directory
+  under the temporary directory) and called through `ctypes` on
+  `torch.get_num_threads()` threads, for installs without the compiled
+  extension. One pass a row forms its pieces, kernel moments, entries and
+  band, with the tails and the kernel at each piece boundary shared by its
+  two pieces, and writes the band layout directly. A band build with response
+  derivatives of 16 BOSS-size spectra on 4 threads takes 0.25–0.38 s against
+  1.5 s for the torch build (0.98 s on one thread). Values agree with the
+  torch build to `1e-11` of each matrix's scale at degree 3 (`3e-10` at
+  degree 4, where the C kernel is the one that matches dense quadrature). The
+  torch code still runs by default, on other devices, when a gradient is
+  needed and after a build failure (reported once with a `RuntimeWarning`).
 
 ### Changed
 

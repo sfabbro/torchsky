@@ -25,6 +25,7 @@ split into an int64 knot index and a float32 fraction; a float32
 
 from __future__ import annotations
 
+import ctypes
 import itertools
 import math
 import warnings
@@ -37,6 +38,7 @@ import torch
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
+from . import _native_kernels
 from ._compile import compiled
 from .redshift import C_KM_S
 
@@ -1834,6 +1836,85 @@ def _operator_rows(
     return out
 
 
+def _native_band(
+    a: Tensor,
+    b: Tensor,
+    sigma: Tensor,
+    keep: Tensor,
+    n_sigma: float,
+    knots: Tensor,
+    breaks: Tensor,
+    break_span: Tensor,
+    power_basis: list[Tensor],
+    power_offset: int,
+    degree: int,
+    n_out: int,
+) -> tuple[Tensor, Tensor, Tensor] | None:
+    """Every flat row by the run-time C kernel ``band_rows``, or ``None``.
+
+    Returns each row's first column and column count and the band
+    ``[n_out, n_rows, w]`` (``w`` the widest row; outputs as
+    :func:`_operator_rows`), to rounding the torch build's, from one pass a
+    row on CPU threads. ``None`` where the kernel is not available or does
+    not apply (a device other than the CPU, a gradient, a ``torch.func``
+    transform, degree above 7); the caller then runs the torch code.
+    """
+    if (
+        a.device.type != "cpu"
+        or degree > 7
+        or (
+            torch.is_grad_enabled()
+            and any(t.requires_grad for t in (a, b, sigma, *power_basis))
+        )
+        or torch._C._are_functorch_transforms_active()
+    ):
+        return None
+    lib = _native_kernels.library("band_rows")
+    if lib is None:
+        return None
+    a, b, sigma = (t.detach().contiguous() for t in (a, b, sigma))
+    keep = keep.to(torch.bool).contiguous()
+    knots, breaks = knots.detach().contiguous(), breaks.detach().contiguous()
+    break_span = break_span.contiguous()
+    table = torch.stack([c.detach() for c in power_basis]).contiguous()
+    n_rows, n_breaks = a.numel(), breaks.numel()
+    start = torch.zeros(n_rows, dtype=torch.int64)
+    width = torch.zeros(n_rows, dtype=torch.int64)
+    ptr = ctypes.c_void_p
+    f64, i64 = ctypes.c_double, ctypes.c_int64
+
+    def geometry(r0: int, r1: int) -> None:
+        lib.band_geometry(
+            i64(r0), i64(r1), ptr(a.data_ptr()), ptr(b.data_ptr()),
+            ptr(sigma.data_ptr()), ptr(keep.data_ptr()), f64(n_sigma),
+            ptr(breaks.data_ptr()), i64(n_breaks), ptr(break_span.data_ptr()),
+            i64(degree), ptr(start.data_ptr()), ptr(width.data_ptr()),
+        )  # fmt: skip
+
+    _native_kernels.parallel_rows(geometry, n_rows)
+    w = int(width.max()) if n_rows else 0
+    values = a.new_empty(n_out, n_rows, w)
+    x_gl, w_gl = np.polynomial.legendre.leggauss(_GAUSS_NODES)
+    gauss_t = torch.as_tensor(0.5 * (x_gl + 1.0), dtype=torch.float64)
+    gauss_w = torch.as_tensor(0.5 * w_gl, dtype=torch.float64)
+
+    def fill(r0: int, r1: int) -> None:
+        lib.band_fill(
+            i64(r0), i64(r1), i64(n_rows), ptr(a.data_ptr()), ptr(b.data_ptr()),
+            ptr(sigma.data_ptr()), ptr(keep.data_ptr()), f64(n_sigma),
+            ptr(knots.data_ptr()), ptr(breaks.data_ptr()), i64(n_breaks),
+            ptr(break_span.data_ptr()), ptr(table.data_ptr()), i64(power_offset),
+            i64(table.shape[-1]), i64(degree), ptr(gauss_t.data_ptr()),
+            ptr(gauss_w.data_ptr()), i64(_GAUSS_NODES), f64(_BY_PARTS_SPAN_SIGMA),
+            f64(_TAIL_Y_MAX), i64(n_out), ptr(start.data_ptr()), i64(w),
+            ptr(values.data_ptr()),
+        )  # fmt: skip
+
+    if w:
+        _native_kernels.parallel_rows(fill, n_rows)
+    return start, width, values
+
+
 @overload
 def native_operator(
     knots: Tensor,
@@ -2013,6 +2094,47 @@ def native_operator(
         c.T.contiguous()
         for c in _span_power_basis(knots_t, break_span[brk_lo : brk_hi + 1], degree)
     ]
+    n_out = 1 + (
+        len(RESPONSE_DERIVATIVES) if response_derivatives else int(return_derivative)
+    )
+    built_band = _native_band(
+        *flat,
+        response.n_sigma,
+        knots_t,
+        breaks,
+        break_span,
+        power_basis,
+        brk_lo,
+        degree,
+        n_out,
+    )
+    if built_band is not None:
+        start, width, values = built_band
+        if band:
+            return _band_operator(
+                start,
+                width,
+                values[0],
+                values[1] if return_derivative else None,
+                values[1:] if response_derivatives else None,
+                covered=covered,
+                batch_shape=torch.Size(batch),
+                n_pixels=n_pix,
+                n_coefficients=n_basis,
+                max_width=max_width,
+            )
+        in_band = torch.arange(values.shape[-1]) < width.unsqueeze(-1)
+        row = torch.arange(width.numel()).unsqueeze(-1).expand_as(in_band)[in_band]
+        return NativeOperator(
+            row=row,
+            column=(start.unsqueeze(-1) + torch.arange(values.shape[-1]))[in_band],
+            weight=values[0][in_band],
+            covered=covered,
+            batch_shape=torch.Size(batch),
+            n_pixels=n_pix,
+            n_coefficients=n_basis,
+            zeta_derivative=values[1][in_band] if return_derivative else None,
+        )
     n_chunks = max(1, -(-n_total // _PIECE_CHUNK))
     budget = torch.arange(1, n_chunks, device=device) * _PIECE_CHUNK
     cuts = (torch.searchsorted(cum, budget) + 1).tolist()
@@ -2097,12 +2219,7 @@ def _assemble_band(
     n_rows = width.numel()
     device = width.device
     w = int(width.max()) if n_rows else 0
-    if max_width is not None and w > max_width:
-        n_over = int((width > max_width).sum())
-        raise ValueError(
-            f"{n_over} row(s) need more than max_width={max_width} columns "
-            f"(widest: {w}); the band layout never clips the LSF"
-        )
+    _check_width(width, w, max_width)
     start = torch.cat(starts)
     values = chunks[0].new_zeros(n_rows * w)
     d_values = None if d_chunks is None else chunks[0].new_zeros(n_rows * w)
@@ -2126,20 +2243,58 @@ def _assemble_band(
         if r_values is not None and r_chunks is not None:
             r_values.index_copy_(1, target, r_chunks[i])
         r0 = r1
+    return _band_operator(
+        start,
+        width,
+        values.reshape(n_rows, w),
+        None if d_values is None else d_values.reshape(n_rows, w),
+        None if r_values is None else r_values.reshape(n_r, n_rows, w),
+        covered=covered,
+        batch_shape=batch_shape,
+        n_pixels=n_pixels,
+        n_coefficients=n_coefficients,
+        max_width=None,
+    )
+
+
+def _check_width(width: Tensor, w: int, max_width: int | None) -> None:
+    if max_width is not None and w > max_width:
+        n_over = int((width > max_width).sum())
+        raise ValueError(
+            f"{n_over} row(s) need more than max_width={max_width} columns "
+            f"(widest: {w}); the band layout never clips the LSF"
+        )
+
+
+def _band_operator(
+    start: Tensor,
+    width: Tensor,
+    values: Tensor,
+    zeta_values: Tensor | None,
+    response_values: Tensor | None,
+    *,
+    covered: Tensor,
+    batch_shape: torch.Size,
+    n_pixels: int,
+    n_coefficients: int,
+    max_width: int | None,
+) -> BandOperator:
+    """The :class:`BandOperator` of rows' first columns, counts and ``[R, w]`` values."""
+    _check_width(width, values.shape[-1], max_width)
     n_groups = math.prod(batch_shape)
     increasing = _strictly_increasing(start, width, n_groups, n_pixels)
     return BandOperator(
-        values=values.reshape(n_rows, w),
+        values=values,
         start=start.to(torch.int32),
         width=width.to(torch.int32),
         covered=covered,
         batch_shape=batch_shape,
         n_pixels=n_pixels,
         n_coefficients=n_coefficients,
-        row_offsets=torch.arange(n_groups + 1, device=device) * n_pixels,
+        row_offsets=torch.arange(n_groups + 1, device=start.device) * n_pixels,
         strictly_increasing=increasing.reshape(batch_shape),
-        zeta_values=None if d_values is None else d_values.reshape(n_rows, w),
-        response_values=None if r_values is None else r_values.reshape(n_r, n_rows, w),
+        zeta_values=zeta_values,
+        response_values=response_values,
     )
 
 
