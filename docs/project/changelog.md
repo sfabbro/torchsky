@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `f99_k_derivatives(wave, r_v)` returns F99's `k(λ) = A(λ)/E(B−V)` with its
+  first and second derivatives in `ln λ`, in closed form within each piece of
+  the curve. A redshift fit's second-order terms in a dust screen then cost
+  one evaluation instead of nested forward-mode passes through
+  `f99_a_lambda` (each of whose operations on a constant goes through a
+  Python meta kernel under `torch.func.jvp`); they agree with those passes
+  to `1e-13`.
 - `profile_scan(..., return_variances=True)` returns the diagonal of `A⁻¹`
   at every lag (`ScanResult.variances`, `[B, L, K, M]`): each coefficient's
   variance at unit-weighted `χ²`. With it a sign constraint on one

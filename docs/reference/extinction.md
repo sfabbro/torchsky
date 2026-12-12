@@ -28,6 +28,7 @@ namespace `torchsky.extinction` unless the group text says otherwise.
         - ccm89_ab
         - f19_a_lambda
         - f99_a_lambda
+        - f99_k_derivatives
         - fitzpatrick99
         - g23_a_lambda
         - gcc09_a_lambda

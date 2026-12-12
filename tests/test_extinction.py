@@ -221,6 +221,31 @@ def test_f99_one_r_v_equals_per_point_r_v() -> None:
     assert torch.equal(t_one, t_each)
 
 
+def test_f99_k_derivatives_are_the_curve_s_in_log_wavelength() -> None:
+    from torchsky.extinction import f99_a_lambda, f99_k_derivatives
+
+    # Every piece: the infrared and optical spline, the ultraviolet's
+    # near and far forms.
+    wave = torch.logspace(3.0, 4.52, 2049, dtype=torch.float64)
+    u = torch.log(wave)
+    one = torch.ones_like(u)
+    for r_v in (
+        torch.tensor(3.1, dtype=torch.float64),
+        torch.linspace(2.5, 4.0, 2049, dtype=torch.float64),
+    ):
+
+        def k_of(x: torch.Tensor, r_v: torch.Tensor = r_v) -> torch.Tensor:
+            return f99_a_lambda(torch.exp(x), r_v, r_v)  # A_V = R_V: E = 1
+
+        (k0, k1), (_, k2) = torch.func.jvp(
+            lambda x: torch.func.jvp(k_of, (x,), (one,)), (u,), (one,)
+        )
+        k, d1, d2 = f99_k_derivatives(wave, r_v)
+        torch.testing.assert_close(k, k0, rtol=1e-13, atol=1e-13)
+        torch.testing.assert_close(d1, k1, rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(d2, k2, rtol=1e-11, atol=1e-11)
+
+
 def test_f99_optional_dust_extinction_parity() -> None:
     pytest.importorskip("dust_extinction")
     pytest.importorskip("astropy.units")
