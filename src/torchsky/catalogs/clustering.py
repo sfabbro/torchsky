@@ -28,6 +28,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
+from ..device import _to
 from .sky_index import SkyIndex, _coords
 
 RegionOf = Callable[[Tensor, Tensor], Tensor]
@@ -83,7 +84,7 @@ def _weights(w, n: int, device: torch.device, name: str) -> Tensor:
     t = torch.as_tensor(w).reshape(-1)
     if int(t.numel()) != n:
         raise ValueError(f"{name} must have one entry per row")
-    t = t.to(device=device, dtype=torch.float64)
+    t = _to(t, device=device, dtype=torch.float64)
     if n and not bool(torch.isfinite(t.detach()).all()):
         raise ValueError(f"{name} must be finite")
     return t
@@ -121,7 +122,7 @@ def _classes(label, n, rows: int, device: torch.device, name: str) -> Tensor | N
     t = torch.as_tensor(label).reshape(-1)
     if int(t.numel()) != rows or t.is_floating_point() or t.dtype == torch.bool:
         raise ValueError(f"{name} must hold one integer per row")
-    t = t.to(device=device, dtype=torch.long)
+    t = _to(t, device=device, dtype=torch.long)
     if rows and bool(((t < 0) | (t >= int(n))).any()):
         raise ValueError(f"{name} values must lie in [0, n_{name}s)")
     return t
@@ -207,7 +208,7 @@ def angular_pair_counts(
         res = index.query_within(lon[s : s + chunk_size], lat[s : s + chunk_size], top)
         li = res.left_index.to(dev) + s
         rj = res.right_index.to(dev)
-        sep = res.separation_arcsec.to(device=dev, dtype=torch.float64)
+        sep = _to(res.separation_arcsec, device=dev, dtype=torch.float64)
         keep = (sep >= e[0]) & (sep < e[-1])
         if same:
             keep &= li != rj
@@ -473,7 +474,7 @@ def clustering_redshift(
         raise ValueError("pass both reference randoms coordinates or neither")
     rlon, rlat = _coords(reference_lon_deg, reference_lat_deg, None)
     dev = rlon.device
-    z = torch.as_tensor(reference_z).reshape(-1).to(device=dev, dtype=torch.float64)
+    z = _to(torch.as_tensor(reference_z).reshape(-1), device=dev, dtype=torch.float64)
     if z.numel() != rlon.numel():
         raise ValueError("reference_z must have one entry per reference row")
     wref = _weights(reference_weight, int(rlon.numel()), dev, "reference_weight")
