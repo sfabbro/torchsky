@@ -1,14 +1,15 @@
 /*
- * Rows of torchsky.spectral_operator's closed-form operator, one pass a row.
+ * The band operator of torchsky.spectral_operator: its rows (band_geometry,
+ * band_fill) and its apply (band_apply).
  *
  * Compiled at run time by torchsky._native_kernels with the system C
  * compiler and called through ctypes; the torch functions it mirrors
  * (_operator_rows, _moments_by_parts, _moments_by_quadrature, _entry_terms,
- * _contract_terms) are the reference and the fallback. A row's support
- * [a - nσ, b + nσ], clipped to the domain, is cut at its clipped edges and at
- * every breakpoint; each piece's kernel moments, entry terms and power-basis
- * contraction are accumulated into the row's band in piece order, so nothing
- * per piece is stored.
+ * _contract_terms, _band_gather) are the reference and the fallback. A row's
+ * support [a - nσ, b + nσ], clipped to the domain, is cut at its clipped
+ * edges and at every breakpoint; each piece's kernel moments, entry terms and
+ * power-basis contraction are accumulated into the row's band in piece
+ * order, so nothing per piece is stored.
  *
  * Arrays are contiguous: float64 coordinates, int64 indices, keep as one byte
  * a row. power_basis is [p + 1 (power m), p + 1 (entry), n_power], the
@@ -326,6 +327,47 @@ void band_fill(int64_t r0, int64_t r1, int64_t n_rows, const double *a,
             }
             if (is_knot) ++seen;
             v0 = v1;
+        }
+    }
+}
+
+#define M_BLOCK 8
+
+/*
+ * out = W c on rows r0 .. r1 − 1 of a band [n_rows, w] whose rows belong to
+ * groups of n_pix. The coefficients of copy m and group g start at
+ * coeffs + m · stride_m + g · stride_g (a stride of 0 shares them), and out
+ * is [n_m, n_rows]. Each output sums values[r, j] · c[start[r] + j] over the
+ * row's w slots in order, skipping the slots past n_c (zero coefficients);
+ * eight copies run at once, so their sums are independent chains.
+ */
+void band_apply(int64_t r0, int64_t r1, int64_t n_rows, int64_t n_pix,
+                const double *values, int64_t w, const int32_t *start,
+                const double *coeffs, int64_t n_c, int64_t n_m, int64_t stride_m,
+                int64_t stride_g, double *out) {
+    for (int64_t r = r0; r < r1; ++r) {
+        int64_t g = r / n_pix;
+        const double *v = values + r * w;
+        int64_t s = start[r];
+        int64_t n_j = n_c - s < w ? n_c - s : w;
+        const double *row = coeffs + g * stride_g + s;
+        for (int64_t mb = 0; mb < n_m; mb += M_BLOCK) {
+            int64_t mn = n_m - mb < M_BLOCK ? n_m - mb : M_BLOCK;
+            double acc[M_BLOCK] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            const double *c[M_BLOCK];
+            for (int64_t i = 0; i < mn; ++i) c[i] = row + (mb + i) * stride_m;
+            if (mn == M_BLOCK) {
+                for (int64_t j = 0; j < n_j; ++j) {
+                    double vj = v[j];
+                    for (int i = 0; i < M_BLOCK; ++i) acc[i] += vj * c[i][j];
+                }
+            } else {
+                for (int64_t j = 0; j < n_j; ++j) {
+                    double vj = v[j];
+                    for (int64_t i = 0; i < mn; ++i) acc[i] += vj * c[i][j];
+                }
+            }
+            for (int64_t i = 0; i < mn; ++i) out[(mb + i) * n_rows + r] = acc[i];
         }
     }
 }

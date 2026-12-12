@@ -41,9 +41,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   derivatives of 16 BOSS-size spectra on 4 threads takes 0.25–0.38 s against
   1.5 s for the torch build (0.98 s on one thread). Values agree with the
   torch build to `1e-11` of each matrix's scale at degree 3 (`3e-10` at
-  degree 4, where the C kernel is the one that matches dense quadrature). The
-  torch code still runs by default, on other devices, when a gradient is
-  needed and after a build failure (reported once with a `RuntimeWarning`).
+  degree 4, where the C kernel is the one that matches dense quadrature).
+  `BandOperator.apply` (and its `ζ` and response-derivative applies) then
+  runs on the same library for float64 on CPU: it reads the coefficients
+  through their strides and writes the result in its own layout, with the
+  torch apply's sums in the same order, so its padding, grouping and
+  per-slot passes go. With both, the refinement of 8 BOSS-size spectra in
+  `uspm` takes 81–87 s instead of 116 s, with identical iterations and
+  results. The torch code still runs by
+  default, on other devices, when a gradient is needed, under `torch.func`
+  transforms and after a build failure (reported once with a
+  `RuntimeWarning`).
 
 ### Changed
 

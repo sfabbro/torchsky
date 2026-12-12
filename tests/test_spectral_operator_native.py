@@ -45,7 +45,7 @@ def _both(monkeypatch, *args, **kwargs):
     monkeypatch.setenv("TORCHSKY_NATIVE", "0")
     ref = native_operator(*args, **kwargs)
     monkeypatch.setenv("TORCHSKY_NATIVE", "1")
-    if _native.library("band_rows") is None:
+    if _native.library("band") is None:
         pytest.skip("no C compiler here; the torch build ran")
     return native_operator(*args, **kwargs), ref
 
@@ -139,3 +139,45 @@ def test_parallel_rows_cover_every_row_once():
 
     _native.parallel_rows(mark, seen.numel(), grain=1000)
     assert torch.equal(seen, torch.ones_like(seen))
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(4, 1), (3,), (5, 3), (2, 5, 3)],
+    ids=["shared", "per-spectrum", "copies", "lead-copies"],
+)
+def test_native_apply_matches_the_torch_apply(monkeypatch, shape):
+    knots = _knots(60, 3, (8.30, 8.31))
+    response = _response(3, 90, float(knots[4] - knots[3]), seed=4)
+    monkeypatch.setenv("TORCHSKY_NATIVE", "0")
+    op = native_operator(
+        knots,
+        response,
+        torch.tensor([1.3e-4, -2.0e-3, 0.0], dtype=F64),
+        outside="zero",
+        layout="band",
+        response_derivatives=True,
+    )
+    gen = torch.Generator().manual_seed(5)
+    coeffs = torch.randn(*shape, op.n_coefficients, dtype=F64, generator=gen)
+    ref = (
+        op.apply(coeffs),
+        op.apply_zeta_derivative(coeffs),
+        op.apply_response_derivatives(coeffs),
+    )
+    monkeypatch.setenv("TORCHSKY_NATIVE", "1")
+    if _native.library("band") is None:
+        pytest.skip("no C compiler here; the torch apply ran")
+    got = (
+        op.apply(coeffs),
+        op.apply_zeta_derivative(coeffs),
+        op.apply_response_derivatives(coeffs),
+    )
+    for x, y in zip(got, ref, strict=True):
+        assert x.shape == y.shape
+        torch.testing.assert_close(x, y, rtol=0.0, atol=1e-13 * float(y.abs().max()))
+    leaf = coeffs.clone().requires_grad_(True)
+    out = op.apply(leaf)  # a gradient is needed: the torch apply runs
+    out.square().sum().backward()
+    torch.testing.assert_close(out.detach(), ref[0], rtol=0.0, atol=1e-13)
+    assert leaf.grad is not None

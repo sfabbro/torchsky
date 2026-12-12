@@ -1291,6 +1291,54 @@ def _band_adjoint(
     return out
 
 
+def _native_apply(
+    op: BandOperator, coeffs: Tensor, values: Tensor, batch: torch.Size
+) -> Tensor | None:
+    """``BandOperator._apply`` by the run-time C kernel ``band``, or ``None``.
+
+    The same sums in the same order, read through the coefficients' strides
+    (``[copies, groups, N_c]``, a group stride of 0 when they are shared) and
+    written as ``[copies, rows]``, so the torch path's padding, grouping and
+    per-slot passes go. ``None`` off the CPU, for dtypes other than float64,
+    when a gradient is needed, under a ``torch.func`` transform, or without
+    the kernel.
+    """
+    if (
+        values.device.type != "cpu"
+        or values.dtype != torch.float64
+        or coeffs.dtype != torch.float64
+        or (torch.is_grad_enabled() and (values.requires_grad or coeffs.requires_grad))
+        or torch._C._are_functorch_transforms_active()
+    ):
+        return None
+    lib = _native_kernels.library("band")
+    if lib is None:
+        return None
+    n_c, n_pix = op.n_coefficients, op.n_pixels
+    n_groups = math.prod(op.batch_shape)
+    n_m = math.prod(batch) // max(n_groups, 1)
+    block = coeffs.expand(*batch, n_c).reshape(n_m, n_groups, n_c)
+    if block.stride(-1) != 1:
+        block = block.contiguous()
+    values = values.contiguous()
+    start = op.start.contiguous()
+    n_rows, w = values.shape
+    out = values.new_empty(n_m, n_rows)
+    ptr, i64 = ctypes.c_void_p, ctypes.c_int64
+
+    def rows(r0: int, r1: int) -> None:
+        lib.band_apply(
+            i64(r0), i64(r1), i64(n_rows), i64(n_pix), ptr(values.data_ptr()),
+            i64(w), ptr(start.data_ptr()), ptr(block.data_ptr()), i64(n_c),
+            i64(n_m), i64(block.stride(0)), i64(block.stride(1)),
+            ptr(out.data_ptr()),
+        )  # fmt: skip
+
+    grain = max(256, 65536 // max(n_m * w, 1))
+    _native_kernels.parallel_rows(rows, n_rows, grain=grain)
+    return out.reshape(*batch, n_pix)
+
+
 def _resolve_method(method: str, device: torch.device) -> str:
     """``auto`` is the j-loop on CPU, whose ``index_add_`` runs in index order
     and so is deterministic on every spectrum; atomics elsewhere need the flag.
@@ -1472,6 +1520,9 @@ class BandOperator:
         batch, order, copies = _group_by_response(
             coeffs.shape[:-1], self.batch_shape, values.device
         )
+        native = _native_apply(self, coeffs, values, batch)
+        if native is not None:
+            return native
         index = self._index()
         n_op = len(self.batch_shape)
         if n_op == 0 or all(size == 1 for size in coeffs.shape[:-1][-n_op:]):
@@ -1850,7 +1901,7 @@ def _native_band(
     degree: int,
     n_out: int,
 ) -> tuple[Tensor, Tensor, Tensor] | None:
-    """Every flat row by the run-time C kernel ``band_rows``, or ``None``.
+    """Every flat row by the run-time C kernel ``band``, or ``None``.
 
     Returns each row's first column and column count and the band
     ``[n_out, n_rows, w]`` (``w`` the widest row; outputs as
@@ -1869,7 +1920,7 @@ def _native_band(
         or torch._C._are_functorch_transforms_active()
     ):
         return None
-    lib = _native_kernels.library("band_rows")
+    lib = _native_kernels.library("band")
     if lib is None:
         return None
     a, b, sigma = (t.detach().contiguous() for t in (a, b, sigma))
