@@ -228,6 +228,16 @@ def test_select_units_fit_end_to_end(tmp_path, monkeypatch):
         and cj["by_class_ab"]["star"]["0-15"]["n"] == 0
     )
     assert sum(v["n"] for v in cj["by_class_ab"]["galaxy"].values()) == cj["all"]["n"]
+    ab = cj["at_band"]  # SPHEREx against each band's own flux, near its wavelength
+    assert len(ab) >= 3 and all(v["star"]["n"] == 0 for v in ab.values())
+    # a broadband flux and one SPHEREx channel 4% away differ where a template line falls; the median holds
+    assert 0.85 < np.median([v["galaxy"]["median_ratio"] for v in ab.values()]) < 1.15
+    sub = cj["by_detector_sub"]["D1"]
+    assert len(sub) == 5 and sum(v["n"] for v in sub.values()) == cj["all"]["n"]
+    sc = cj[
+        "scene_colours"
+    ]  # the catalogue's own colours against the band nearest 2.15 um
+    assert sc["ref"] == "b2.2" and sc["bands"]["b2.2"]["galaxy"]["median_ratio"] == 1.0
     t = np.load(out / "templates.npz")
     assert (
         t["frozen"].shape == t["learned"].shape and t["frozen"].shape[-1] == t["u"].size
