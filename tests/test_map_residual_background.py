@@ -4,7 +4,10 @@ import numpy as np
 import pytest
 import torch
 
-from torchsky.map.operators.background import learn_background_templates
+from torchsky.map.operators.background import (
+    learn_background_templates,
+    split_background_gain,
+)
 
 
 def _projector(templates):
@@ -114,3 +117,42 @@ def test_projection_cut_keeps_a_subthreshold_pattern():
     )
     with pytest.raises(ValueError, match="rank-deficient"):
         learn_background_templates(x, rank=1, source_bank=bank, max_peaks=1)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_split_gain_matches_bidirectional_least_squares(dtype):
+    a = torch.tensor([[1.0, -4, 2, float("nan")]], dtype=dtype)
+    b = torch.tensor([[3.0, -1, 1, float("inf")]], dtype=dtype)
+    w = torch.tensor([[2.0, 1, 3, 0]], dtype=dtype)
+    x = np.array([1, -4, 2, 3, -1, 1])
+    y = np.roll(x, 3)
+    root = np.sqrt([2, 1, 3, 2, 1, 3])
+    expected = np.linalg.lstsq((x * root)[:, None], y * root, rcond=None)[0][0]
+    for factor in (1.0, 1e25, 1e-25):
+        g = split_background_gain(a * factor, b * factor, w * factor)
+        assert g.item() == pytest.approx(expected)
+    assert split_background_gain(b, a, w, averaged=True).item() == pytest.approx(
+        2 * expected / (1 + expected)
+    )
+
+
+def test_split_gain_support_limits_and_gradients():
+    a = torch.tensor(
+        [[1.0, 2.0], [2.0, 4.0], [0.0, 0.0], [1.0, 3.0]], dtype=torch.float64
+    )
+    b = a.clone()
+    b[1] *= -1
+    w = torch.ones_like(a)
+    w[-1] = 0
+    torch.testing.assert_close(
+        split_background_gain(a, b, w), a.new_tensor([1, 0, 0, 0])
+    )
+    x = a[0].clone().requires_grad_()
+    assert torch.autograd.gradcheck(split_background_gain, (x, b[3], w[0]))
+    for invalid in (w - 1, w * torch.nan):
+        with pytest.raises(ValueError, match="weights"):
+            split_background_gain(a, b, invalid)
+    with pytest.raises(ValueError, match="matching"):
+        split_background_gain(a, b[0], w)
+    with pytest.raises(ValueError, match="nonfinite"):
+        split_background_gain(a * torch.nan, b, w)

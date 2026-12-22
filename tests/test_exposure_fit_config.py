@@ -38,6 +38,7 @@ INTERNAL_DEFAULTS = {
     "affine_prior": 0.01,
     "amplitude": "structured",
     "blur_floor": 1.0,
+    "checkpoint_every_min": 30.0,
     "ckpt_kernel": 0,
     "direct_compact": 0,
     "sky_groups": "off",
@@ -151,8 +152,8 @@ def test_public_defaults_pinned():
 def test_internal_defaults_pinned():
     assert dict(_INTERNAL_SETTINGS) == INTERNAL_DEFAULTS
     assert (
-        len(INTERNAL_DEFAULTS) == 106
-    )  # 81 from the prototype's parser + two direct-path settings + the given-sky switch + the coarse-registration reference and what a refused exposure becomes + three sky-group settings + three item-motion settings
+        len(INTERNAL_DEFAULTS) == 107
+    )  # 81 from the prototype's parser + two direct-path settings + the given-sky switch + the coarse-registration reference and what a refused exposure becomes + three sky-group settings + three item-motion settings + the checkpoint interval
     with pytest.raises(TypeError):
         _INTERNAL_SETTINGS["loss"] = "gauss"  # a read-only mapping
 

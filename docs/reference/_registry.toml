@@ -193,14 +193,14 @@ name = "torchsky.map.operators.background"
 slug = "map-operators-background"
 tier = "experimental"
 related = ["models/psf-conventions.md"]
-members = ["fit_local_background_planes", "LocalBackgroundFit", "learn_background_templates"]
+members = ["fit_local_background_planes", "LocalBackgroundFit", "learn_background_templates", "split_background_gain"]
 
 [[module]]
 name = "torchsky.map.operators.stellar_photometry"
 slug = "map-operators-stellar-photometry"
 tier = "experimental"
 related = ["models/psf-conventions.md"]
-members = ["fit_stellar_fluxes", "stellar_shape_modes", "StellarFluxFit", "profile_scene_background", "SceneBackgroundFit", "fit_iterative_stellar_scene", "IterativeStellarFit"]
+members = ["fit_stellar_fluxes", "stellar_shape_modes", "StellarFluxFit", "profile_scene_background", "SceneBackgroundFit", "fit_shared_response", "SharedResponseFit", "fit_iterative_stellar_scene", "IterativeStellarFit"]
 
 [[namespace]]
 name = "torchsky.map.operators.affine_psf"

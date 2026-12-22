@@ -28,6 +28,8 @@ This page is generated from the module source. Import these names from
         - StellarFluxFit
         - profile_scene_background
         - SceneBackgroundFit
+        - fit_shared_response
+        - SharedResponseFit
         - fit_iterative_stellar_scene
         - IterativeStellarFit
       heading_level: 3

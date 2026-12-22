@@ -24,6 +24,8 @@ class _RotationMixin:
         crval: Tensor
         _phi_p_native: float
         _use_center_equator_fast: bool
+        _celestial_lat_axis: int
+        _celestial_lon_axis: int
         _celestial_postrot: list[list[float]] | None
         _east_x: float
         _east_y: float
@@ -211,8 +213,8 @@ class _RotationMixin:
         w = sin_theta
 
         # 2. Construct Basis Vectors for Celestial Frame at CRVAL
-        a0 = self.crval[0] * d2r
-        d0 = self.crval[1] * d2r
+        a0 = self.crval[self._celestial_lon_axis] * d2r
+        d0 = self.crval[self._celestial_lat_axis] * d2r
 
         sin_a0, cos_a0 = torch.sin(a0), torch.cos(a0)
         sin_d0, cos_d0 = torch.sin(d0), torch.cos(d0)

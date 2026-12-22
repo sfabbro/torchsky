@@ -113,6 +113,7 @@ namespace `torchsky.catalogs` unless the group text says otherwise.
 ::: torchsky.catalogs
     options:
       members:
+        - CrowdedCompanionFit
         - CrowdedEPSFField
         - CrowdedEPSFFit
         - CrowdedFieldExposure
@@ -120,6 +121,7 @@ namespace `torchsky.catalogs` unless the group text says otherwise.
         - CrowdedFieldProfile
         - CrowdedVisitEPSFFit
         - CrowdedVisitField
+        - fit_crowded_companions
         - fit_crowded_epsf
         - fit_crowded_field
         - fit_visit_epsf

@@ -9,12 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Crowded-field discovery now checks the refitted fluxes of existing
+  stars before limiting trial seeds. An infeasible blend can no longer
+  displace another candidate just because its residual score is higher.
+
 - `WCS` built from the stored header of a tile-compressed image HDU (a
   binary table with `ZIMAGE = T`, as `torchfits.read_header` returns it) takes
   its image axes from `ZNAXIS`/`ZNAXISi`. It used the table's `NAXISi`, so
   `pixel_shape`, `array_shape`, `footprint`, `in_image` and `slice` saw a
   wrong image size (an HSC-SSP PDR3 calexp read as 32 x 4200 pixels instead
   of 4100 x 4100). World coordinates were not affected.
+- `WCS.pixel_to_world` is correct for headers that list latitude first
+  (`CTYPE1 = 'DEC--CAR'`, `CTYPE2 = 'RA---CAR'`) in the cylindrical,
+  pseudo-cylindrical and all-sky projections (CAR, MER, CEA, SFL, PAR, MOL,
+  AIT, ...) with a reference latitude other than zero. The rotation read
+  `CRVAL1` as the longitude whatever the axis order, so positions were wrong
+  by up to tens of degrees without a warning. Zenithal projections such as TAN
+  were not affected.
 - N-way association uses bounded hypothesis counts and log-domain residual
   bounds in crowded fields, preserves the no-counterpart hypothesis for a
   survey with zero completeness, and returns completeness in input order.
@@ -37,6 +48,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `torchsky.map.exposure_fit.fit_sky(..., checkpoint=path)` saves the main
+  fit's state every 30 minutes and at its end, and a new run with the same
+  file resumes from it (registration skipped, main fit continued from the
+  saved step, or straight to the held-out stage). A checkpoint of other
+  observations, pixel values, settings or kernel starts is refused; the file
+  loads with `torch.load(weights_only=True)`. Also on
+  `torchsky.experimental.exposure_fit.fit_sky_with_kernel_start`.
 - `torchsky.map.exposure_fit.fit_sky` fits observations cut for several sky
   boxes: one item sky per box under one response, with one set of
   per-exposure terms shared by an exposure's cuts (the prototype's tiles).
@@ -152,6 +170,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from it, and its names may change without a deprecation period. Its first
   module is `torchsky.experimental.exposure_fit`, the exposure-fit
   experiments developed in the private lab repository, which now lives here.
+
+- `fit_crowded_companions` compares an independently fitted primary with
+  fixed-position companion trials on native confirmation pixels. Failed
+  companion fits preserve the primary and other viable trials.
+
+- `split_background_gain` estimates how much of a sky residual repeats
+  between two measurements and adjusts the gain for their mean.
+
+- `fit_shared_response` jointly calibrates PSF modes, stellar fluxes
+  and local sky templates across patches and visits. It reports linearized
+  uncertainty in the calibration and each fitted scene.
+
+- `profile_crowded_field` can fit visit-dependent flux modes jointly with
+  constant neighbours, sky templates and correlated noise. The optional
+  covariance includes both baseline fluxes and variability coefficients.
+  `fit_crowded_field` optionally searches for stars with a common temporal
+  basis and fits each star's variability during centroid refinement.
+  Discovery rejects negative predicted flux at observed visits by default.
+
 - Neural ePSFs can fit detector-specific trends in selected conditioning
   variables and integrate rectangular pixel grids with separate axis
   contractions. Both features retain the common core and wing flux scale.

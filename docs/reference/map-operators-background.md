@@ -26,6 +26,7 @@ This page is generated from the module source. Import these names from
         - fit_local_background_planes
         - LocalBackgroundFit
         - learn_background_templates
+        - split_background_gain
       heading_level: 3
       show_root_heading: false
       show_root_toc_entry: false

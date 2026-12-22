@@ -619,3 +619,235 @@ def test_shared_templates_match_dense_likelihood_ratio_and_reject_alias():
         profile_crowded_field([e, replace(e, background_templates=None)], xy)
     with pytest.raises(ValueError, match="one response"):
         profile_crowded_field([replace(e, response_alternatives=(e.response,))], xy)
+
+
+def test_varying_blend_matches_direct_gls_including_sky_and_correlated_noise():
+    # The oracle solves for both absolute fluxes in each band's native units,
+    # with the full pixel covariance and every sky term in the same matrix.
+    visits, xy, _, _, _ = _structured_exposures()
+    modes = xy.new_zeros(3, 2, 2)
+    modes[1, 0, 0], modes[2, 0, 1] = 1, 1
+    delta = xy.new_tensor([-21.0, 33.0])
+    designs, factors, inputs, variances = [], [], [], []
+    for j, visit in enumerate(visits):
+        stamp = visit.stamp
+        keep = stamp.valid_mask
+        assert visit.reference_to_detector is not None
+        assert visit.background_templates is not None
+        profile = visit.response(
+            stamp.pixel_xy[..., None, :] - visit.reference_to_detector(xy)
+        )
+        contrast = profile @ modes[j]
+        x, y = stamp.pixel_xy.unbind(-1)
+        factor = torch.stack((0.04 * x, 0.08 * torch.cos(y + j)), dim=-1)
+        data = stamp.data + contrast @ delta + 0.18 * torch.cos(0.43 * (x + y))
+        offsets = torch.eye(3, dtype=xy.dtype)[j].expand(int(keep.sum()), -1)
+        designs.append(
+            torch.cat(
+                (
+                    profile[keep],
+                    contrast[keep],
+                    offsets,
+                    visit.background_templates[keep],
+                ),
+                dim=1,
+            )
+        )
+        visits[j] = replace(visit, stamp=replace(stamp, data=data))
+        factors.append(factor)
+        inputs.append(data[keep])
+        variances.append(stamp.variance[keep])
+    design = torch.cat(designs)
+    data = torch.cat(inputs)
+    common = torch.cat(
+        [f[v.stamp.valid_mask] for v, f in zip(visits, factors, strict=True)]
+    )
+    noise = torch.diag(torch.cat(variances)) + common @ common.mT
+    precision_design = torch.linalg.solve(noise, design)
+    covariance = torch.linalg.inv(design.mT @ precision_design)
+    truth = covariance @ (precision_design.mT @ data)
+    residual = data - design @ truth
+    fit = profile_crowded_field(
+        visits,
+        xy,
+        flux_modes=modes,
+        covariance_factors=factors,
+        return_flux_covariance=True,
+    )
+    torch.testing.assert_close(fit.flux, truth[:2])
+    torch.testing.assert_close(fit.flux_mode_coefficients, truth[2:4])
+    torch.testing.assert_close(fit.flux_covariance, covariance[:4, :4])
+    torch.testing.assert_close(fit.background, truth[4:7])
+    torch.testing.assert_close(fit.background_coefficients, truth[7:])
+    torch.testing.assert_close(fit.chi2, residual @ torch.linalg.solve(noise, residual))
+
+
+def test_flux_modes_follow_physical_exposure_and_preserve_derivatives():
+    visits, xy, flux, sky = _fixture()
+    modes = xy.new_tensor([[[-1.0], [0.0]], [[0.25], [0.0]], [[1.0], [0.0]]])
+    for i, visit in enumerate(visits):
+        assert visit.reference_to_detector is not None
+        native = visit.reference_to_detector(xy)
+        signal = visit.response(visit.stamp.pixel_xy[..., None, :] - native)
+        change = signal @ (modes[i, :, 0] * 40)
+        visits[i] = replace(
+            visit, stamp=replace(visit.stamp, data=visit.stamp.data + change)
+        )
+    visits[0] = replace(visits[0], response_alternatives=(visits[0].response,))
+    order = [1, 2, 0]
+    result = profile_crowded_field(
+        [visits[i] for i in order], xy, flux_modes=modes[order]
+    )
+    torch.testing.assert_close(result.flux, flux)
+    torch.testing.assert_close(result.flux_mode_coefficients, xy.new_tensor([40]))
+    torch.testing.assert_close(result.background, sky[order])
+    assert result.chi2 < 1e-19
+    assert profile_crowded_field(visits, xy).chi2 > 1
+    at = (xy + 0.03).requires_grad_()
+    assert torch.autograd.gradcheck(
+        lambda pos, m: profile_crowded_field(visits, pos, flux_modes=m).chi2,
+        (at, modes.requires_grad_()),
+    )
+
+
+def test_reject_unidentifiable_or_malformed_flux_modes():
+    exposures, xy, *_ = _fixture()
+    with pytest.raises(ValueError, match="rank-deficient"):
+        profile_crowded_field(exposures, xy, flux_modes=xy.new_ones(3, 2, 1))
+    for bad in (
+        xy.new_ones(3, 1, 1),
+        xy.new_ones(3, 2, 0),
+        xy.new_ones(3, 2),
+        xy.new_ones(1, 2, 1),
+        xy.new_full((3, 2, 1), torch.nan),
+        xy.new_ones(3, 2, 1).float(),
+    ):
+        with pytest.raises(ValueError, match="flux_modes"):
+            profile_crowded_field(exposures, xy, flux_modes=bad)
+
+
+def test_blind_temporal_search_profiles_all_modes_when_adding_a_blend():
+    visits, xy, flux, sky = _fixture()
+    time = xy.new_tensor([[-1.0], [0.25], [1.0]])
+    amplitude = xy.new_tensor([-110.0, 32.0])
+    for i, visit in enumerate(visits):
+        assert visit.reference_to_detector is not None
+        signal = visit.response(
+            visit.stamp.pixel_xy[..., None, :] - visit.reference_to_detector(xy)
+        )
+        data = visit.stamp.data + signal @ (amplitude * time[i])
+        visits[i] = replace(visit, stamp=replace(visit.stamp, data=data))
+    fit = fit_crowded_field(
+        visits,
+        _grid(xy.dtype),
+        min_delta_chi2=18,
+        max_sources=3,
+        candidate_batch_size=23,
+        temporal_basis=time,
+        max_topology_steps=1,
+    )
+    order = fit.positions_xy[:, 0].argsort()
+    assert fit.flux_mode_coefficients is not None
+    torch.testing.assert_close(fit.positions_xy[order], xy, atol=1e-6, rtol=0)
+    torch.testing.assert_close(fit.flux[order], flux)
+    torch.testing.assert_close(fit.flux_mode_coefficients[order], amplitude)
+    torch.testing.assert_close(fit.background, sky)
+    assert fit.chi2 < 1e-10
+
+
+def test_temporal_candidate_gain_matches_direct_trial_and_rejects_collinear_time():
+    visits, xy, *_ = _fixture()
+    basis = xy.new_tensor([[1, -1], [0, 2], [-1, -1]])
+    bank = torch.cat((xy, xy + 0.5))
+    # Score each candidate independently in the fixed-geometry solver.
+    null = profile_crowded_field(visits, bank[:0])
+    scores = []
+    for pos in bank:
+        trial = profile_crowded_field(visits, pos[None], flux_modes=basis[:, None])
+        scores.append(null.chi2 - trial.chi2)
+    best = int(torch.stack(scores).argmax())
+    args = dict(
+        min_delta_chi2=1,
+        max_sources=1,
+        max_refinement_steps=0,
+        candidate_batch_size=3,
+        max_trial_seeds=1,
+    )
+    single = fit_crowded_field(visits, bank, temporal_basis=basis, **args)
+    torch.testing.assert_close(single.positions_xy[0], bank[best])
+    torch.testing.assert_close(single.accepted_delta_chi2[0], scores[best])
+    assert single.flux_mode_coefficients.shape == (2,)
+    with pytest.raises(ValueError, match="rank-deficient temporal"):
+        fit_crowded_field(visits, bank, temporal_basis=xy.new_ones(3, 1), **args)
+    for invalid in [basis[:2], basis[:, :0], basis * torch.nan, basis.float()]:
+        with pytest.raises(ValueError, match="temporal_basis"):
+            fit_crowded_field(visits, bank, temporal_basis=invalid, **args)
+
+
+def test_temporal_search_checks_observed_flux_but_fixed_profile_stays_signed():
+    exposures, xy, *_ = _fixture()
+    point = xy[:1]
+    time = xy.new_tensor([[-1.0], [0.0], [1.0]])
+    for i, visit in enumerate(exposures):
+        assert visit.reference_to_detector is not None
+        response = visit.response(
+            visit.stamp.pixel_xy - visit.reference_to_detector(point)[0]
+        )
+        signal = response * (50 + 80 * time[i, 0])
+        exposures[i] = replace(visit, stamp=replace(visit.stamp, data=signal + 7))
+    options = dict(min_delta_chi2=10, max_sources=1, temporal_basis=time)
+    rejected = fit_crowded_field(exposures, point, **options)
+    assert rejected.positions_xy.shape == (0, 2)
+    assert rejected.flux_mode_coefficients is None
+    signed = fit_crowded_field(exposures, point, allow_negative_visits=True, **options)
+    profiled = profile_crowded_field(exposures, point, flux_modes=time[:, None])
+    for fit in (signed, profiled):
+        torch.testing.assert_close(fit.flux, xy.new_tensor([50.0]))
+        torch.testing.assert_close(fit.flux_mode_coefficients, xy.new_tensor([80.0]))
+
+
+@pytest.mark.parametrize("batch_size", [1, 4, 32])
+def test_seed_budget_excludes_additions_that_make_an_existing_star_negative(batch_size):
+    # A blend whose photocentre shifts between visits. The strongest second
+    # peak drives the first source negative in visit two. The runner-up fits.
+    xy = torch.stack((torch.arange(13, dtype=torch.float64), torch.zeros(13)), -1)[None]
+    bank = xy[0, 1:-1]
+    psf = GaussianPixelResponse(xy.new_tensor([1.1, 0.3]))
+    positions = xy.new_tensor([[3.224, 0], [6.432, 0], [5.489, 0]])
+    pixels = (
+        psf(xy[..., None, :] - positions) @ xy.new_tensor([[50, 7], [26, 46], [88, 8]])
+        + 20
+    )
+    exposures = [
+        CrowdedFieldExposure(NativePixelStamp(data, torch.ones_like(data), xy), psf)
+        for data in pixels.unbind(-1)
+    ]
+    time = xy.new_tensor([[-1.0], [1.0]])
+    args = dict(
+        min_delta_chi2=5,
+        max_sources=2,
+        max_trial_seeds=1,
+        candidate_batch_size=batch_size,
+        max_refinement_steps=0,
+        temporal_basis=time,
+    )
+
+    def oracle(second):
+        profiles = psf(xy[..., None, :] - bank[[4, second - 1]])
+        design = torch.cat((profiles, torch.ones_like(profiles[..., :1])), -1)[0]
+        coeff = torch.linalg.lstsq(design, pixels[0]).solution
+        return coeff[:2], (pixels[0] - design @ coeff).square().sum()
+
+    bad, lower = oracle(6)
+    good, higher = oracle(7)
+    assert (
+        lower < higher and bad[0, 1] < 0 and bool((bad[1] > 0).all() & (good > 0).all())
+    )
+    signed = fit_crowded_field(exposures, bank, allow_negative_visits=True, **args)
+    torch.testing.assert_close(signed.positions_xy, bank[[4, 5]])
+    fit = fit_crowded_field(exposures, bank, **args)
+    torch.testing.assert_close(fit.positions_xy, bank[[4, 6]])
+    torch.testing.assert_close(fit.chi2, higher)
+    torch.testing.assert_close(
+        fit.flux[:, None] + fit.flux_mode_coefficients[:, None] * time.T, good
+    )

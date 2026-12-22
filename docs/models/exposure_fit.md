@@ -28,6 +28,11 @@ Calibrated exposures, one `FieldObservation` per exposure and detector chip, cut
   and one response, with one set of per-exposure terms (affine map, gain, background, kernel code) shared by all the cuts of an exposure.
   Each cut stays in the frame of its own box, and the box's offset from the boxes' centroid places it in the field, so an exposure's affine
   map acts about the centroid of all its cuts. The fit visits one box at a time; every box needs training exposures.
+- **Checkpoint:** `fit_sky(observations, config, checkpoint="fit.pt")` saves the state of the main fit to that file every 30 minutes and
+  at its end (operator, per-exposure terms, every box's sky, optimisers, random streams and schedule). Run the same fit again with the same
+  file after a lost node and it resumes: the registration is skipped and the main fit continues from the saved step, or, if it had ended,
+  the held-out stage follows at once. A file written by another fit (other observations, pixel values or settings) is refused. On the CPU the resumed
+  fit equals an uninterrupted one bit for bit.
 
 ## What Comes Out
 

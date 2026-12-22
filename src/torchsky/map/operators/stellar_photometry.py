@@ -383,6 +383,159 @@ def profile_scene_background(
 
 
 @dataclass(frozen=True)
+class SharedResponseFit:
+    """Joint calibration of a response and independent local scenes.
+
+    Attributes:
+        response: Shared response coefficients, shape `(K,)`.
+        scene: Local scene and nuisance coefficients, shape `(B,P)`.
+        chi2: Final weighted squared residual per patch.
+        loss_history: Total chi-square at initialization and each accepted step.
+        response_covariance: Linearized covariance of the response, `(K,K)`.
+        scene_covariance: Linearized covariance including calibration
+            uncertainty, one `(P,P)` block per patch.
+        scene_jacobian: Local change per unit response perturbation in the
+            final linearization, `(B,P,K)`. Use `J[i] @ response_covariance
+            @ J[j].T` for cross-covariance between distinct patches.
+    """
+
+    response: Tensor
+    scene: Tensor
+    chi2: Tensor
+    loss_history: Tensor
+    response_covariance: Tensor
+    scene_covariance: Tensor
+    scene_jacobian: Tensor
+
+
+def fit_shared_response(
+    data: Tensor,
+    scene_design: Tensor,
+    response_modes: Tensor,
+    *,
+    inverse_variance: Tensor,
+    max_steps: int = 8,
+    max_backtracks: int = 8,
+) -> SharedResponseFit:
+    """Calibrate a linear response family with unknown scene and background.
+
+    For each patch fit `y = (A + D @ response) @ scene`. The first R
+    columns of the local design A vary with calibration, the remaining
+    columns are fixed. Supply per-visit sky templates as fixed columns.
+    Combine all visits of one scene along the pixel axis. A response mode
+    can carry a known spatial, temporal or spectral dependence.
+
+    Start at zero correction. At each step project the response derivatives
+    off all local columns with block QR, solve the joint Gauss-Newton
+    system, then refit the local coefficients at the trial response.
+    Accept a strict decrease in total chi-square, halving a rejected step
+    up to the specified limit. Stop if no decrease is found. A finite
+    budget does not guarantee convergence or a global minimum.
+
+    Args:
+        data: Native pixels `(B,N)` in disjoint patches.
+        scene_design: Nominal design `(B,N,P)`. Use consistent flux and
+            coordinate conventions across the nominal response and modes.
+        response_modes: Shape `(B,N,R,K)` with `1 <= R <= P` and K shared
+            coefficients. The contraction with the first R scene amplitudes
+            gives the response Jacobian. Fix scale and centroid degeneracies
+            in the input model. No normalization or positivity is imposed.
+        inverse_variance: Known independent pixel precision `(B,N)`.
+            Zero masks a row. All inputs share float32 or float64 and device.
+        max_steps: Nonnegative limit on accepted steps. Zero evaluates
+            the nominal response and its local information matrix.
+        max_backtracks: Nonnegative limit on halvings per step.
+
+    Returns:
+        Fitted parameters and inverse Fisher blocks at the final model.
+        Covariances condition on fixed geometry, templates and variances.
+        They omit nonlinear curvature, scene selection and model error.
+
+    Raises:
+        ValueError: For invalid shapes, controls, weights, nonfinite
+            retained data or unidentifiable local or shared columns.
+    """
+    if any(type(n) is not int or n < 0 for n in (max_steps, max_backtracks)):
+        raise ValueError("step limits must be nonnegative integers")
+    if (
+        data.ndim != 2
+        or min(data.shape) < 1
+        or scene_design.ndim != 3
+        or scene_design.shape[:2] != data.shape
+        or response_modes.ndim != 4
+        or response_modes.shape[:2] != data.shape
+        or not 1 <= response_modes.shape[2] <= scene_design.shape[2]
+        or response_modes.shape[3] < 1
+        or inverse_variance.shape != data.shape
+    ):
+        raise ValueError("expected (B,N) pixels, (B,N,P) scene and (B,N,R,K) modes")
+    if data.dtype not in (torch.float32, torch.float64) or any(
+        t.dtype != data.dtype or t.device != data.device
+        for t in (scene_design, response_modes, inverse_variance)
+    ):
+        raise ValueError("inputs must share float32 or float64 dtype and device")
+    keep = inverse_variance > 0
+    count = response_modes.shape[2]
+    if not bool(
+        (torch.isfinite(inverse_variance) & (inverse_variance >= 0)).all()
+        & (keep.sum(1) >= scene_design.shape[2]).all()
+    ):
+        raise ValueError("invalid weights or insufficient pixel support")
+    # Mask before contracting even on the backward pass (NaN * 0 is NaN).
+    root = torch.where(keep, inverse_variance, 1).sqrt()
+    y = torch.where(keep, data, 0) * root
+    a = torch.where(keep[..., None], scene_design, 0) * root[..., None]
+    modes = (
+        torch.where(keep[..., None, None], response_modes, 0) * root[..., None, None]
+    )
+    if not all(bool(torch.isfinite(t).all()) for t in (y, a, modes)):
+        raise ValueError("nonfinite retained pixels or templates")
+    unit = keep.to(data.dtype)
+
+    def profile(theta: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        model = torch.cat((a[..., :count] + modes @ theta, a[..., count:]), dim=-1)
+        q, r = _scaled_qr(
+            model, torch.linalg.vector_norm(model, dim=1, keepdim=True), data.shape[1]
+        )
+        scene = torch.linalg.solve_triangular(r, q.mT @ y[..., None], upper=True)
+        chi2 = (y[..., None] - model @ scene).square().sum((1, 2))
+        if not bool(torch.isfinite(chi2).all()):
+            raise ValueError("nonfinite profiled chi-square")
+        return model, scene.squeeze(-1), chi2
+
+    theta = data.new_zeros(response_modes.shape[3])
+    design, local, chi2 = profile(theta)
+    history = [chi2.sum()]
+    while True:
+        derivative = torch.einsum("bnrk,br->bnk", modes, local[:, :count])
+        linear = profile_scene_background(y, design, derivative, inverse_variance=unit)
+        if len(history) > max_steps:
+            break
+        step = linear.background
+        for _ in range(max_backtracks + 1):
+            trial = theta + step
+            candidate = profile(trial)
+            total = candidate[2].sum()
+            if bool(total < history[-1]):
+                theta = trial
+                design, local, chi2 = candidate
+                history.append(total)
+                break
+            step = step * 0.5
+        else:
+            break
+    return SharedResponseFit(
+        response=theta,
+        scene=local,
+        chi2=chi2,
+        loss_history=torch.stack(history),
+        response_covariance=linear.background_covariance,
+        scene_covariance=linear.scene_covariance,
+        scene_jacobian=linear.scene_jacobian,
+    )
+
+
+@dataclass(frozen=True)
 class IterativeStellarFit:
     """Local scene and sky estimates after a fixed number of source updates.
 
@@ -587,6 +740,8 @@ def fit_iterative_stellar_scene(
 
 
 __all__ = [
+    "SharedResponseFit",
+    "fit_shared_response",
     "IterativeStellarFit",
     "fit_iterative_stellar_scene",
     "SceneBackgroundFit",
