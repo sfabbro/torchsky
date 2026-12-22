@@ -1,6 +1,6 @@
 # What to model, fit and identify
 
-Private working synthesis. Read [OneSky v7, `2](../../../../torchsky/onesky.md) for the full assumptions, gauges, error budget and derivations. Read the [integration roadmap](../TORCHSKY_MERGE_ROADMAP.md) for code ownership. The equations below describe the intended contract. Implementation coverage is listed explicitly below.
+Private working synthesis. Read [OneSky v7, `2](../onesky.md) for the full assumptions, gauges, error budget and derivations. Read the [integration roadmap](../TORCHSKY_MERGE_ROADMAP.md) for code ownership. The equations below describe the intended contract. Implementation coverage is listed explicitly below.
 
 ## Why separate sky from instrument
 

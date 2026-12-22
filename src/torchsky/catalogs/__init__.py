@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
     from .crowded import (
+        CrowdedCompanionFit,
         CrowdedEPSFField,
         CrowdedEPSFFit,
         CrowdedFieldExposure,
@@ -69,6 +70,7 @@ if TYPE_CHECKING:
         CrowdedFieldProfile,
         CrowdedVisitEPSFFit,
         CrowdedVisitField,
+        fit_crowded_companions,
         fit_crowded_epsf,
         fit_crowded_field,
         fit_visit_epsf,
@@ -103,6 +105,7 @@ _DEBLENDING_EXPORTS = {
 }
 
 _CROWDED_EXPORTS = {
+    "CrowdedCompanionFit",
     "CrowdedEPSFField",
     "CrowdedEPSFFit",
     "CrowdedFieldExposure",
@@ -110,6 +113,7 @@ _CROWDED_EXPORTS = {
     "CrowdedFieldProfile",
     "CrowdedVisitEPSFFit",
     "CrowdedVisitField",
+    "fit_crowded_companions",
     "fit_crowded_epsf",
     "fit_crowded_field",
     "fit_visit_epsf",
@@ -229,6 +233,7 @@ __all__ = [
     "BackgroundModel",
     "BlendFitDiagnostics",
     "BlockSparseCovariance",
+    "CrowdedCompanionFit",
     "CrowdedEPSFField",
     "CrowdedEPSFFit",
     "CrowdedFieldExposure",
@@ -256,6 +261,7 @@ __all__ = [
     "SkyIndex",
     "SourceGrouping",
     "build_source_groups",
+    "fit_crowded_companions",
     "fit_crowded_epsf",
     "cap_covering_pixels",
     "ClusteringRedshift",

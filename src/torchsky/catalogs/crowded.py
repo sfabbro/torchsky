@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field as dataclass_field, replace
-from itertools import combinations
 import math
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
+from itertools import combinations
 from typing import Generic, Literal, TypeVar
 
 import torch
 from torch import Tensor
+from torch.linalg import LinAlgError  # pyright: ignore[reportAttributeAccessIssue, reportPrivateImportUsage]
 
 from ..map.operators.epsf import (
     BilinearSplinePixelResponse,
@@ -23,6 +25,10 @@ _TopologyMove = Literal["split", "merge", "remove"]
 _SearchStop = Literal[
     "threshold", "no_improvement", "source_limit", "topology_stable", "topology_limit"
 ]
+
+
+class _CrowdedFitNumericsError(ValueError):
+    """A valid response produced a numerically unusable trial."""
 
 
 @dataclass(frozen=True)
@@ -69,7 +75,10 @@ class CrowdedFieldExposure:
 class CrowdedFieldProfile:
     """Joint Gaussian fit at designated reference positions.
 
-    ``flux`` has one coefficient per row of ``positions_xy``. ``background``
+    ``flux`` has one baseline coefficient per row of ``positions_xy``. When
+    ``flux_modes`` are fitted, ``flux_mode_coefficients`` holds the additional
+    signed amplitudes and the joint ``flux_covariance`` orders all baselines
+    before those amplitudes. ``background``
     contains one constant additive offset per exposure, in its native data
     units. When provided, add the native templates times the shared
     ``background_coefficients[K]`` to that offset to reconstruct the full
@@ -89,6 +98,7 @@ class CrowdedFieldProfile:
     chi2: Tensor
     background_coefficients: Tensor | None = dataclass_field(default=None, kw_only=True)
     flux_covariance: Tensor | None = dataclass_field(default=None, kw_only=True)
+    flux_mode_coefficients: Tensor | None = dataclass_field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -106,6 +116,36 @@ class CrowdedFieldFit(CrowdedFieldProfile):
     accepted_delta_chi2: Tensor
     stop_reason: _SearchStop
     topology_moves: tuple[_TopologyMove, ...] = ()
+
+
+@dataclass(frozen=True)
+class CrowdedCompanionFit:
+    """Nested one- and two-source fits on confirmation pixels.
+
+    ``primary`` is the independently fitted one-source model, if identifiable
+    with positive flux. ``pair`` is the positive two-source fit with the
+    largest strictly positive improvement, in primary and companion order.
+    ``companion_index`` indexes the supplied candidates. The two scalar gains
+    compare the primary to the background-only model and the pair to the
+    primary, respectively. An unavailable model has zero gain.
+
+    ``failed_candidates`` holds input indices with a rank or numerical failure.
+    ``nonpositive_candidates`` holds indices of identifiable fits with
+    nonpositive initial flux. A valid fit with no improvement is omitted from
+    both tuples. If
+    ``primary_refinement_failed`` is true, the primary was evaluated at its
+    input position after a numerical failure during centroid refinement.
+    Apply externally calibrated detection thresholds to the gains.
+    """
+
+    primary: CrowdedFieldProfile | None
+    pair: CrowdedFieldProfile | None
+    primary_delta_chi2: Tensor
+    companion_delta_chi2: Tensor
+    companion_index: int | None
+    failed_candidates: tuple[int, ...]
+    nonpositive_candidates: tuple[int, ...]
+    primary_refinement_failed: bool
 
 
 @dataclass(frozen=True)
@@ -154,7 +194,7 @@ class _ExposureDesign:
         design = whitened - self.background_unit[:, None] * projection
         means = reference + projection / self.background_norm
         if not bool(torch.isfinite(design).all() & torch.isfinite(means).all()):
-            raise ValueError(
+            raise _CrowdedFitNumericsError(
                 "whitened response overflowed; check response and variance scales"
             )
         return design, means
@@ -177,6 +217,8 @@ class _Prepared:
     means: Tensor
     coefficients: Tensor
     population: _PopulationWhitening | None = None
+    temporal_basis: Tensor | None = None
+    allow_negative_visits: bool = False
 
     @property
     def nuisance_count(self) -> int:
@@ -286,15 +328,32 @@ def _prepare(
 
 
 def _columns(
-    exposures: _Prepared, positions: Tensor, target: Tensor
+    exposures: _Prepared,
+    positions: Tensor,
+    target: Tensor,
+    flux_modes: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     if len(positions) == 0:
         return target.new_empty((len(target), 0)), target.new_empty(
             (exposures.nuisance_count, 0)
         )
-    columns, means = zip(
-        *(item.columns(positions) for item in exposures.items), strict=True
-    )
+    columns, means = [], []
+    for item in exposures.items:
+        design, mean = item.columns(positions)
+        if exposures.temporal_basis is not None:
+            # Independently replicate the same temporal basis at each
+            # candidate. Avoid an [E, candidates, candidates * K] identity.
+            row = exposures.temporal_basis[item.exposure_index]
+            design = torch.cat((design, (design[..., None] * row).flatten(1)), dim=1)
+            mean = torch.cat((mean, (mean[:, None] * row).flatten()))
+        elif flux_modes is not None:
+            # Mix each visit before removing shared sky modes or whitening
+            # across exposures. Alternative PSFs observe the same light curve.
+            modes = flux_modes[item.exposure_index]
+            design = torch.cat((design, design @ modes), dim=1)
+            mean = torch.cat((mean, mean @ modes))
+        columns.append(design)
+        means.append(mean)
     return _project_modes(exposures, torch.cat(columns, dim=0), torch.stack(means))
 
 
@@ -443,12 +502,13 @@ def _factor_design(
 
 def _linear_fit(
     design: Tensor, target: Tensor, background_count: int, *, covariance: bool = False
-) -> tuple[Tensor, Tensor, Tensor | None] | None:
+) -> tuple[Tensor, Tensor, Tensor | None, Tensor] | None:
     if design.shape[1] == 0:
         return (
             target.new_empty(0),
             design,
             target.new_empty((0, 0)) if covariance else None,
+            target.new_empty((0, 0)),
         )
     factors = _factor_design(design, background_count)
     if factors is None:
@@ -464,7 +524,7 @@ def _linear_fit(
             torch.linalg.solve_triangular(r, identity, upper=True) / scale[:, None]
         )
         uncertainty = inverse @ inverse.mT
-    return coefficients / scale, q, uncertainty
+    return coefficients / scale, q, uncertainty, r * scale
 
 
 def _profile(
@@ -496,11 +556,17 @@ def _profile(
         )
     chi2 = residual.square().sum()
     if not bool(torch.isfinite(background).all() & torch.isfinite(chi2)):
-        raise ValueError(
+        raise _CrowdedFitNumericsError(
             "crowded-field profile overflowed; check data and variance scales"
         )
+    n = len(positions)
     return CrowdedFieldProfile(
-        positions, flux, background, chi2, background_coefficients=coefficients
+        positions,
+        flux[:n],
+        background,
+        chi2,
+        background_coefficients=coefficients,
+        flux_mode_coefficients=flux[n:] if len(flux) > n else None,
     )
 
 
@@ -596,6 +662,7 @@ def profile_crowded_field(
     source_chunk_size: int = 256,
     return_flux_covariance: bool = False,
     covariance_factors: Sequence[Tensor] | None = None,
+    flux_modes: Tensor | None = None,
 ) -> CrowdedFieldProfile:
     """Profile signed fluxes, offsets and optional shared background templates.
 
@@ -605,6 +672,16 @@ def profile_crowded_field(
     Degenerate flux designs raise ``ValueError``. Empty ``[0,2]`` positions
     return the background-only fit. This small-patch solve uses a dense QR
     factorization over the kept pixels and the supplied sources.
+
+    Optional ``flux_modes[E,N,K]`` specify K additional linear coefficients
+    across E physical exposures and N sources. For visit e the incident
+    flux vector is ``flux + flux_modes[e] @ flux_mode_coefficients``.
+    For example, put a light curve in one source's column and zeros on its
+    companions. Omit constant modes already spanned by the baseline fluxes.
+    Use finite tensors matching the positions' dtype and device. Positions
+    and source identities are fixed in this fit. Response alternatives
+    within a visit share its modes. The optional covariance includes all
+    N + K coefficients, with the N baselines first.
 
     Optionally supply sky cell centers ``unresolved_xy[N,2]`` and independent
     incident flux variances ``unresolved_variance[N]`` including cell area.
@@ -634,13 +711,23 @@ def profile_crowded_field(
         source_chunk_size,
         covariance_factors,
     )
-    design, means = _columns(prepared, positions_xy, target)
+    if flux_modes is not None and (
+        flux_modes.ndim != 3
+        or flux_modes.shape[:2] != (len(exposures), len(positions_xy))
+        or not len(positions_xy)
+        or flux_modes.shape[2] == 0
+        or flux_modes.dtype != positions_xy.dtype
+        or flux_modes.device != positions_xy.device
+        or not bool(torch.isfinite(flux_modes).all())
+    ):
+        raise ValueError("expected finite matching flux_modes[E,N,K] with N,K > 0")
+    design, means = _columns(prepared, positions_xy, target, flux_modes)
     solution = _linear_fit(
         design, target, prepared.nuisance_count, covariance=return_flux_covariance
     )
     if solution is None:
         raise ValueError("rank-deficient crowded-field flux design")
-    flux, _, uncertainty = solution
+    flux, _, uncertainty, _ = solution
     result = _profile(prepared, positions_xy, flux, means, target - design @ flux)
     return (
         replace(result, flux_covariance=uncertainty)
@@ -654,6 +741,52 @@ class _SearchFit:
     profile: CrowdedFieldProfile
     flux_basis: Tensor
     residual: Tensor
+    flux_factor: Tensor
+
+
+def _physical_trial(prepared: _Prepared, flux: Tensor, count: int) -> Tensor:
+    """Check baseline and sampled fluxes for one or a batch of joint fits."""
+    baseline = flux[..., :count]
+    valid = torch.isfinite(flux).all(-1) & (baseline > 0).all(-1)
+    time = prepared.temporal_basis
+    if time is None or prepared.allow_negative_visits:
+        return valid
+    modes = flux[..., count:].unflatten(-1, (count, time.shape[1]))
+    visits = baseline[..., None] + modes @ time.mT
+    return valid & (torch.isfinite(visits) & (visits >= 0)).all((-1, -2))
+
+
+def _retained_flux_valid(
+    prepared: _Prepared, fit: _SearchFit, projected_light: Tensor
+) -> Tensor:
+    """Test the existing sources after adding each proposed light profile.
+
+    If the existing whitened design is QR, a new contribution d changes
+    its optimal amplitudes by -R^{-1} Q^T d. Each column of projected_light
+    is Q^T d for one candidate, including any fitted variability.
+    """
+    change = torch.linalg.solve_triangular(fit.flux_factor, projected_light, upper=True)
+    current = fit.profile.flux
+    modes = fit.profile.flux_mode_coefficients
+    if modes is not None:
+        current = torch.cat((current, modes))
+    return _physical_trial(prepared, current - change.mT, len(fit.profile.flux))
+
+
+def _search_fit_at_positions(
+    exposures: _Prepared, target: Tensor, positions: Tensor, *, require_positive: bool
+) -> _SearchFit | None:
+    design, means = _columns(exposures, positions, target)
+    solution = _linear_fit(design, target, exposures.nuisance_count)
+    if solution is None:
+        return None
+    flux, basis, _, factor = solution
+    if require_positive and not _physical_trial(exposures, flux, len(positions)):
+        return None
+    residual = target - design @ flux
+    return _SearchFit(
+        _profile(exposures, positions, flux, means, residual), basis, residual, factor
+    )
 
 
 def _refine(
@@ -664,15 +797,12 @@ def _refine(
     upper: Tensor,
     max_steps: int,
 ) -> _SearchFit | None:
-    design, means = _columns(exposures, initial, target)
-    solution = _linear_fit(design, target, exposures.nuisance_count)
-    if solution is None or not bool((solution[0] > 0).all()):
-        return None
-    flux, basis, _ = solution
-    residual = target - design @ flux
-    best = _SearchFit(
-        _profile(exposures, initial, flux, means, residual), basis, residual
+    initial_fit = _search_fit_at_positions(
+        exposures, target, initial, require_positive=True
     )
+    if initial_fit is None:
+        return None
+    best: _SearchFit = initial_fit
     if max_steps == 0 or len(initial) == 0:
         return best
 
@@ -695,11 +825,11 @@ def _refine(
             solved = _linear_fit(
                 trial_design.detach(), target, exposures.nuisance_count
             )
-            if solved is None or not bool((solved[0] > 0).all()):
+            if solved is None or not _physical_trial(exposures, solved[0], len(trial)):
                 positions.grad = torch.zeros_like(positions)
                 # A finite rejection value lets strong Wolfe bracket the step.
                 return scale.new_tensor(2)
-            trial_flux, trial_basis, _ = solved
+            trial_flux, trial_basis, _, trial_factor = solved
             trial_residual = target - trial_design @ trial_flux
             loss = trial_residual.square().sum() / scale
             if not loss.requires_grad:
@@ -720,11 +850,177 @@ def _refine(
                     trial_means.detach(),
                     trial_residual.detach(),
                 )
-                best = _SearchFit(candidate, trial_basis, trial_residual.detach())
+                best = _SearchFit(
+                    candidate, trial_basis, trial_residual.detach(), trial_factor
+                )
         return loss.detach()
 
     optimizer.step(closure)
     return best
+
+
+def _refine_primary(
+    prepared: _Prepared,
+    target: Tensor,
+    fit: _SearchFit,
+    lower: Tensor,
+    upper: Tensor,
+    max_steps: int,
+) -> _SearchFit:
+    """Projected gradient descent with a spectral step and Armijo backtracking."""
+    position, companions = fit.profile.positions_xy[:1], fit.profile.positions_xy[1:]
+    old_position = old_gradient = None
+    width = (upper - lower).amax()
+    tolerance = torch.finfo(position.dtype).eps ** 0.75
+    if not bool(width > 0):
+        return fit
+    for _ in range(max_steps):
+        with torch.enable_grad():
+            center = position.detach().requires_grad_()
+            design, _ = _columns(prepared, torch.cat((center, companions)), target)
+            # The linear normal equations eliminate the flux derivative.
+            loss = (target - design @ fit.profile.flux).square().sum()
+            if not loss.requires_grad:
+                raise ValueError(
+                    "centroid refinement requires differentiable mappings and responses"
+                )
+            (gradient,) = torch.autograd.grad(loss, center)
+        if not bool(torch.isfinite(gradient).all()):
+            raise _CrowdedFitNumericsError("nonfinite primary centroid gradient")
+        norm = gradient.abs().amax()
+        if not bool(norm > 0):
+            break
+        steepest = gradient / norm
+        step = width
+        if old_position is not None and old_gradient is not None:
+            displacement = position - old_position
+            curvature = (displacement * (gradient - old_gradient)).sum()
+            if bool(torch.isfinite(curvature) & (curvature > 0)):
+                step = torch.minimum(
+                    step, displacement.square().sum() / curvature * norm
+                )
+        old_position, old_gradient = position, gradient
+        while True:
+            trial = (position - step * steepest).clamp(lower, upper)
+            direction = trial - position
+            if bool(direction.abs().amax() <= tolerance * width):
+                return fit
+            candidate = _search_fit_at_positions(
+                prepared, target, torch.cat((trial, companions)), require_positive=True
+            )
+            sufficient = fit.profile.chi2 + 1e-4 * (gradient * direction).sum()
+            if candidate is not None and bool(
+                (candidate.profile.chi2 < fit.profile.chi2)
+                & (candidate.profile.chi2 <= sufficient)
+            ):
+                fit = candidate
+                position = trial
+                break
+            step = step * 0.5
+    return fit
+
+
+@torch.no_grad()
+def fit_crowded_companions(
+    exposures: Sequence[CrowdedFieldExposure],
+    primary_xy: Tensor,
+    companion_xy: Tensor,
+    *,
+    max_primary_shift: float,
+    max_refinement_steps: int = 30,
+    covariance_factors: Sequence[Tensor] | None = None,
+) -> CrowdedCompanionFit:
+    """Fit a primary and test fixed companion positions independently.
+
+    Supply one initial reference position ``primary_xy[2]`` and candidate
+    reference positions ``companion_xy[N,2]`` from separate discovery data for
+    a held-pixel confirmation. The same coordinate-wise box of half-width
+    ``max_primary_shift`` applies to the primary under each hypothesis. Zero
+    width or zero refinement steps holds the primary fixed. In each fit,
+    profile shared source fluxes and all supplied sky terms with the same
+    weights. ``covariance_factors`` follows :func:`profile_crowded_field`.
+
+    A rank-deficient, nonpositive or numerically failed pair is skipped. The
+    one-source result and other viable candidates remain available. Invalid
+    inputs or a broken response contract raise. This is a bounded discrete
+    search with detached outputs. Calibrate the joint selection rule on
+    independent nulls before interpreting the gains as detections.
+    """
+    if (
+        primary_xy.shape != (2,)
+        or companion_xy.ndim != 2
+        or companion_xy.shape[1] != 2
+        or companion_xy.dtype != primary_xy.dtype
+        or companion_xy.device != primary_xy.device
+    ):
+        raise ValueError("expected matching primary_xy[2] and companion_xy[N,2]")
+    if not math.isfinite(max_primary_shift) or max_primary_shift < 0:
+        raise ValueError("max_primary_shift must be finite and nonnegative")
+    if type(max_refinement_steps) is not int or max_refinement_steps < 0:
+        raise ValueError("max_refinement_steps must be a nonnegative integer")
+
+    seed = primary_xy[None].detach()
+    candidates = companion_xy.detach()
+    prepared, target = _prepare_scene(
+        exposures, torch.cat((seed, candidates)), None, None, 1, covariance_factors
+    )
+    lower, upper = seed - max_primary_shift, seed + max_primary_shift
+    if not bool(
+        torch.isfinite(lower).all()
+        & torch.isfinite(upper).all()
+        & torch.isfinite(upper - lower).all()
+    ):
+        raise ValueError("primary centroid bounds must be finite")
+    steps = max_refinement_steps if max_primary_shift else 0
+    primary_refinement_failed = False
+    primary = _search_fit_at_positions(prepared, target, seed, require_positive=True)
+    zero = target.new_zeros(())
+    if primary is None:
+        return CrowdedCompanionFit(
+            None, None, zero, zero, None, (), (), primary_refinement_failed
+        )
+    try:
+        primary = _refine_primary(prepared, target, primary, lower, upper, steps)
+    except (LinAlgError, _CrowdedFitNumericsError):
+        primary_refinement_failed = True
+
+    single = primary.profile
+    anchor_gain = (target.square().sum() - single.chi2).clamp_min(0)
+    best = None
+    best_index = None
+    best_gain = zero
+    failed = []
+    nonpositive = []
+    for index, candidate in enumerate(candidates):
+        fixed = candidate[None]
+        trial = torch.cat((single.positions_xy, fixed))
+        try:
+            initial_fit = _search_fit_at_positions(
+                prepared, target, trial, require_positive=False
+            )
+            if initial_fit is None:
+                failed.append(index)
+                continue
+            if not bool((initial_fit.profile.flux > 0).all()):
+                nonpositive.append(index)
+                continue
+            pair = _refine_primary(prepared, target, initial_fit, lower, upper, steps)
+        except (LinAlgError, _CrowdedFitNumericsError):
+            failed.append(index)
+            continue
+        gain = single.chi2 - pair.profile.chi2
+        if bool(gain > best_gain):
+            best, best_index, best_gain = pair.profile, index, gain
+    return CrowdedCompanionFit(
+        single,
+        best,
+        anchor_gain,
+        best_gain,
+        best_index,
+        tuple(failed),
+        tuple(nonpositive),
+        primary_refinement_failed,
+    )
 
 
 def _candidate_scores(
@@ -739,11 +1035,56 @@ def _candidate_scores(
     for batch in search_xy.split(batch_size):
         design, _ = _columns(exposures, batch, target)
         basis = fit.flux_basis
-        innovation = design - basis @ (basis.mT @ design)
+        projected = basis.mT @ design
+        innovation = design - basis @ projected
+        if exposures.temporal_basis is not None:
+            n = len(batch)
+            k = exposures.temporal_basis.shape[1]
+            # Each trial adds K signed contrasts plus a positive baseline.
+            # Put the baseline last so the final triangular equation gives
+            # its sign without solving for nuisance contrasts. Normalize
+            # before rank testing using the original, pre-projection norms.
+            scale = torch.linalg.vector_norm(design, dim=0)
+            normalized = innovation / torch.where(scale > 0, scale, 1)
+            blocks = torch.cat(
+                (normalized[:, n:].reshape(len(target), n, k), normalized[:, :n, None]),
+                dim=2,
+            ).transpose(0, 1)
+            if len(target) < k + 1:
+                scores.append(target.new_zeros(n))
+                continue
+            q, r = torch.linalg.qr(blocks, mode="reduced")
+            informative = torch.linalg.svdvals(r)[:, -1] > tolerance
+            projection = fit.residual @ q
+            positive = projection[:, -1] * r[:, -1, -1] > 0
+            if not exposures.allow_negative_visits or basis.shape[1]:
+                # Exclude infeasible blends before limiting the seed count.
+                identity = torch.eye(k + 1, device=r.device, dtype=r.dtype)
+                safe_r = torch.where(informative[:, None, None], r, identity)
+                trial = torch.linalg.solve_triangular(
+                    safe_r, projection[..., None], upper=True
+                ).squeeze(-1)
+                norms = torch.cat((scale[n:].reshape(n, k), scale[:n, None]), 1)
+                trial = trial / torch.where(norms > 0, norms, 1)
+                positive = positive & _physical_trial(
+                    exposures, trial.roll(1, dims=-1), 1
+                )
+                if basis.shape[1]:
+                    light = projected[:, :n] * trial[:, -1]
+                    light = light + (
+                        projected[:, n:].unflatten(1, (n, k)) * trial[:, :-1]
+                    ).sum(-1)
+                    positive = positive & _retained_flux_valid(exposures, fit, light)
+            gain = projection.square().sum(dim=1)
+            scores.append(torch.where(informative & positive, gain, 0))
+            continue
         norm = torch.linalg.vector_norm(innovation, dim=0)
         informative = norm > tolerance * torch.linalg.vector_norm(design, dim=0)
         safe_norm = torch.where(informative, norm, 1)
         snr = (fit.residual @ innovation / safe_norm).clamp_min(0)
+        if basis.shape[1]:
+            keep = _retained_flux_valid(exposures, fit, projected * (snr / safe_norm))
+            snr = torch.where(keep, snr, 0)
         scores.append(torch.where(informative, snr.square(), 0))
     return torch.cat(scores)
 
@@ -813,6 +1154,8 @@ def fit_crowded_field(
     unresolved_variance: Tensor | None = None,
     source_chunk_size: int = 256,
     covariance_factors: Sequence[Tensor] | None = None,
+    temporal_basis: Tensor | None = None,
+    allow_negative_visits: bool = False,
 ) -> CrowdedFieldFit:
     """Discover and jointly fit point sources across calibrated native patches.
 
@@ -824,6 +1167,20 @@ def fit_crowded_field(
     Refine the best ``max_trial_seeds`` additions above ``min_delta_chi2``,
     accepting the positive-flux joint fit with the largest qualifying drop in
     chi-square. ``max_refinement_steps=0`` restricts positions to the bank.
+
+    With ``temporal_basis[E,K]``, every trial source also has K independent,
+    signed coefficients multiplying the supplied visit functions. The
+    search scores the joint gain after projecting out the current scene.
+    Centroid and topology updates refit every coefficient. Baseline fluxes
+    must be positive. By default reject trials whose unconstrained solution
+    gives negative flux at a sampled visit. This is a feasibility check,
+    not a constrained fit. It may reject faint sources or transients. Set
+    ``allow_negative_visits=True`` to permit signed visit fluxes. Neither
+    option constrains the light curve between observations.
+    The result's ``flux_mode_coefficients`` is flattened in source-major
+    order, or ``None`` for an empty catalogue. Use a finite, full-rank
+    basis independent of the constant, with one row per physical exposure.
+    Calibrate a separate search threshold for the extra degrees of freedom.
 
     ``max_topology_steps`` optionally refines the greedy catalogue through
     splits, merges and removals with all fluxes and backgrounds reprofiled.
@@ -873,13 +1230,34 @@ def fit_crowded_field(
     )
     if len(search_xy) == 0:
         raise ValueError("search_xy must contain at least one trial position")
+    if type(allow_negative_visits) is not bool:
+        raise ValueError("allow_negative_visits must be boolean")
+    if temporal_basis is not None:
+        if (
+            temporal_basis.ndim != 2
+            or temporal_basis.shape[0] != len(exposures)
+            or temporal_basis.shape[1] < 1
+            or temporal_basis.dtype != target.dtype
+            or temporal_basis.device != target.device
+            or not bool(torch.isfinite(temporal_basis).all())
+        ):
+            raise ValueError("expected finite matching temporal_basis[E,K] with K > 0")
+        augmented = torch.cat((target.new_ones((len(exposures), 1)), temporal_basis), 1)
+        if _factor_design(augmented, 0) is None:
+            raise ValueError("rank-deficient temporal basis including the constant")
+        # The unresolved population has its own, fixed covariance model.
+        prepared = replace(
+            prepared,
+            temporal_basis=temporal_basis,
+            allow_negative_visits=allow_negative_visits,
+        )
     lower, upper = search_xy.amin(dim=0), search_xy.amax(dim=0)
     empty_positions = search_xy.new_empty((0, 2))
     blank_design, blank_means = _columns(prepared, empty_positions, target)
     blank = _profile(
         prepared, empty_positions, target.new_empty(0), blank_means, target
     )
-    fit = _SearchFit(blank, blank_design, target)
+    fit = _SearchFit(blank, blank_design, target, target.new_empty((0, 0)))
     accepted = []
     stop_reason: _SearchStop = "source_limit"
     for _ in range(max_sources):
@@ -941,6 +1319,7 @@ def fit_crowded_field(
         flux=fit.profile.flux,
         background=fit.profile.background,
         background_coefficients=fit.profile.background_coefficients,
+        flux_mode_coefficients=fit.profile.flux_mode_coefficients,
         chi2=fit.profile.chi2,
         accepted_delta_chi2=torch.stack(accepted) if accepted else target.new_empty(0),
         stop_reason=stop_reason,
@@ -1189,7 +1568,7 @@ def _calibrate_fixed_epsf(
             solution = _linear_fit(design.detach(), target, prepared.nuisance_count)
             if solution is None or not bool((solution[0] > 0).all()):
                 return scale.new_tensor(2)
-            flux, _, _ = solution
+            flux = solution[0]
             fits.append(_profile(prepared, at, flux, means, target - design @ flux))
         chi2 = torch.stack([item.chi2 for item in fits]).sum()
         objective_score = score(chi2, mass)

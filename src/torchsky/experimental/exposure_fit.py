@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import os
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
 
@@ -94,6 +95,7 @@ def fit_sky_with_kernel_start(
     *,
     internal: Mapping | None = None,
     log: Callable[[str], None] | None = None,
+    checkpoint: "str | os.PathLike | None" = None,
 ) -> SkyFit:
     """:func:`fit_sky` with the kernel of some filters started from given images of a point source.
 
@@ -102,7 +104,7 @@ def fit_sky_with_kernel_start(
     This calls the private ``_skyfit._fit_sky_with_kernel_start``; the result is the same.
 
     Args:
-        observations, config, log: as for :func:`fit_sky`.
+        observations, config, log, checkpoint: as for :func:`fit_sky`.
         kernel_start: ``{(instrument name, filter name): (stamp, pitch)}``. ``stamp`` is a positive square image of a point source in the
             detector frame (first axis along detector rows), centred on the array and including the pixel response; ``pitch`` is its
             sampling in detector pixels (0.25 for an image oversampled four times). Filters without an entry start from the generic
@@ -123,7 +125,12 @@ def fit_sky_with_kernel_start(
     images, compared with the same fit started from the generic profile.
     """
     return _fit_sky_with_kernel_start(
-        observations, config, kernel_start, internal=internal, log=log
+        observations,
+        config,
+        kernel_start,
+        internal=internal,
+        log=log,
+        checkpoint=checkpoint,
     )
 
 

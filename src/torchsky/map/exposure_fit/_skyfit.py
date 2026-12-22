@@ -29,7 +29,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from . import _items
+from . import _checkpoint, _items
 from ._bandpass import Filter, FilterSet, finish_filter
 from ._config import _INTERNAL_SETTINGS, SkyFitConfig, _namespace
 from ._exposures import Exposure, affine_refs, build_meta, make_patches
@@ -741,6 +741,7 @@ def _fit_exposures(
     sky_from: SkyFit | None = None,
     kernel_start: Mapping | None = None,
     box_centres: Sequence[tuple[float, float]] | None = None,
+    checkpoint: str | os.PathLike | None = None,
 ) -> SkyFit:
     """Fit an item sky and the response to private exposure records (what ``fit_sky`` calls after converting its observations).
 
@@ -757,6 +758,7 @@ def _fit_exposures(
         box_centre: (RA, Dec) [deg] of the tangent point of the sky box, kept for the header of ``SkyFit.product``; None when unknown.
         log: receives one line of text at a time; None keeps the fit silent.
         box_centres: several boxes: (RA, Dec) [deg] of every box, by ``tile``; None when unknown.
+        checkpoint: file where the main fit saves its state (``_checkpoint``); a run that finds it resumes from it.
 
     Several boxes (F32-F36 of the prototype): one response and one row of per-exposure terms per exposure, one item sky per box; the fit
     visits one box at a time (``visit_steps`` steps, boxes drawn with probability proportional to their training pixels to the power
@@ -857,16 +859,37 @@ def _fit_exposures(
             log=log,
             starts=_kernel_starts(kernel_start, exps, insts, finfo, dev),
         )
-        if sky_from is None:
-            coarse = coarse_register(model, exps, cfg, log=log, ts=ts, inst_names=insts)
-        elif getattr(cfg, "coarse_reg", "off") != "off":
-            coarse = coarse_register_to_sky(model, exps, cfg, log=log)
+        ident = resume = None
+        if checkpoint is not None:
+            ident = _checkpoint.identity(exps, cfg, kernel_start)
+            resume = _checkpoint.load(checkpoint, ident)
+        if (
+            resume is not None
+        ):  # the registration was done before the checkpoint: its result is in the saved state
+            reg = _checkpoint.loads(resume["json"])["extra"]["reg"]
         else:
-            coarse = {}
-        reg = register_prepass(model, exps, cfg, log=log, ts=ts)
-        if coarse:
-            reg = dict(reg, coarse=coarse)
-        rec = fit(model, exps, cfg, log=log, ts=ts)
+            if sky_from is None:
+                coarse = coarse_register(
+                    model, exps, cfg, log=log, ts=ts, inst_names=insts
+                )
+            elif getattr(cfg, "coarse_reg", "off") != "off":
+                coarse = coarse_register_to_sky(model, exps, cfg, log=log)
+            else:
+                coarse = {}
+            reg = register_prepass(model, exps, cfg, log=log, ts=ts)
+            if coarse:
+                reg = dict(reg, coarse=coarse)
+        rec = fit(
+            model,
+            exps,
+            cfg,
+            log=log,
+            ts=ts,
+            checkpoint=checkpoint,
+            resume=resume,
+            identity=ident,
+            extra={"reg": _json_safe(reg)},
+        )
         held = [e.cid for e in exps if e.split == "held"]
         stage = heldout_stage(model, exps, held, cfg, log=log, ts=ts)
         if ts is not None:
@@ -1063,12 +1086,13 @@ def _fit_sky_with_kernel_start(
     *,
     internal: Mapping | None = None,
     log: Callable[[str], None] | None = None,
+    checkpoint: str | os.PathLike | None = None,
 ) -> SkyFit:
     """:func:`fit_sky` with the kernel of some filters started from given images of a point source (private; a test of where the kernel
     starts, not a public option yet).
 
     Args:
-        observations, config, log: as for :func:`fit_sky`.
+        observations, config, log, checkpoint: as for :func:`fit_sky`.
         kernel_start: ``{(instrument name, filter name): (stamp, pitch)}``. ``stamp`` is a positive square image of a point source in the
             detector frame (first axis along detector rows), centred on the array and including the pixel response; ``pitch`` is its
             sampling in detector pixels (0.25 for an image oversampled four times). Filters without an entry start from the generic
@@ -1099,6 +1123,7 @@ def _fit_sky_with_kernel_start(
         sky_half_extent=half,
         log=log,
         kernel_start=kernel_start,
+        checkpoint=checkpoint,
         **_box_arguments(observations),
     )
 
@@ -1110,6 +1135,7 @@ def fit_sky(
     catalogue: "ReferenceCatalogue | None" = None,
     init: "SkyFit | None" = None,
     log: Callable[[str], None] | None = None,
+    checkpoint: str | os.PathLike | None = None,
 ) -> SkyFit:
     """Fit an item sky and the instrument response to exposures of one or several sky boxes.
 
@@ -1124,13 +1150,18 @@ def fit_sky(
         catalogue: reserved for a reference catalogue (a later piece of the move); must be None.
         init: reserved for warm-starting from an earlier fit (a later piece); must be None.
         log: callable that receives one line of text at a time; None keeps the fit silent.
+        checkpoint: path of a file where the fit saves its state every 30 minutes and at the end of the main fit. When the file exists
+            and was written by the same fit (same observations and pixel values, configuration and settings; the device may differ), the fit resumes from
+            it: the registration is skipped and the main fit continues from the saved step, or, if it had ended, the held-out stage
+            follows at once. On the CPU a resumed fit equals an uninterrupted one. None saves nothing.
 
     Returns:
         The fitted :class:`SkyFit`.
 
     Raises:
         NotImplementedError: ``catalogue`` or ``init`` is not None.
-        ValueError: an observation cannot be converted (missing bookkeeping card, filter curve, unit, or mask), or the list is unusable.
+        ValueError: an observation cannot be converted (missing bookkeeping card, filter curve, unit, or mask), or the list is unusable;
+            or ``checkpoint`` holds the state of another fit.
     """
     if catalogue is not None:
         raise NotImplementedError(
@@ -1153,5 +1184,10 @@ def fit_sky(
         + _INTERNAL_SETTINGS["sky_margin"]
     )
     return _fit_exposures(
-        exposures, config, sky_half_extent=half, log=log, **_box_arguments(observations)
+        exposures,
+        config,
+        sky_half_extent=half,
+        log=log,
+        checkpoint=checkpoint,
+        **_box_arguments(observations),
     )

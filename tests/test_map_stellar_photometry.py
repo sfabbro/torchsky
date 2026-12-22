@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from torchsky.map.operators.stellar_photometry import (
+    fit_shared_response,
     fit_stellar_fluxes,
     profile_scene_background,
     stellar_shape_modes,
@@ -260,3 +261,114 @@ def test_unusable_response_and_invalid_precision_or_prior_raise():
         fit_stellar_fluxes(
             data, profile, inverse_variance=ivar, sky_covariance=covariance
         )
+
+
+def _joint_inputs():
+    # Three patches with different blends and a separate sky per visit.
+    x = torch.arange(-5, 6, dtype=torch.float64)
+    sky = torch.eye(2, dtype=x.dtype).repeat_interleave(len(x), dim=0)
+    columns, contrasts = [], []
+    for shift in (-0.2, 0.15, 0.48):
+        u = x[:, None] - x.new_tensor([shift, shift + 1.7])
+        sharp = torch.exp(-0.5 * u.square())
+        broad = torch.exp(-0.5 * (u / 1.7).square())
+        sharp, broad = (z / z.sum(0) for z in (sharp, broad))
+        columns.append(torch.cat((sharp.repeat(2, 1), sky), dim=1))
+        contrasts.append((broad - sharp).repeat(2, 1)[..., None] * sky[:, None])
+    a, d = torch.stack(columns), torch.stack(contrasts)
+    c = x.new_tensor([0.18, 0.42])
+    local = x.new_tensor([[110, 35, 2, -2], [50, 80, -3, 5], [73, 10, 1, 2]])
+    y = torch.stack(
+        [
+            torch.cat(
+                [
+                    (m[:11, :2] + t * delta[:11, :, 0]) @ scene[:2] + b
+                    for t, b in zip(c, scene[2:], strict=True)
+                ]
+            )
+            for m, delta, scene in zip(a, d, local, strict=True)
+        ]
+    )
+    w = torch.linspace(0.4, 1.7, y.numel(), dtype=y.dtype).reshape_as(y)
+    return y, a, d, w, c, local
+
+
+def test_response_fit_against_full_fisher_and_known_scene():
+    y, a, d, w, c, local = _joint_inputs()
+    w[0, 2] = w[1, 17] = 0
+    result = fit_shared_response(y, a, d, inverse_variance=w)
+    torch.testing.assert_close(result.scene, local, rtol=1e-10, atol=1e-10)
+    torch.testing.assert_close(result.response, c, rtol=1e-10, atol=1e-10)
+    assert (result.loss_history.diff() < 0).all()
+    torch.testing.assert_close(result.chi2.sum(), result.loss_history[-1])
+    # Compare the whole inverse information matrix, including off-diagonal
+    # covariance across patches, at the true parameters.
+    J = torch.cat(
+        (
+            torch.block_diag(*torch.cat((a[..., :2] + d @ c, a[..., 2:]), 2)),
+            (d * local[:, None, :2, None]).sum(2).flatten(0, 1),
+        ),
+        dim=1,
+    )
+    reference = torch.linalg.inv(J.T @ (w.flatten()[:, None] * J))
+    torch.testing.assert_close(result.response_covariance, reference[-2:, -2:])
+    for i in range(3):
+        ix = slice(4 * i, 4 * i + 4)
+        torch.testing.assert_close(result.scene_covariance[i], reference[ix, ix])
+        torch.testing.assert_close(
+            result.scene_jacobian[i] @ result.response_covariance, reference[ix, -2:]
+        )
+    noisy = y + 0.1 * torch.sin(y)
+    permuted = fit_shared_response(
+        noisy.flip(0), a.flip(0), d.flip(0), inverse_variance=w.flip(0)
+    )
+    fit = fit_shared_response(noisy, a, d, inverse_variance=w)
+    torch.testing.assert_close(fit.response, permuted.response)
+    torch.testing.assert_close(fit.scene, permuted.scene.flip(0))
+
+
+def test_response_fit_masking_gradient_and_step_limit():
+    y, a, d, w, _, _ = _joint_inputs()
+    w[1, 4] = 0
+    for t in (y, a, d):
+        t[1, 4] = torch.nan
+        t.requires_grad_()
+    start = fit_shared_response(y, a, d, inverse_variance=w, max_steps=0)
+    assert len(start.loss_history) == 1 and not start.response.any()
+    fit = fit_shared_response(y, a, d, inverse_variance=w, max_steps=2)
+    assert len(fit.loss_history) == 3
+    torch.testing.assert_close(fit.loss_history[0], start.chi2.sum())
+    grad = torch.autograd.grad(fit.response.sum(), (y, a, d))
+    for t in grad:
+        assert torch.isfinite(t).all() and not t[1, 4].any()
+    direction = torch.cos(y.detach())
+
+    def estimate(h):
+        return fit_shared_response(
+            y.detach() + h * direction,
+            a.detach(),
+            d.detach(),
+            inverse_variance=w,
+            max_steps=2,
+        ).response.sum()
+
+    numerical = (estimate(1e-5) - estimate(-1e-5)) / 2e-5
+    torch.testing.assert_close(
+        numerical, (direction.nan_to_num() * grad[0]).sum(), rtol=2e-6, atol=1e-8
+    )
+
+
+def test_response_fit_rejects_flux_gauge_and_invalid_inputs():
+    y, a, d, w, _, _ = _joint_inputs()
+    with pytest.raises(ValueError, match="rank-deficient"):
+        fit_shared_response(y, a, a[..., :2, None], inverse_variance=w)
+    with pytest.raises(ValueError, match="nonnegative integers"):
+        fit_shared_response(y, a, d, inverse_variance=w, max_steps=True)
+    with pytest.raises(ValueError, match="dtype"):
+        fit_shared_response(y, a, d.float(), inverse_variance=w)
+    with pytest.raises(ValueError, match="expected"):
+        fit_shared_response(y, a, d[:, :, :0], inverse_variance=w)
+    with pytest.raises(ValueError, match="weights"):
+        fit_shared_response(y, a, d, inverse_variance=-w)
+    with pytest.raises(ValueError, match="nonfinite"):
+        fit_shared_response(y, a, d * torch.nan, inverse_variance=w)

@@ -895,3 +895,67 @@ def learn_background_templates(
     if not bool(torch.isfinite(values).all() & (values[-rank] > tolerance)):
         raise ValueError("rank-deficient residual background")
     return vectors[:, -rank:].flip(1).reshape(*shape, rank)
+
+
+def split_background_gain(
+    left: Tensor,
+    right: Tensor,
+    weight: Tensor,
+    *,
+    averaged: bool = False,
+) -> Tensor:
+    """Learn a shrinkage coefficient from two estimates of each sky residual.
+
+    Fit a single gain per batch by predicting each split from its partner
+    with symmetric weighted least squares and no intercept. Supply contrasts
+    with the common astrophysical scene and the prior sky estimate removed.
+    Learn the coefficient on separate calibration locations. A correlated
+    error or leftover source will also appear predictable.
+
+    Args:
+        left: Floating residuals with shape (..., samples).
+        right: Second estimate in the same units, shape, dtype and device.
+        weight: Nonnegative finite weights matching the inputs. A zero
+            masks both estimates, which may then be nonfinite.
+        averaged: Return the variance ratio for applying the correction
+            to the mean of the two splits. This assumes equal noise power
+            with independent errors, independent of the common signal.
+
+    Returns:
+        Gains of shape (...) between zero and one. The unaveraged gain
+        is twice the weighted cross product divided by total weighted
+        power, clipped to this interval. Zero power or no support yields
+        zero correction. For the mean, gain g becomes 2g/(1+g).
+
+    Raises:
+        ValueError: If tensors are incompatible, weights are invalid or
+            unmasked residuals are nonfinite.
+    """
+    if (
+        left.ndim < 1
+        or left.shape[-1] == 0
+        or left.dtype not in (torch.float32, torch.float64)
+        or any(
+            t.shape != left.shape or t.dtype != left.dtype or t.device != left.device
+            for t in (right, weight)
+        )
+    ):
+        raise ValueError("expected matching floating split estimates and weights")
+    if not bool((torch.isfinite(weight) & (weight >= 0)).all()):
+        raise ValueError("invalid split weights")
+    live = weight > 0
+    a = torch.where(live, left, 0)
+    b = torch.where(live, right, 0)
+    if not bool((torch.isfinite(a) & torch.isfinite(b)).all()):
+        raise ValueError("nonfinite supported residuals")
+    # Normalize both measures by common scales to keep the ratio invariant
+    # even when squaring in native units would overflow.
+    scale = torch.maximum(a.abs(), b.abs()).amax(-1, keepdim=True)
+    scale = torch.where(scale > 0, scale, 1)
+    norm = weight.amax(-1, keepdim=True)
+    w = weight / torch.where(norm > 0, norm, 1)
+    a, b = a / scale, b / scale
+    power = (w * (a.square() + b.square())).sum(-1)
+    cross = (w * a * b).sum(-1)
+    gain = (2 * cross / torch.where(power > 0, power, 1)).clamp(0, 1)
+    return 2 * gain / (1 + gain) if averaged else gain

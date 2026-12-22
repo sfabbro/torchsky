@@ -9,6 +9,14 @@
 > - Use Pixi (`PYTHONNOUSERSITE=1 OMP_NUM_THREADS=2 pixi run --manifest-path /Users/fabbros/src/astroai/torchsky/pixi.toml -e test -- ...`). Never run `pytest -n auto` on macOS.
 > - Leave all non-`os3-*` / `torchsky-*` CANFAR sessions untouched. Never print or copy `~/.ssl/cadcproxy.pem`.
 
+> **Correction (added 22 December 2026).** Sections 1 to 4 are the status notes of 28 November, kept as written. An audit made that
+> night and on the two days after found that several of their "DONE", "PASS" and "VERIFIED" lines say more than the files show. In
+> short: no stage-one fit had stopped on its criterion; the "do no harm" gate used a threshold typed in the code and left out the half that fails
+> (held-out MIRI and Spitzer are worse in the joint fit than alone); the "11/18" redshifts matched in position only, with one of 11
+> within 0.05; the X-ray to millimetre results are four separate fits; tests 3 to 7 were unit tests on simulated data. The jobs of section 2
+> have ended: the SMACS one crashed after one seed, and the LMC one finished with a held-out reduced chi-square near 6,400. The audited table is in
+> [`onesky.md`](onesky.md), appendix F.6. Sections 5 and 6 were written later and are not affected.
+
 ---
 
 ## 1. Completed & Verified Module Matrix

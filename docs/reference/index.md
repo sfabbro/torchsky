@@ -33,7 +33,7 @@ reference pages carry the contracts.
 | Namespace | Tier | Names | Reference |
 |---|---|---|---|
 | `torchsky` | core | 29 | [reference](torchsky.md) |
-| `torchsky.catalogs` | core | 73 | [reference](catalogs.md) |
+| `torchsky.catalogs` | core | 75 | [reference](catalogs.md) |
 | `torchsky.coords` | core | 16 | [reference](coords.md) |
 | `torchsky.cosmology` | core | 21 | [reference](cosmology.md) |
 | `torchsky.extinction` | core | 19 | [reference](extinction.md) |

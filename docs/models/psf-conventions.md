@@ -229,6 +229,42 @@ known independent pixel variances and fixed templates. It excludes source
 selection, missing neighbors and PSF error. Use an appropriate likelihood
 for correlated pixels, count data or nonlinear detector responses.
 
+### Calibrate a response across repeated observations
+
+Use [`fit_shared_response`](../reference/map-operators-stellar-photometry.md#torchsky.map.operators.stellar_photometry.fit_shared_response)
+when the shape correction is shared but the stars, their neighbours and
+the local sky terms differ by patch. Stack each patch's visits along its
+pixel axis. With source fluxes $f_b$, local sky coefficients $s_b$ and
+common calibration $c$, the model in patch $b$ is
+
+$$
+\mu_b = \left(P_b + \sum_k c_k D_{bk}\right) f_b + T_b s_b.
+$$
+
+Pass the nominal source and sky columns together as `scene_design`.
+The shape of `response_modes` is `(patches, pixels, sources, modes)`.
+Supply the derivative of each source column in the same pixel units as
+the nominal response. Fixed columns such as sky levels and gradients come
+last. A shared source flux has one column spanning all visits. A variable
+source can have multiple columns with different exposure selectors or
+time functions. Include those same functions in its response modes.
+
+For a PSF correction, fix the flux scale and origin before constructing
+the modes. A multiplicative change in every exposure is degenerate with
+free fluxes. Anchor one visit when fitting a relative scale. Construct
+flux-conserving shape modes on the complete response before masking
+pixels. Normalizing on a cropped stamp defines a stamp flux and cannot
+recover light outside that aperture.
+
+The fit solves for the local coefficients, projects the calibration
+derivatives off those local columns, and refits the full scene at each
+trial calibration. Inspect `loss_history` for progress. The returned
+covariance uses the final joint Jacobian. Residual curvature and errors
+in the assumed PSF family can matter even when the fit has full rank.
+To test transfer, freeze the calibration and measure independent fluxes
+on separate stars. Compare the paired fluxes and held pixels, including
+the tails of each distribution.
+
 ### Learned Kernels and Checkpoints
 
 `ConditionedKernelPSF` learns non-negative unit-sum basis kernels mixed with
@@ -361,6 +397,64 @@ discovery threshold and measure completeness, false detections and aperture
 energy. Choose the spline support large enough for the wings you intend to
 measure.
 
+### Confirming a companion on independent pixels
+
+Use `fit_crowded_companions` with a primary position and candidate companion
+positions from a discovery exposure. The function profiles the weighted
+native-pixel residuals over shared stellar fluxes and sky terms. It fits a
+one-star scene first, then tries each fixed companion position separately.
+The primary can move within the same coordinate bounds under either model.
+
+The result keeps the primary fit and the best improving pair as separate
+profiles. Unidentifiable and numerically failed trials are recorded by input
+index. Candidates with nonpositive flux at the starting centroid have their
+own diagnostic. A failed companion leaves the primary and any other viable
+trials available. The reported chi-square gains compare the primary with the
+sky-only fit and the selected pair with the primary. Choose both detection
+thresholds using independent null scenes matched to the search procedure.
+
+### Measuring a variable star in a blend
+
+Once positions are fixed, `profile_crowded_field` can fit a variable
+source without freeing every neighbour on every visit. For E exposures
+and N sources, pass `flux_modes` of shape `(E, N, K)`. The incident flux
+on visit e is `fit.flux + flux_modes[e] @ fit.flux_mode_coefficients`.
+The fit solves for the N baseline fluxes and K extra amplitudes together
+with the backgrounds. Set `return_flux_covariance=True` for their joint
+covariance in that order. It conditions on the positions and responses.
+
+For example, let star 0 vary freely on three visits. Use two columns
+with values `[0, 1, 0]` and `[0, 0, 1]` across visits for that star,
+and zeros for every neighbour. Its baseline is the first visit's flux.
+The fitted amplitudes are changes relative to that visit. A specified
+light curve needs only one column. Keep the constant component out of
+the mode span or the flux design will be singular. Mode values must
+follow the exposure and source ordering, including when permuting visits.
+
+This small-patch solve fits signed amplitudes, including negative changes.
+Use an independent detection sample when measuring selected sources.
+The default discovery step uses shared fluxes and can miss transients.
+To search for variability during discovery, supply `temporal_basis` to
+`fit_crowded_field`. Each column gives a function of visit, for example
+the sine or cosine of phase for a specified period. The search fits all
+columns independently at every candidate position and refits them as
+centroids move. For a nonempty result, reshape `flux_mode_coefficients`
+to `(N, K)` and multiply by the transpose of the basis to get changes
+relative to each baseline. Discovery requires a positive baseline and
+by default rejects fits with negative flux at any observed visit. This
+can discard a real source in a faint state. Use
+`allow_negative_visits=True` to test that selection effect. Either way,
+the fixed-position profile still returns signed estimates.
+Before limiting the number of trial positions, discovery checks the
+updated fluxes of every existing source as well as the new candidate.
+For example, if a proposed companion would force the primary negative
+in one exposure, the next feasible candidate can still be refined.
+Recalibrate the threshold on independent null images for each search,
+including any trials over periods.
+
+Predicting an unseen visit requires a specified time model or separate
+data for estimating that visit's amplitude.
+
 ### Discovering stars above an unresolved population
 
 Use `unresolved_xy` and `unresolved_variance` in both
@@ -420,6 +514,17 @@ also accounts for the determinant. Use bounded patches. Cell rendering
 is chunked, but a dense pixel covariance still limits patch size.
 
 ### Searching against structured emission
+
+Use [`split_background_gain`](../reference/map-operators-background.md#torchsky.map.operators.background.split_background_gain)
+to measure how well two independent samples of a sky residual predict
+each other. For each visit subtract the shared scene and a preliminary
+sky fit. Pass matched residual pairs and calibration weights along the
+last axis. The gain minimizes the sum of squared prediction errors in
+both directions. Apply it to one split to predict the other. For the
+mean of equally noisy independent splits use `averaged=True`. Freeze
+the gain before applying it at science positions. Residual starlight,
+registration errors and detector correlations can all inflate the gain.
+Check flux transfer and repeatability on independent data.
 
 Use [`learn_background_templates`](../reference/map-operators-background.md#torchsky.map.operators.background.learn_background_templates)
 to calibrate modes on patches held apart from the science targets. Each

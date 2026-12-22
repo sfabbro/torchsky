@@ -619,10 +619,26 @@ def lr_factor(p, warm=0.03):
     )
 
 
-def fit(model, exps, cfg, log=print, history=None, ts=None):
+def fit(
+    model,
+    exps,
+    cfg,
+    log=print,
+    history=None,
+    ts=None,
+    checkpoint=None,
+    resume=None,
+    identity=None,
+    extra=None,
+):
     """Joint fit. Returns a record dict (losses, tau trajectory, gauges, timings). `exps` is the list of cuts; `ts` the TileSet (default: one
     tile, the model's sky). Several tiles: a visit of --visit-steps steps on one tile (drawn with probability p_k), the operator, the
-    nuisances and that tile's sky are updated; validation (tau) steps use the visited tile's validation cuts when it has some."""
+    nuisances and that tile's sky are updated; validation (tau) steps use the visited tile's validation cuts when it has some.
+
+    checkpoint: path of a checkpoint file (``_checkpoint``): the state is saved there every ``checkpoint_every_min`` minutes (0: after
+    every step) and at the end, with ``identity`` (``_checkpoint.identity``) and the JSON-safe ``extra`` (the registration reports). resume: a checkpoint read by
+    ``_checkpoint.load``: the fit continues from its step (or, when it had ended, returns its record at once)."""
+    from . import _checkpoint
     from ._tiles import TileSet
 
     dev = model.dev
@@ -690,6 +706,91 @@ def fit(model, exps, cfg, log=print, history=None, ts=None):
     nf_first = torch.full((), -1, dtype=torch.long, device=dev)
     hs_max = noise_scale_raw_max(float(getattr(cfg, "noise_scale_max", 0.0) or 0.0))
     bound_first = None
+
+    def state(done):
+        """Everything the loop needs to continue (see _checkpoint)."""
+        return {
+            "version": _checkpoint.VERSION,
+            **(identity or {}),
+            "done": bool(done),
+            "step": step,
+            "elapsed": time.perf_counter() - t0,
+            "model": {
+                kk: v
+                for kk, v in model.state_dict().items()
+                if not kk.startswith("sky.")
+            },
+            "skies": {str(kk): ts.skies[kk].state_dict() for kk in ts.keys},
+            "opt_op": opt_op.state_dict(),
+            "opt_nuis": opt_nuis.state_dict(),
+            "opt_sky": {str(kk): ts.opt_sky[kk].state_dict() for kk in ts.keys},
+            "torch_rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state_all() if dev.type == "cuda" else [],
+            "bright": {
+                str(kk): torch.from_numpy(pools[kk].bright.copy()) for kk in ts.keys
+            },
+            "nf_first": nf_first.detach().cpu(),
+            "kc_stats": {
+                kk: torch.as_tensor(v) for kk, v in model.kc_stats.items()
+            }  # the gauge's record of its projections: plain tensors, not in the state dict
+            if kc_on
+            else {},
+            "json": _checkpoint.dumps(
+                {
+                    "rng": rng.bit_generator.state,
+                    "trng": trng.bit_generator.state,
+                    "tile": k,
+                    "visit_left": visit_left,
+                    "ts_stats": ts.stats,
+                    "rec": rec,
+                    "n_em_eval": n_em_eval,
+                    "dil_max": dil_max,
+                    "nf_warn_step": nf_warn_step,
+                    "bound_first": bound_first,
+                    "extra": extra,
+                }
+            ),
+        }
+
+    if resume is not None:
+        js = _checkpoint.loads(resume["json"])
+        missing, unexpected = model.load_state_dict(resume["model"], strict=False)
+        if unexpected or any(not m.startswith("sky.") for m in missing):
+            raise ValueError(
+                f"checkpoint does not match the model: missing {missing[:5]}, unexpected {unexpected[:5]}"
+            )
+        for kk in ts.keys:
+            ts.skies[kk].load_state_dict(resume["skies"][str(kk)])
+            ts.skies[kk].mark_modified()
+            ts.opt_sky[kk].load_state_dict(resume["opt_sky"][str(kk)])
+        opt_op.load_state_dict(resume["opt_op"])
+        opt_nuis.load_state_dict(resume["opt_nuis"])
+        rng.bit_generator.state = js["rng"]
+        trng.bit_generator.state = js["trng"]
+        torch.set_rng_state(resume["torch_rng"])
+        if dev.type == "cuda" and resume["cuda_rng"]:
+            torch.cuda.set_rng_state_all(resume["cuda_rng"])
+        k = type(ts.keys[0])(js["tile"])
+        ts.activate(k)
+        ts.stats = {type(ts.keys[0])(kk): v for kk, v in js["ts_stats"].items()}
+        for kk in ts.keys:
+            pools[kk].bright = resume["bright"][str(kk)].numpy().astype(bool)
+        visit_left, n_em_eval = int(js["visit_left"]), int(js["n_em_eval"])
+        rec, dil_max = js["rec"], float(js["dil_max"])
+        nf_warn_step, bound_first = js["nf_warn_step"], js["bound_first"]
+        nf_first = resume["nf_first"].to(dev)
+        for kk, v in resume["kc_stats"].items():
+            model.kc_stats[kk] = int(v) if kk == "n" else v.to(dev)
+        step = int(resume["step"])
+        t0 = time.perf_counter() - float(resume["elapsed"])
+        log(
+            f"resumed from the checkpoint at step {step} ({float(resume['elapsed']) / 60:.1f} min of fit done, tile {k})"
+            + ("; the fit had ended" if resume["done"] else "")
+        )
+        if resume["done"]:
+            return rec
+    ck_every = 60.0 * float(getattr(cfg, "checkpoint_every_min", 30.0))
+    ck_last = time.perf_counter()
     if nf_max > 0:
         with torch.no_grad():
             model.floor_raw.clamp_(max=nf_raw_max)
@@ -862,6 +963,9 @@ def fit(model, exps, cfg, log=print, history=None, ts=None):
         if history is not None:
             history(step, model)
         step += 1
+        if checkpoint is not None and time.perf_counter() - ck_last >= ck_every:
+            _checkpoint.save(checkpoint, state(False))
+            ck_last = time.perf_counter()
     rec["n_steps"] = step
     with torch.no_grad():
         dl_end = model.dilation()
@@ -923,6 +1027,8 @@ def fit(model, exps, cfg, log=print, history=None, ts=None):
         )
     if getattr(model.sky, "motion", False):
         log(f"item motion: {model.sky.motion_report()}")
+    if checkpoint is not None:
+        _checkpoint.save(checkpoint, state(True))
     return rec
 
 

@@ -133,6 +133,8 @@ _INTERNAL_SETTINGS: Mapping[str, Any] = MappingProxyType(
         "sky_swap": 0,  # several tiles: inactive skies kept on the host (1 = on)
         "held_rounds": 4,  # several tiles: rounds over the tiles in the held-out fit
         "held_ref_cuts": 24.0,  # several tiles: reference number of held-out cuts per tile
+        # --- checkpoints (fit_sky(..., checkpoint=path))
+        "checkpoint_every_min": 30.0,  # minutes between checkpoints of the main fit (0: after every step); one more at its end
         # --- logging
         "log_every": 25,  # steps between log lines
     }

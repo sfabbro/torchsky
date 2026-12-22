@@ -107,6 +107,37 @@ def test_reversed_2d_stacked_separate_broadcast_and_noncontiguous_order() -> Non
     torch.testing.assert_close(wcs.world_to_pixel(stacked), pixels, atol=2e-9, rtol=0)
 
 
+@pytest.mark.parametrize("delta0", [0.0, 30.0, -55.0])
+@pytest.mark.parametrize("code", ["CAR", "MER", "CEA", "SFL", "PAR", "MOL", "AIT"])
+def test_latitude_first_nonzenithal_projections_match_wcslib(
+    code: str, delta0: float
+) -> None:
+    header = {
+        "NAXIS": 2,
+        "NAXIS1": 200,
+        "NAXIS2": 200,
+        "CTYPE1": f"DEC--{code}",
+        "CTYPE2": f"RA---{code}",
+        "CRPIX1": 100.0,
+        "CRPIX2": 100.0,
+        "CRVAL1": delta0,
+        "CRVAL2": 40.0,
+        "CDELT1": 0.2,
+        "CDELT2": -0.2,
+    }
+    pixels = np.array(
+        [[10.0, 20.0], [50.0, 60.0], [90.0, 130.0], [170.0, 180.0]], dtype=np.float64
+    )
+    wcs = WCS(header)
+    world = wcs.pixel_to_world(torch.from_numpy(pixels))
+    np.testing.assert_allclose(
+        world.numpy(), AstropyWCS(header).all_pix2world(pixels, 0), atol=1e-9
+    )
+    torch.testing.assert_close(
+        wcs.world_to_pixel(world), torch.from_numpy(pixels), atol=1e-8, rtol=0
+    )
+
+
 def test_permuted_celestial_with_coupled_spectral_time_tabular_axes() -> None:
     wave_index = torch.tensor([0.0, 1.0, 2.0], dtype=torch.float64)
     time_index = torch.tensor([0.0, 1.0], dtype=torch.float64)
