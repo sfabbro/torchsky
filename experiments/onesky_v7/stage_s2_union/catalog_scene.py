@@ -906,6 +906,9 @@ class FluxPrior:
         from spherex_sources import _filter_table
 
         self.x, self.F, self.S, self.seen = _filter_table(free)
+        self.names = sorted(
+            free, key=lambda g: free[g]["ln_lam"]
+        )  # the columns' bands, as in _filter_table
         self.delta = float(delta)
 
     def __call__(

@@ -456,14 +456,15 @@ def calibration_check(
         mu > 0, -2.5 * np.log10(np.maximum(mu, 1e-300) * 23.5045 / 3.631e9), np.inf
     )
 
-    def summ(sel: np.ndarray) -> dict[str, Any]:
-        q = f[sel] / mu[sel]
+    def summ(sel: np.ndarray, den: np.ndarray | None = None) -> dict[str, Any]:
+        d = (mu if den is None else den)[sel]
+        q = f[sel] / d
         if q.size == 0:
             return {"n": 0}
         med = float(np.median(q))
         return {"n": int(q.size), "median_ratio": round(med, 4),
                 "scatter": round(float(1.4826 * np.median(np.abs(q - med))), 4),
-                "noise_frac": round(float(np.median(sig[sel] / mu[sel])), 4)}  # fmt: skip
+                "noise_frac": round(float(np.median(sig[sel] / d)), 4)}  # fmt: skip
 
     edges = np.geomspace(0.74, 5.05, 9)
     lam_bins = [
@@ -473,6 +474,34 @@ def calibration_check(
     mag_bins = [(f"{lo:g}-{hi:g}", (ab >= lo) & (ab < hi))
                 for lo, hi in ((0, 15), (15, 17), (17, 18), (18, 19), (19, 20), (20, 30))]  # fmt: skip
     classes = (("galaxy", ~star), ("star", star))
+    # each detector's own range in 5 equal ln(lambda) steps: a step between the end of one detector and the
+    # start of the next, where the prior is smooth, is on the SPHEREx side (calibration, PSF), not the prior's
+    by_det_sub: dict[str, dict[str, Any]] = {}
+    for d in sorted(set(det.tolist())):
+        m = ok & (det == d)
+        if not m.any():
+            continue
+        e = np.exp(np.linspace(np.log(lam[m].min()), np.log(lam[m].max()) + 1e-9, 6))
+        by_det_sub[d] = {f"{lo:.3f}-{hi:.3f}": summ(m & (lam >= lo) & (lam < hi))
+                         for lo, hi in zip(e[:-1], e[1:])}  # fmt: skip
+    # SPHEREx at a measured band's own wavelength (within 4% in lambda) against that band's flux, with no
+    # interpolation: which catalogue band disagrees with SPHEREx, and by how much
+    at_band: dict[str, Any] = {}
+    names = getattr(prior, "names", None)
+    if names is not None:
+        lnl = np.log(lam)
+        for j, b in enumerate(names):
+            Fb, sb = prior.F[src, j], prior.seen[src, j]
+            m = (
+                ok
+                & sb
+                & (np.abs(lnl - prior.x[j]) < 0.04)
+                & (sig > 0)
+                & (Fb > snr_min * sig)
+            )
+            if m.any():
+                at_band[b] = {"lam_um": round(float(np.exp(prior.x[j])), 4),
+                              **{c: summ(m & cm, Fb) for c, cm in classes}}  # fmt: skip
     return {
         "snr_min": snr_min,
         "selection": "predicted S/N (prior mean / error)",
@@ -482,11 +511,73 @@ def calibration_check(
         "by_lam_um": {k: summ(ok & m) for k, m in lam_bins},
         "by_class_lam_um": {c: {k: summ(ok & cm & m) for k, m in lam_bins} for c, cm in classes},
         "by_class_ab": {c: {k: summ(ok & cm & m) for k, m in mag_bins} for c, cm in classes},
+        "by_detector_sub": by_det_sub,
+        "at_band": at_band,
     }  # fmt: skip
 
 
+def scene_colours(
+    scene: Scene, *, ref_um: float = 2.15, snr_min: float = 10.0
+) -> dict[str, Any]:
+    """The catalogue's own colours, no SPHEREx: per band, the median flux ratio to the reference band (the
+    band within 10% of `ref_um` measured on the most sources) for Gaia stars and for galaxies, both bands at
+    S/N >= `snr_min`. Stars have near Rayleigh-Jeans colours past 2 um (AB: F(3.6)/F(Ks) ~ 0.44, F(4.5)/F(Ks)
+    ~ 0.27 for FGK stars), so a band's star ratio far from that is a band calibration or total-flux error."""
+    f, s = scene.flux_ujy, scene.sigma_ujy
+    good = np.isfinite(f) & np.isfinite(s) & (s > 0) & (f > snr_min * s)
+    lam = np.asarray(scene.lam_um, np.float64)
+    near = np.flatnonzero(np.abs(np.log(lam / ref_um)) < 0.1)
+    if near.size == 0:
+        return {}
+    r = int(near[np.argmax(good[:, near].sum(0))])
+    star = np.asarray(scene.is_star, bool)
+    out: dict[str, Any] = {
+        "ref": scene.bands[r],
+        "ref_lam_um": round(float(lam[r]), 4),
+        "bands": {},
+    }
+    for j, b in enumerate(scene.bands):
+        both = good[:, j] & good[:, r]
+        row: dict[str, Any] = {"lam_um": round(float(lam[j]), 4)}
+        for c, cm in (("star", star), ("galaxy", ~star)):
+            m = both & cm
+            row[c] = {"n": int(m.sum()),
+                      **({"median_ratio": round(float(np.median(f[m, j] / f[m, r])), 4)} if m.any() else {})}  # fmt: skip
+        if row["star"]["n"] or row["galaxy"]["n"]:
+            out["bands"][b] = row
+    return out
+
+
+def _cal_lines(cal: dict[str, Any]) -> list[str]:
+    """The calibration's key numbers, one short line each, for the session log."""
+
+    def r(d: dict[str, Any]) -> str:
+        return f"{d['median_ratio']:.2f} (n {d['n']})" if d.get("n") else "-"
+
+    lines = [
+        f"calibration (SPHEREx free flux / catalogue, predicted S/N >= {cal.get('snr_min')}): all {r(cal.get('all', {}))}"
+    ]
+    for b, v in cal.get("at_band", {}).items():
+        lines.append(
+            f"  at band {b} {v['lam_um']} um: star {r(v['star'])} | galaxy {r(v['galaxy'])}"
+        )
+    for d, bins in cal.get("by_detector_sub", {}).items():
+        lines.append(f"  {d}: " + "; ".join(f"{k} {r(v)}" for k, v in bins.items()))
+    sc = cal.get("scene_colours") or {}
+    if sc:
+        lines.append(
+            f"catalogue colours F(band)/F({sc['ref']}) at S/N >= 10, star | galaxy:"
+        )
+        for b, v in sc["bands"].items():
+            g = [f"{v[c]['median_ratio']:.3f} (n {v[c]['n']})" if v[c]["n"] else "-"
+                 for c in ("star", "galaxy")]  # fmt: skip
+            lines.append(f"  {b} {v['lam_um']} um: {g[0]} | {g[1]}")
+    return lines
+
+
 def run_calibrate(a: argparse.Namespace) -> None:
-    """The calibration check alone, on the units already computed (training frames): calibration.json."""
+    """The calibration check alone, on the units already computed (training frames), with the catalogue's own
+    colours (`scene_colours`): --cal-name (calibration.json) in --out."""
     out = Path(a.out)
     sel = _selection(out)
     scene = Scene.load(a.scene)
@@ -497,9 +588,11 @@ def run_calibrate(a: argparse.Namespace) -> None:
     cal = calibration_check(tr_files, sc_tr, FluxPrior(scene.free_fluxes(), float(sel["delta"])),
                             is_star=scene.is_star, sample=a.cal_frames, snr_min=a.cal_snr)  # fmt: skip
     cal["var_scale_prior"] = list(prior_sc)
-    (out / "calibration.json").write_text(json.dumps(cal, indent=1))
-    log(f"calibration: all {cal.get('all')}; by class and wavelength {cal.get('by_class_lam_um')}; "
-        f"by class and AB {cal.get('by_class_ab')}")  # fmt: skip
+    cal["scene_colours"] = scene_colours(scene)
+    (out / a.cal_name).write_text(json.dumps(cal, indent=1))
+    for line in _cal_lines(cal):
+        log(line)
+    log(f"wrote {out / a.cal_name}")
 
 
 def run_fit(a: argparse.Namespace) -> None:
@@ -533,8 +626,8 @@ def run_fit(a: argparse.Namespace) -> None:
     log(f"cell chi2/dof medians by detector: {scale_info['median_s2_by_detector']}")
     cal = calibration_check(tr_files, sc_tr, FluxPrior(scene.free_fluxes(), float(sel["delta"])),
                             is_star=scene.is_star, sample=a.cal_frames, snr_min=a.cal_snr)  # fmt: skip
-    log(f"calibration (SPHEREx free flux / catalogue prior, S/N >= {cal.get('snr_min')}): all {cal.get('all')}; "
-        f"by detector {cal.get('by_detector')}; by wavelength {cal.get('by_lam_um')}")  # fmt: skip
+    for line in _cal_lines(cal):
+        log(line)
     ln_lam, d_ln = make_shared_ln_lambda_grid(lam_min_um=0.72, lam_max_um=11.5, n_grid=1024, dtype=f64,
                                               device=dev)  # fmt: skip
     ref_rest = torch.linspace(
@@ -715,6 +808,11 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=20.0,
         help="predicted S/N of the sources it compares",
+    )
+    ap.add_argument(
+        "--cal-name",
+        default="calibration.json",
+        help="the calibrate stage's output file in --out",
     )
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args(argv)
