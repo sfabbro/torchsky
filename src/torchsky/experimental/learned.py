@@ -1189,6 +1189,9 @@ class Squares(nn.Module):
     knows how many blurs wide the square is, how much the exposures say of it, and how
     bright it is."""
 
+    middle: Tensor  # ``(3,)``, the mean of its three numbers over the examples
+    spread: Tensor
+
     def __init__(self, width: int = 24) -> None:
         super().__init__()
         self.register_buffer("middle", torch.zeros(3))
@@ -1296,11 +1299,11 @@ class Learned:
                 f"no wavelength for {', '.join(unknown)}; pass "
                 "Learned({**FILTERS, name: (pivot, width)}), in micron"
             )
-        own, device = (self.rule, self.sure, self.squares), record.data.device
-        rule, sure, squares = (
-            _to(net or known, device)
-            for net, known in zip(own, _packaged(), strict=True)
-        )
+        rule, sure, squares = _packaged()
+        device = record.data.device
+        rule = _to(self.rule or rule, device)
+        sure = _to(self.sure or sure, device)
+        squares = _to(self.squares or squares, device)
         mean = torch.empty_like(record.data)
         variance, weight = (torch.empty_like(mean[:, 0]) for _ in range(2))
         for tile, seen in look(rule, record, self.filters, self.tile):

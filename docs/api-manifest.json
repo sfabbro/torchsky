@@ -164,7 +164,8 @@
     "psf",
     "record",
     "render",
-    "scene_fit"
+    "scene_fit",
+    "telescopes"
   ],
   "torchsky.extinction": [
     "ExtinctionLaw",

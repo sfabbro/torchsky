@@ -123,6 +123,7 @@ nav = [
       "reference/experimental-record.md",
       "reference/experimental-render.md",
       "reference/experimental-scene-fit.md",
+      "reference/experimental-telescopes.md",
       "reference/quality.md",
       "reference/instrument.md",
       "reference/guide.md",

@@ -130,46 +130,46 @@ one exposure in memory, however many there are.
 
 ## Open Real Exposures
 
-A record takes tensors, so any reader works. This opens a calibrated JWST NIRCam
-exposure with [torchfits](https://github.com/astroai/torchfits), with the public
-[library of blur tables](https://www.stsci.edu/~jayander/JWST1PASS/LIB/PSFs/STDPSFs/)
-for its detector.
+[`open_exposures`](../reference/experimental-telescopes.md#torchsky.experimental.telescopes.open_exposures)
+opens the calibrated exposures of JWST's NIRCam, Hubble's ACS and WFC3, Euclid and WISE.
+Every archive has its own units, flags, noise and frame, and here they all come out alike.
+The blur comes from the public tables of each telescope, which
+[`blur_files`](../reference/experimental-telescopes.md#torchsky.experimental.telescopes.blur_files)
+finds for you.
 
 ```python
-# fragment: needs JWST files; `files` lists *_cal.fits exposures and `table` a STDPSF file
-import torch
-import torchfits
+# fragment: needs the files of an archive; `files` lists *_cal.fits, *_flc.fits and others
+from urllib.request import urlretrieve
 
-from torchsky.experimental.record import Exposure, Response, gather
-from torchsky.experimental.render import PSFModes
+from torchsky.experimental.record import gather
+from torchsky.experimental.telescopes import blur_files, open_exposures
 from torchsky.map import plan
 
-blur = Response(
-    PSFModes(torchfits.read(table).float().mean(0, keepdim=True), oversample=4, pixel_integrated=True)
-)
+for name, url in blur_files(files).items():
+    urlretrieve(url, f"blurs/{name}")
 
-
-def open_exposure(path):
-    data, flags, photons, reads = (torchfits.read(path, hdu=i) for i in (1, 3, 5, 6))
-    keep = ((flags.long() & 1) == 0) & torch.isfinite(data) & torch.isfinite(photons) & (reads > 0)
-    level, light = data[keep].median(), photons[keep].median()  # of a blank pixel: value, photon noise
-    header = dict(torchfits.read_header(path, 1))
-    return Exposure(
-        data.float() - level, reads.float() + light, header, blur, "F277W", keep, photon=light / level
-    )
-
-
-target = plan([open_exposure(f) for f in files], pixel_scale_arcsec=0.032)
-record = gather((open_exposure(f) for f in files), target)
+exposures = open_exposures(files, "blurs")
+target = plan(exposures, pixel_scale_arcsec=0.032)
+record = gather(exposures, target)
 ```
 
-The variance is that of a pixel without a source, and `photon` is what each unit of light
-adds to it. A prior that knows a sky, and `calibrate`, count this photon noise from the
-sky. Never take it from the value itself: one that happens to be low would get a small
-variance, and faint fluxes would come out too low.
+- **A small part of the sky:** with `target=target` only the part of each detector that
+  shows it is kept.
+- **More exposures than fit in memory:** open one file at a time with
+  `gather((e for f in files for e in open_exposures(f, "blurs", target=target)), target)`.
+- **Shapes, or exposures from different places of a detector:** with `modes=3` the blur of
+  JWST and Hubble [changes over the detector](#a-blur-that-changes-over-the-detector).
+- **A blur of your own:** give a `Response` in place of the folder, for example one
+  [measured from the stars](measure-psf.md).
 
-[An example](../published-examples/jwst_learned_sky.py) fetches nine such exposures of
-SMACS 0723 in three filters, and turns them into one sky.
+For any other instrument make the `Exposure` yourself, from tensors and a header. Its
+variance is that of a pixel without a source, and `photon` is what each unit of light adds
+to it. A prior that knows a sky, and `calibrate`, count this photon noise from the sky.
+Never take it from the value itself: one that happens to be low would get a small variance,
+and faint fluxes would come out too low.
+
+[An example](../published-examples/jwst_learned_sky.py) fetches nine exposures of SMACS 0723
+in three filters, and turns them into one sky.
 
 ## Recipes
 

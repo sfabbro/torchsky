@@ -5,6 +5,30 @@ All notable changes to torchsky are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `torchsky.experimental.telescopes` (experimental): `open_exposures` opens the calibrated
+  exposures of JWST NIRCam, Hubble ACS and WFC3, Euclid and WISE. They come out alike
+  whatever the archive: light above the background in MJy/sr, the noise of a blank pixel,
+  the pixels to use, the pointing and the blur, and only the part of a detector that shows
+  the target if there is one. `blur_files` names the public blur tables that a set of
+  exposures needs, and `read_blur` reads one, with its change over the detector if asked.
+  Guide: [Open Real Exposures](../models/records.md#open-real-exposures).
+- `Sky.sum` (experimental): the light in an aperture, or in any other weighted sum over a
+  sky, at a list of positions, with an error that counts what neighbouring cells share.
+  `Sky.draw` gives another sky that is as likely. A third small network of `Learned` states
+  the errors that cells share. Guide:
+  [Measure an Aperture or a Shape](../models/learned-prior.md#measure-an-aperture-or-a-shape).
+- `calibrate` (experimental) moves a pointing of any kind, not only a FITS header, and
+  `pointing_error` says how well it is known already. Zero keeps it.
+
+### Fixed
+
+- `Record.detect` (experimental) counted a source twice when it lay in the middle between
+  two cells of equal value.
+
 ## [0.7.0rc1] - Unreleased
 
 ### Highlights

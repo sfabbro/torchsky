@@ -27,6 +27,8 @@ Modules (imported on first access):
 * :mod:`torchsky.experimental.scene_fit`: one sky of points and Gaussians fitted to
   many exposures, each with its own projection, PSF and noise, with catalogue-free
   births and removals by likelihood ratio.
+* :mod:`torchsky.experimental.telescopes`: the public exposures of JWST, Hubble, Euclid
+  and WISE, opened by one function with the public tables of their blur.
 """
 
 from __future__ import annotations
@@ -34,7 +36,15 @@ from __future__ import annotations
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-_MODULES = ("exposure_fit", "learned", "psf", "record", "render", "scene_fit")
+_MODULES = (
+    "exposure_fit",
+    "learned",
+    "psf",
+    "record",
+    "render",
+    "scene_fit",
+    "telescopes",
+)
 
 __all__ = list(_MODULES)
 
@@ -59,4 +69,5 @@ if TYPE_CHECKING:
         record as record,
         render as render,
         scene_fit as scene_fit,
+        telescopes as telescopes,
     )

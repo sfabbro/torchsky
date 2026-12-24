@@ -784,10 +784,10 @@ class Sky:
         x, y = wcs.world_to_pixel(ra, dec)
         # arcsec to the east and north from one cell to the next, along both axes
         half = _to(torch.tensor([[-0.5, 0.0], [0.5, 0.0]]), device, torch.float64)
-        ways = [
-            _offsets(*wcs.pixel_to_world(x[:, None] + dx, y[:, None] + dy), ra, dec)
-            for dx, dy in (half.T, half.T.flip(0))
-        ]
+        ways = []
+        for dx, dy in (half.T, half.T.flip(0)):
+            lon, lat = wcs.pixel_to_world(x[:, None] + dx, y[:, None] + dy)
+            ways.append(_offsets(lon, lat, ra, dec))
         turn = torch.stack([w[:, 1] - w[:, 0] for w in ways], 1)  # (N, axis, direction)
         area = (turn[:, 0, 0] * turn[:, 1, 1] - turn[:, 0, 1] * turn[:, 1, 0]).abs()
         reach = 1 + math.ceil(radius_arcsec * 2**0.5 / _pitch(self.target))
@@ -1960,7 +1960,8 @@ class _Moved:
 
     def pixel_to_world(self, x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
         x, y = _place(self.wcs, self.frame, x, y)
-        return self.frame.pixel_to_world(x + self.shift[0], y + self.shift[1])
+        lon, lat = self.frame.pixel_to_world(x + self.shift[0], y + self.shift[1])
+        return lon, lat
 
 
 def _moved(wcs: Any, target: Target, shift: tuple[float, float], image: Any) -> Any:

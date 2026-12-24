@@ -101,6 +101,7 @@ reference pages carry the contracts.
 | `torchsky.experimental.record` | experimental | [reference](experimental-record.md) |
 | `torchsky.experimental.render` | experimental | [reference](experimental-render.md) |
 | `torchsky.experimental.scene_fit` | experimental | [reference](experimental-scene-fit.md) |
+| `torchsky.experimental.telescopes` | experimental | [reference](experimental-telescopes.md) |
 
 Every public name in these namespaces is listed exactly once. The
 `api-manifest.json` artifact is the frozen name-level contract checked in CI.

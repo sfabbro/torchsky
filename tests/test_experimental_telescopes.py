@@ -1,0 +1,490 @@
+"""torchsky.experimental.telescopes: the exposures of every archive come to mean the same.
+
+Each file is written as its archive does it, with a blank sky, a bright square, noise of
+known size and some flags, so the truth does not come from the code that is tested.
+"""
+
+from __future__ import annotations
+
+import gzip
+import io
+import math
+import tarfile
+from dataclasses import replace
+from pathlib import Path
+from typing import NamedTuple
+
+import pytest
+import torch
+import torchfits
+
+from torchsky.experimental.learned import FILTERS
+from torchsky.experimental.record import Response, gather
+from torchsky.experimental.render import PSFModes
+from torchsky.experimental.telescopes import blur_files, open_exposures, read_blur
+from torchsky.map import Target
+from torchsky.wcs import WCS
+
+F64 = torch.float64
+RA, DEC, SHAPE = 40.0, -30.0, (160, 200)
+SQUARE = (slice(100, 112), slice(40, 52))
+
+
+def header(pixel: float, dec: float = DEC, shape: tuple[int, int] = SHAPE) -> dict:
+    c, s, p = math.cos(0.3), math.sin(0.3), pixel / 3600
+    return {
+        "CTYPE1": "RA---TAN",
+        "CTYPE2": "DEC--TAN",
+        "CRVAL1": RA,
+        "CRVAL2": dec,
+        "CRPIX1": (shape[1] + 1) / 2,
+        "CRPIX2": (shape[0] + 1) / 2,
+        "CD1_1": -p * c,
+        "CD1_2": p * s,
+        "CD2_1": p * s,
+        "CD2_2": p * c,
+    }
+
+
+def write(path: Path, *images: tuple[torch.Tensor, dict]) -> Path:
+    parts = [torchfits.TensorHDU(m, h) for m, h in images]
+    torchfits.write(str(path), torchfits.HDUList(parts), overwrite=True)
+    return path
+
+
+def bell(width: float, half: int = 20, fine: int = 4) -> torch.Tensor:
+    """A round table with ``fine`` values per pixel, ``width`` pixels wide at half height."""
+    o = torch.arange(-half, half + 1, dtype=F64) / fine
+    g = torch.exp(-4 * math.log(2) * (o[:, None] ** 2 + o**2) / width**2)
+    return g / g.sum()
+
+
+def width(table: torch.Tensor) -> float:
+    """Root of the mean square distance from the middle, in values of the table."""
+    o = torch.arange(len(table), dtype=table.dtype) - len(table) // 2
+    return math.sqrt(float((table * (o[:, None] ** 2 + o**2)).sum() / table.sum()))
+
+
+BLUR = Response(PSFModes(bell(2.0)[None], oversample=4, pixel_integrated=True))
+
+
+# ------------------------------------------------------------------ what an archive writes
+class Made(NamedTuple):
+    files: list[Path]
+    band: str
+    seen: list[torch.Tensor]  # what each detector recorded, in the unit of its file
+    unit: float  # MJy/sr
+    variance: float  # of a value without a source, in the unit of the file
+    share: float  # the variance that a unit of light adds
+    frame: dict  # where the first detector points
+    ahead: float  # columns by which its distortion moves a position
+    lost: list[tuple[int, int]]  # values of the first detector that do not count
+    time: float
+
+
+def scene(level: float, share: float, read: float, seed: int = 1) -> torch.Tensor:
+    """A blank sky and a square, with the noise of reading and of the light itself."""
+    torch.manual_seed(seed)
+    light = torch.full(SHAPE, level)
+    light[SQUARE] += 60 * math.sqrt(read + share * level)
+    return light + (read + share * light).sqrt() * torch.randn(SHAPE)
+
+
+def flags(*marked: tuple[int, int, int]) -> torch.Tensor:
+    out = torch.zeros(SHAPE, dtype=torch.int32)
+    for row, column, value in marked:
+        out[row, column] = value
+    return out
+
+
+def nircam(folder: Path) -> Made:
+    level, share, read = 0.3, 2e-3, 4e-4
+    data, frame = scene(level, share, read), header(0.063)
+    top = {"TELESCOP": "JWST", "INSTRUME": "NIRCAM", "DETECTOR": "NRCBLONG"}
+    top |= {"FILTER": "F444W", "PUPIL": "F405N", "EXPSTART": 59800.5}
+    path = write(
+        folder / "jw02514090001_02201_00001_nrcblong_cal.fits",
+        (torch.zeros(1), top),
+        (data, frame | {"EXTNAME": "SCI", "BUNIT": "MJy/sr"}),
+        (flags((20, 30, 5), (21, 31, 4)), {"EXTNAME": "DQ"}),
+        (share * data.clamp(min=0), {"EXTNAME": "VAR_POISSON"}),
+        (torch.full(SHAPE, read), {"EXTNAME": "VAR_RNOISE"}),
+    )
+    variance = read + share * level
+    return Made(
+        [path], "F405N", [data], 1.0, variance, share, frame, 0.0, [(20, 30)], 59800.5
+    )
+
+
+def acs(folder: Path, time: float = 59000.25) -> Made:
+    """Two chips in electrons. The header names an old frame, and a table moves the
+    positions of the first chip by half a pixel."""
+    level, read, seconds, images, seen = 60.0, 9.0, 400.0, [], []
+    top = {"TELESCOP": "HST", "INSTRUME": "ACS", "DETECTOR": "WFC"}
+    top |= {"FILTER1": "F606W", "FILTER2": "CLEAR2L"}
+    top |= {"EXPTIME": seconds, "EXPSTART": time}
+    for chip in (1, 2):
+        data = scene(level, 1.0, read, chip)
+        frame = header(0.05, DEC + (chip - 1) / 300)
+        about = {"BUNIT": "ELECTRONS", "RADESYS": "FK5", "EQUINOX": 2000.0}
+        about |= {"PHOTPLAM": 5921.0, "PHOTFLAM": 7.9e-20, "IDCSCALE": 0.05}
+        if chip == 1:
+            about |= {"CPDIS1": "LOOKUP", "DP1": "EXTVER: 1.0"}
+        name = {"EXTVER": chip}
+        error = (data.clamp(min=0) + read).sqrt()
+        # warm, bad, and bad where the archive saw a cosmic ray
+        marked = flags((3, 5, 64), (4, 6, 4), (7, 8, 4096 + 4))
+        images += [
+            (data, frame | about | name | {"EXTNAME": "SCI"}),
+            (error, name | {"EXTNAME": "ERR"}),
+            (marked, name | {"EXTNAME": "DQ"}),
+        ]
+        seen.append(data)
+    table = {"EXTNAME": "WCSDVARR", "EXTVER": 1}
+    table |= {f"{k}{i}": 1.0 for k in ("CRPIX", "CRVAL") for i in (1, 2)}
+    table |= {"CDELT1": SHAPE[1] - 1.0, "CDELT2": SHAPE[0] - 1.0}
+    images.append((torch.full((2, 2), 0.5), table))
+    path = write(folder / "jdm91kluq_flc.fits", (torch.zeros(1), top), *images)
+    jansky = 7.9e-20 * 5921.0**2 / 2.99792458e18 * 1e23 / seconds
+    unit = jansky / 1e6 / math.radians(0.05 / 3600) ** 2
+    return Made(
+        [path],
+        "ACS F606W",
+        seen,
+        unit,
+        level + read,
+        1.0,
+        header(0.05) | {"RADESYS": "ICRS"},
+        0.5,
+        [(4, 6), (7, 8)],
+        time,
+    )
+
+
+def euclid(folder: Path, visible: bool) -> Made:
+    """Two detectors, the noise of which the archive reads off the noisy values."""
+    level, blank, images, seen = 30.0, 25.0, [], []
+    share = 1 / 4 if visible else 87.2 / 112
+    top = {"TELESCOP": "EUCLID", "INSTRUME": "VIS" if visible else "NISP"}
+    top |= {"MJD-OBS": 60530.25, "EXPTIME": 87.2, "ELAPTIME": 112.0}
+    top |= {} if visible else {"FILTER": "H"}
+    pixel = 0.1 if visible else 0.3
+    for k, stem in enumerate(("1-1.E", "1-1.F") if visible else ("DET11", "DET31")):
+        data = scene(level, share, blank - share * level, k)
+        noise = (blank + share * (data - level)).clamp(min=1.0).sqrt()
+        about = {"FLXSCALE": 1e-3, "GAIN": 4.0} if visible else {"ZPAB": 30.0}
+        # hit by a cosmic ray, bad, and a flag that spoils nothing
+        marked = flags((50, 60, 1 | 16), (80, 90, 1 | 2), (120, 20, 64))
+        frame = header(pixel, DEC + k / 60)
+        kind = "FLG" if visible else "DQ"
+        images += [
+            (data, frame | about | {"EXTNAME": f"{stem}.SCI"}),
+            (noise, {"EXTNAME": f"{stem}.RMS"}),
+            (marked, {"EXTNAME": f"{stem}.{kind}"}),
+        ]
+        seen.append(data)
+    name = "EUC_VIS_SWL-DET-1" if visible else "EUC_NIR_W-CAL-IMAGE_H-1"
+    path = write(folder / f"{name}.fits", (torch.zeros(1), top), *images)
+    jansky = 1e-9 if visible else 3631 * 10 ** (-0.4 * 30.0)
+    lost = [(50, 60), (80, 90)]
+    if visible:  # the pixels beside a cosmic ray hold a part of its charge
+        lost += [(50 + i, 60 + j) for i in (-1, 0, 1) for j in (-1, 0, 1) if i or j]
+    return Made(
+        [path],
+        "Euclid VIS" if visible else "Euclid H",
+        seen,
+        jansky / 1e6 / math.radians(pixel / 3600) ** 2,
+        blank,
+        share,
+        header(pixel),
+        0.0,
+        lost,
+        60530.25,
+    )
+
+
+def vis(folder: Path) -> Made:
+    return euclid(folder, visible=True)
+
+
+def nisp(folder: Path) -> Made:
+    return euclid(folder, visible=False)
+
+
+def wise(folder: Path) -> Made:
+    """Three files, two of which are packed."""
+    level, blank, share, frame = 30.0, 25.0, 1 / 3.2, header(2.75)
+    data = scene(level, share, blank - share * level)
+    noise = (blank + share * (data - level)).clamp(min=1.0).sqrt()
+    about = {"TELESCOP": "WISE", "BAND": 1, "MAGZP": 20.5, "MJD_OBS": 55300.5}
+    about |= frame | {"EQUINOX": 2000.0, "RADECSYS": "FK5"}
+    marked = flags((20, 30, 1), (21, 31, 8))
+    for end, image in (("int", data), ("unc", noise), ("msk", marked)):
+        path = write(folder / f"05693b153-w1-{end}-1b.fits", (image, about))
+        if end != "int":
+            packed = path.with_name(f"{path.name}.gz")
+            packed.write_bytes(gzip.compress(path.read_bytes()))
+            path.unlink()
+    unit = 309.54 * 10 ** (-0.4 * 20.5) / 1e6 / math.radians(2.75 / 3600) ** 2
+    return Made(
+        [folder / "05693b153-w1-int-1b.fits"],
+        "WISE W1",
+        [data],
+        unit,
+        blank,
+        share,
+        frame | {"RADESYS": "ICRS"},
+        0.0,
+        [(20, 30), (21, 31)],
+        55300.5,
+    )
+
+
+CAMERAS = [nircam, acs, vis, nisp, wise]
+
+
+# ------------------------------------------------------------------ exposures
+@pytest.mark.parametrize("make", CAMERAS)
+def test_the_exposures_of_every_camera_mean_the_same(make, tmp_path):
+    made = make(tmp_path)
+    exposures = open_exposures(made.files, BLUR)
+    assert [e.band for e in exposures] == [made.band] * len(made.seen)
+    assert made.band in FILTERS
+    noise = math.sqrt(made.variance) * made.unit
+    for e, seen in zip(exposures, made.seen, strict=True):
+        blank = e.keep.clone()
+        blank[SQUARE] = False
+        # light above the background, which is one number
+        level = (seen * made.unit - e.data)[e.keep]
+        assert float(level.max() - level.min()) < 1e-3 * noise
+        assert abs(float(e.data[blank].mean())) < 0.15 * noise
+        # the noise of a pixel without a source, also where there is one
+        ratio = e.variance[e.keep] / noise**2
+        assert float(ratio.mean()) == pytest.approx(1, rel=0.03)
+        assert float(ratio.std()) < 0.03
+        assert e.photon == pytest.approx(made.share * made.unit, rel=1e-3)
+        assert e.time_mjd == made.time
+    e = exposures[0]
+    assert sorted((~e.keep).nonzero().tolist()) == sorted(map(list, made.lost))
+    x, y = torch.tensor([3.0, 150.0], dtype=F64), torch.tensor([20.0, 99.0], dtype=F64)
+    mine = e.wcs.pixel_to_world(x, y)
+    truth = WCS(made.frame).pixel_to_world(x + made.ahead, y)
+    for a, b in zip(mine, truth, strict=True):
+        torch.testing.assert_close(a, b, atol=1e-10, rtol=0)
+
+
+def test_only_the_part_of_a_detector_that_shows_the_target_is_kept(tmp_path):
+    """It says the same of the target as the whole detector does."""
+    made = acs(tmp_path)
+    # a blur that changes over the detector goes along
+    shapes = PSFModes(
+        torch.stack([bell(2.0), bell(2.4) - bell(2.0)]),
+        oversample=4,
+        pixel_integrated=True,
+    )
+    blur = Response(shapes, lambda x, y: torch.stack([x * 0 + 1, (x - y) / 200], -1))
+    first, second = open_exposures(made.files, blur)
+    ra, dec = (
+        float(v)
+        for v in second.wcs.pixel_to_world(*torch.tensor([[60.0], [70.0]], dtype=F64))
+    )
+    small = header(0.03, shape=(64, 64)) | {"CRVAL1": ra, "CRVAL2": dec}
+    target = Target(small | {"NAXIS": 2, "NAXIS1": 64, "NAXIS2": 64})
+    [cut] = open_exposures(made.files, blur, target=target)
+    rows, columns = cut.data.shape
+    assert rows < SHAPE[0] and columns < SHAPE[1]
+    # both take the shape of the pixels in the middle of the same one
+    corner = (cut.data[0, 0] == second.data).nonzero()[0].tolist()
+    middle = (columns - 1) / 2 + corner[1], (rows - 1) / 2 + corner[0]
+    second = replace(second, response=replace(blur, at=middle))
+    whole, part = gather([second], target), gather([cut], target)
+    for name in ("data", "weight", "kernel", "noise"):
+        a, b = getattr(whole, name), getattr(part, name)
+        torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-5 * float(a.abs().max()))
+    assert float(whole.weight.abs().max()) > 0
+
+
+def test_a_detector_without_a_good_part_is_left_out(tmp_path):
+    made = acs(tmp_path)
+    data = torchfits.read(str(made.files[0]), hdu=1)
+    frame = dict(torchfits.read_header(str(made.files[0]), 1))
+    assert len(open_exposures(made.files, BLUR)) == 2
+    torchfits.replace_hdu(
+        str(made.files[0]), 1, torchfits.TensorHDU(data * math.nan, frame)
+    )
+    torchfits.clear_file_cache()
+    assert len(open_exposures(made.files, BLUR)) == 1
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        ({"TELESCOP": "KEPLER"}, "is of KEPLER ACS; this opens JWST NIRCAM"),
+        ({"DETECTOR": "SBC"}, "no way to open the camera SBC"),
+        ({"FILTER2": "F814W"}, "no image through one filter"),
+        ({"FILTER1": "F892N"}, "F892N has no public blur"),
+    ],
+)
+def test_a_file_that_cannot_be_opened_says_why(change, message, tmp_path):
+    [path] = acs(tmp_path).files
+    parts = [
+        (torchfits.read(str(path), hdu=k), dict(torchfits.read_header(str(path), k)))
+        for k in range(torchfits.read_num_hdus(str(path)))
+    ]
+    parts[0][1].update(change)
+    write(tmp_path / "other_flc.fits", *parts)
+    with pytest.raises(ValueError, match=message):
+        blur_files(tmp_path / "other_flc.fits")
+
+
+# ------------------------------------------------------------------ blur
+def stsci(path: Path, *tables: torch.Tensor, places: list[list[float]]) -> Path:
+    """A table as STScI writes it, at some columns and rows of a detector."""
+    about = {"NXPSFS": len(places[0]), "NYPSFS": len(places[1])}
+    for key, at in zip(("IPSFX", "JPSFY"), places, strict=True):
+        about |= {f"{key}{i + 1:02d}": v for i, v in enumerate(at)}
+    # they are given in light per pixel, not per value
+    return write(path, (16 * torch.stack(tables).float(), about))
+
+
+def test_a_blur_follows_its_table_over_the_detector(tmp_path):
+    tables = [bell(w) for w in (1.8, 2.0, 2.2, 2.7)]
+    path = stsci(tmp_path / "t.fits", *tables, places=[[0, 100], [0, 200]])
+
+    def at(blur: Response, x: float, y: float) -> torch.Tensor:
+        assert callable(blur.weights) and isinstance(blur.psf, PSFModes)
+        share = blur.weights(torch.tensor([1.0 * x]), torch.tensor([1.0 * y]))[0]
+        table = torch.einsum("q,qij->ij", share.double(), blur.psf.modes.double())
+        return table / blur.psf.modes[0].sum()
+
+    full = read_blur(path, modes=4)
+    for (x, y), table in zip(((0, 0), (100, 0), (0, 200), (100, 200)), tables):
+        torch.testing.assert_close(at(full, x, y), table, atol=1e-6, rtol=0)
+    mean = sum(tables) / 4
+    torch.testing.assert_close(at(full, 50, 100), mean, atol=1e-6, rtol=0)
+    # beyond the last place it stays as it is there
+    torch.testing.assert_close(at(full, 300, 500), tables[3], atol=1e-6, rtol=0)
+    one = read_blur(path)
+    assert one.weights is None and isinstance(one.psf, PSFModes)
+    kept = one.psf.modes[0].double()
+    torch.testing.assert_close(kept / kept.sum(), mean, atol=1e-6, rtol=0)
+    # two shapes are nearer to each place than one
+    two = read_blur(path, modes=2)
+    miss = [
+        float((at(two, 100, 200) - tables[3]).norm()),
+        float((mean - tables[3]).norm()),
+    ]
+    assert miss[0] < 0.3 * miss[1]
+    # a table that is the same everywhere has no other shapes
+    same = stsci(tmp_path / "s.fits", *tables[:1] * 4, places=[[0, 100], [0, 200]])
+    assert len(read_blur(same, modes=3).psf.modes) == 1
+    with pytest.raises(ValueError, match="one or more"):
+        read_blur(path, modes=0)
+
+
+def test_a_filter_without_a_table_takes_those_of_its_neighbours(tmp_path):
+    [path] = nircam(tmp_path).files
+    names = blur_files(path)
+    assert sorted(names) == ["STDPSF_NRCBL_F360M.fits", "STDPSF_NRCBL_F410M.fits"]
+    assert all(url.endswith(f"/LWC/{name}") for name, url in names.items())
+    folder = tmp_path / "blurs"
+    folder.mkdir()
+    with pytest.raises(
+        FileNotFoundError, match=r"no STDPSF_NRCBL_F360M.fits.*https://"
+    ):
+        open_exposures(path, folder)
+    with pytest.raises(NotADirectoryError, match="no such folder"):
+        open_exposures(path, folder / "none")
+    # the width of a blur grows with the wavelength
+    for name in names:
+        wave = FILTERS[name.split("_")[2].removesuffix(".fits")][0]
+        stsci(folder / name, bell(wave / 1.8, half=40), places=[[0], [0]])
+    [e] = open_exposures(path, folder)
+    truth = bell(FILTERS["F405N"][0] / 1.8, half=40)
+    assert isinstance(e.response.psf, PSFModes)
+    assert width(e.response.psf.modes[0]) == pytest.approx(width(truth), rel=0.01)
+    # a new table in the place of an old one counts
+    assert open_exposures(path, folder)[0].response is e.response
+    for name in names:
+        stsci(folder / name, bell(4.0, half=40), places=[[0], [0]])
+    [e] = open_exposures(path, folder)
+    assert width(e.response.psf.modes[0]) > 1.5 * width(truth)
+
+
+@pytest.mark.parametrize("time, name", [(54000.0, "F606W"), (59000.0, "F606W_SM4")])
+def test_the_blur_of_a_chip_is_that_of_its_place_and_time(time, name, tmp_path):
+    """The repair of ACS changed its blur. The second chip lies above the first."""
+    files = acs(tmp_path, time).files
+    assert list(blur_files(files)) == [f"STDPSF_ACSWFC_{name}.fits"]
+    path = tmp_path / f"STDPSF_ACSWFC_{name}.fits"
+    stsci(path, bell(2.0), bell(2.6), places=[[0], [0, 4096]])
+    first, second = open_exposures(files, tmp_path, modes=2)
+    at = torch.tensor([5.0]), torch.tensor([0.0])
+    low, high = (e.response.weights(*at)[0, 1] for e in (first, second))
+    # the middle between both places is where the second chip begins
+    assert float(low.abs()) == pytest.approx(1, rel=1e-3)
+    assert float(high) == pytest.approx(0, abs=1e-3)
+
+
+def three_corners(width: float, half: int, fine: int) -> torch.Tensor:
+    o = torch.arange(-half, half + 1, dtype=F64)
+    turn = torch.cos(
+        3 * torch.atan2(o[:, None].expand(len(o), -1), o.expand(len(o), -1))
+    )
+    r2 = (o[:, None] ** 2 + o**2) / (width * fine) ** 2
+    table = bell(width, half, fine) * (1 + turn * r2.clamp(max=0.3))
+    return table / table.sum()
+
+
+def test_the_upside_down_detectors_of_euclid_see_the_blur_so(tmp_path):
+    upright = three_corners(2.0, 12, 6)
+    [path] = nisp(tmp_path).files
+    [name] = blur_files(path)
+    detectors = [f"DET{row}{column}" for column in (1, 2) for row in (1, 2, 3, 4)]
+    images = [
+        (upright.flip(0, 1) if d[3] in "34" else upright, {"EXTNAME": f"{d}.PSF"})
+        for d in detectors
+    ]
+    write(tmp_path / name, (torch.zeros(1), {}), *images)
+    first, second = open_exposures(path, tmp_path)  # DET11 and DET31
+    for e, table in ((first, upright), (second, upright.flip(0, 1))):
+        assert isinstance(e.response.psf, PSFModes) and e.response.psf.oversample == 6
+        kept = e.response.psf.modes[0].double()
+        torch.testing.assert_close(kept / kept.sum(), table, atol=1e-6, rtol=0)
+
+
+def test_the_blur_of_euclids_visible_camera_gets_the_values_between(tmp_path):
+    """Its table has one value per pixel. Waves with at least two are known everywhere."""
+    few, many = bell(3.6, half=10, fine=1), bell(3.6, half=40, fine=4)
+    [path] = vis(tmp_path).files
+    [name] = blur_files(path)
+    assert name.endswith(".psf")
+    # the terms of a polynomial over a quadrant, of which the first is its middle
+    terms = torch.stack([few, 0.1 * few, -0.2 * few]).float()
+    about = {"EXTNAME": "PSF_DATA", "PSFAXIS1": 21, "PSFAXIS2": 21, "PSFAXIS3": 3}
+    parts = [torchfits.TensorHDU(torch.zeros(1), {})]
+    parts.append(torchfits.TableHDU({"PSF_MASK": terms.reshape(1, -1)}, header=about))
+    torchfits.write(str(tmp_path / name), torchfits.HDUList(parts))
+    first, _ = open_exposures(path, tmp_path)
+    kept = first.response.psf.modes[0].double()
+    torch.testing.assert_close(kept / kept.sum(), many, atol=2e-5, rtol=0)
+
+
+def test_the_blur_of_wise_is_the_mean_over_its_places(tmp_path):
+    files = wise(tmp_path).files
+    [name] = blur_files(files)
+    assert name == "pass2_w1_psf.tar.gz"
+    widths = torch.linspace(2.0, 3.0, 81).tolist()
+    with tarfile.open(tmp_path / name, "w:gz") as tar:
+        for k, w in enumerate(widths):
+            i, j = divmod(k, 9)
+            path = tmp_path / f"wise-w1-psf-wpro-09x09-{i + 1:02d}x{j + 1:02d}.fits"
+            write(path, (7.0 * bell(w, half=32, fine=8).float(), {}))
+            entry = tarfile.TarInfo(f"psf/{path.name}")
+            entry.size = path.stat().st_size
+            tar.addfile(entry, io.BytesIO(path.read_bytes()))
+    [e] = open_exposures(files, tmp_path)
+    assert isinstance(e.response.psf, PSFModes) and e.response.psf.oversample == 8
+    kept = e.response.psf.modes[0].double()
+    mean = sum(bell(w, half=32, fine=8) for w in widths) / 81
+    torch.testing.assert_close(kept / kept.sum(), mean, atol=1e-6, rtol=0)

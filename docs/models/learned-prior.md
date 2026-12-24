@@ -153,7 +153,7 @@ first sky corrects the pointing and the background of every exposure and finds i
 rays. The second one is made about the first, because the galaxies here are bright.
 
 ```python
-# fragment: `given` holds the exposures, cut from the files of the archive
+# fragment: `given` holds the exposures; `open_exposures` opens whole files of the archive
 sky = infer(gather(given, target), Learned())
 given, moved = calibrate(given, sky, gain_error=0.01, reject=8.0)
 sky = infer(gather(given, target, sky=sky), Learned())

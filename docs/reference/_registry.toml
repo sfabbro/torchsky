@@ -454,6 +454,13 @@ tier = "experimental"
 related = ["models/scenes.md", "models/psf-conventions.md"]
 intro = "One sky of points and Gaussians, with proper motions and fluxes per band, fitted to exposures that each have their own projection, PSF and noise law: non-negative fluxes with profiled pedestals, the exact sparse Fisher matrix, slides of positions, motions and shapes, PSF kernel learning, and catalogue-free births and removals by likelihood ratio."
 
+[[module]]
+name = "torchsky.experimental.telescopes"
+slug = "experimental-telescopes"
+tier = "experimental"
+related = ["models/records.md", "models/learned-prior.md"]
+intro = "The calibrated exposures of JWST NIRCam, Hubble ACS and WFC3, Euclid and WISE, opened by one function: the same unit, noise, frame and flags whatever the archive, with the public tables of each telescope's blur."
+
 [[namespace]]
 name = "torchsky.filter_profiles"
 slug = "filter-profiles"
