@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `calibrate` (experimental) moves a pointing of any kind, not only a FITS header, and
   `pointing_error` says how well it is known already. Zero keeps it.
 
+### Changed
+
+- `gather` (experimental) sums an exposure in the modes of its own blur, and writes whole
+  maps on the kernels of its band. An exposure used to pay for the blurs of all others: 36
+  exposures of JWST at seven roll angles, which need 14 kernels, took 19.5 seconds and take
+  1.8. `infer`, `Record.change` and `Record.detect` look for the eigenvalues of a weight only
+  in the few cells that need them, and are two to six times faster with that many kernels.
+
 ### Fixed
 
 - `Record.detect` (experimental) counted a source twice when it lay in the middle between

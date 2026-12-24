@@ -233,6 +233,19 @@ def _taps(
     return _Taps(_to(start, like.device), wx, wy, width)
 
 
+def _box(taps: _Taps) -> tuple[tuple[slice, slice], _Taps]:
+    """The rows and columns of the grid that hold all nodes, and the nodes on them alone."""
+    places = taps.start // taps.width, taps.start % taps.width
+    first = [int(n.min()) for n in places]
+    sizes = [
+        int(n.max()) - a + w.shape[1]
+        for n, a, w in zip(places, first, (taps.wy, taps.wx), strict=True)
+    ]
+    start = (places[0] - first[0]) * sizes[1] + places[1] - first[1]
+    rows, columns = (slice(a, a + n) for a, n in zip(first, sizes, strict=True))
+    return (rows, columns), taps._replace(start=start, width=sizes[1])
+
+
 def _read(maps: Tensor, taps: _Taps) -> Tensor:
     """Weighted sums ``(M, N)`` of ``maps`` ``(M, H, W)`` over the nodes."""
     flat = maps.reshape(maps.shape[0], -1)
@@ -318,29 +331,35 @@ class _Spectral(torch.autograd.Function):
         return vectors @ (ratio * inner) @ vectors.mT, None
 
 
-def _in_cells(
-    weight: Tensor, change: Callable[[Tensor], tuple[Tensor, Tensor]]
-) -> Tensor:
-    """``change`` applied to the eigenvalues of the symmetric matrix in every cell.
-
-    In float64: the parts of a weight can differ so much that their squares vanish in
-    float32, and then the eigenvalues are not numbers."""
-    if weight.shape[1] == 1:
-        return change(weight)[0]
-    device, cells = _work_device(weight), weight.permute(0, 3, 4, 1, 2)
-    parts = []
-    for some in cells.split(_CHUNK // cells[0, 0].numel() + 1, 1):  # rows of the map
-        fixed = _Spectral.apply(_to(some, device, torch.float64), change)
-        parts.append(_to(fixed, weight.device, weight.dtype))
-    return torch.cat(parts, 1).permute(0, 3, 4, 1, 2)
-
-
 def _positive(weight: Tensor) -> Tensor:
     """The nearest weight that is never negative, in every cell.
 
     Reading with more than two nodes gives small negative lobes. They win in a cell between
-    two wide pixels, and at the edge of a hole."""
-    return _in_cells(weight, lambda v: (v.clamp(min=0), (v >= 0).to(v)))
+    two wide pixels, and at the edge of a hole. All other cells stay as they are: a Cholesky
+    factor finds them much faster than eigenvalues do.
+
+    In float64: the parts of a weight can differ so much that their squares vanish in
+    float32, and then the eigenvalues are not numbers."""
+    q = int(weight.shape[1])
+    if q == 1:
+        return weight.clamp(min=0)
+    device, cells, parts = _work_device(weight), weight.permute(0, 3, 4, 1, 2), []
+    for some in cells.split(_CHUNK // cells[0, 0].numel() + 1, 1):  # rows of the map
+        some = _to(some, device, torch.float64)
+        held = some.detach()
+        trace = held.diagonal(dim1=-2, dim2=-1).sum(-1, keepdim=True)
+        rounding = (
+            q * torch.finfo(weight.dtype).eps * trace.expand(*trace.shape[:-1], q)
+        )
+        found = torch.linalg.cholesky_ex(held + torch.diag_embed(rounding))
+        wrong = (found.info > 0) & (held != 0).flatten(-2).any(-1)
+        if bool(wrong.any()):
+            fixed = _Spectral.apply(
+                some[wrong], lambda v: (v.clamp(min=0), (v >= 0).to(v))
+            )
+            some = some.index_put((wrong,), fixed)
+        parts.append(_to(some, weight.device, weight.dtype))
+    return torch.cat(parts, 1).permute(0, 3, 4, 1, 2)
 
 
 def _curve(weight: Tensor, kernel: Tensor) -> Tensor:
@@ -404,10 +423,11 @@ class _Solved(torch.autograd.Function):
         return ctx.solve(gradient), None
 
 
-def _shared_sky(data: Tensor, weight: Tensor, kernel: Tensor) -> Tensor:
-    """The sky ``K_q * delta`` ``(B, Q, H, W)`` that explains some sums best, if its light in
-    the area of one blur may be anything up to about 30 times the noise of a point source."""
-    shape = (int(data.shape[-2]), int(data.shape[-1]))
+def _shared_sky(weight: Tensor, kernel: Tensor) -> Callable[[Tensor], Tensor]:
+    """From sums ``(B, Q, H, W)`` with this weight to the sky ``K_q * delta`` that explains
+    them best, if its light in the area of one blur may be anything up to about 30 times the
+    noise of a point source."""
+    shape = (int(weight.shape[-2]), int(weight.shape[-1]))
     blur, curve = _Blur(kernel, shape), _curve(weight, kernel)
     sharp = _curvature(curve, kernel)
     on = sharp > 1e-6 * sharp.detach().amax((-1, -2), keepdim=True)
@@ -422,15 +442,22 @@ def _shared_sky(data: Tensor, weight: Tensor, kernel: Tensor) -> Tensor:
         with torch.no_grad():
             return _descend(r, times, lambda r, _: r.abs().amax((-1, -2)) <= 0.1, 300)
 
-    left = scale * blur.back(data)
-    x = solve(left)
-    if left.requires_grad:
-        x = x + _Solved.apply(left - times(x), solve)
-    return blur(scale * x)
+    def best(data: Tensor) -> Tensor:
+        left = scale * blur.back(data)
+        x = solve(left)
+        if left.requires_grad:
+            x = x + _Solved.apply(left - times(x), solve)
+        return blur(scale * x)
+
+    return best
 
 
 def _left_of_a_change(
-    change: Tensor, pull: Callable[[Tensor], Tensor], both: Tensor, kernel: Tensor
+    change: Tensor,
+    kernel: Tensor,
+    pull: Callable[[Tensor], Tensor],
+    push: Callable[[Tensor], Tensor],
+    shared: Callable[[Tensor], Tensor],
 ) -> tuple[Tensor, Tensor]:
     """The shares ``(B, H, W)`` of the flux of a point source and of the variance of the
     noise that are left in a change, if the sky that two dates have in common is free.
@@ -440,14 +467,16 @@ def _left_of_a_change(
 
     Args:
         change: the weight of the change if the common sky were known.
-        pull: what a sky that both dates share adds to the sums of the change.
-        both: the weight of both dates together.
         kernel: the blurs of all.
+        pull: what a sky that both dates share adds to the sums of the change.
+        push: what it adds to the sums of both dates together.
+        shared: the sky that explains such sums best, from :func:`_shared_sky`.
     """
-    shape, info = (int(both.shape[-2]), int(both.shape[-1])), _curvature(change, kernel)
+    shape = (int(change.shape[-2]), int(change.shape[-1]))
+    info = _curvature(change, kernel)
     step = max(8, kernel.shape[-1] // 2)
     rows, columns = (
-        torch.arange((n - 1) % step // 2, n, step, device=both.device) for n in shape
+        torch.arange((n - 1) % step // 2, n, step, device=change.device) for n in shape
     )
     there = info[:, rows[:, None], columns]
     seen = there > 1e-6 * info.amax((-1, -2), keepdim=True)
@@ -456,8 +485,8 @@ def _left_of_a_change(
     flux = flux * (1 - 2 * ((rows[:, None] + columns) // step % 2))
     sources, blur = torch.zeros_like(info), _Blur(kernel, shape)
     sources[:, rows[:, None], columns] = flux
-    taken = _shared_sky(pull(blur(sources)), both, kernel)
-    again = _shared_sky(_times(both, taken), both, kernel)
+    taken = shared(pull(blur(sources)))
+    again = shared(push(taken))
     lost, twice = (
         blur.back(pull(m))[:, rows[:, None], columns] * flux / 100
         for m in (taken, again)
@@ -1157,13 +1186,16 @@ class Record:
         def pull(maps: Tensor) -> Tensor:  # of what both dates share
             return mine * _times(new.weight, maps) - other * _times(old.weight, maps)
 
-        missed = _shared_sky(new.data + old.data, both, new.kernel)
+        shared = _shared_sky(both, new.kernel)
+        missed = shared(new.data + old.data)
         data = mine * new.data - other * old.data - pull(missed)
         squares = (m[:, None] ** 2 for m in (mine, other))
         weight, more = (m * r.weight for m, r in zip(squares, (new, old), strict=True))
         weight = weight + more
         with torch.no_grad():
-            light, noise = _left_of_a_change(weight, pull, both, new.kernel)
+            light, noise = _left_of_a_change(
+                weight, new.kernel, pull, partial(_times, both), shared
+            )
             gain = torch.where(noise > 0, light / noise.where(noise > 0, 1), 0)
         data, weight = data * gain[:, None], weight * (gain * light)[:, None, None]
         return replace(new, data=data, weight=weight)
@@ -1635,6 +1667,21 @@ def gather(
     return replace(record, data=record.data + held, about=about)
 
 
+def _pairs(n: int) -> list[tuple[int, int]]:
+    """The entries of a symmetric matrix of ``n`` modes, each once."""
+    return [(i, j) for i in range(n) for j in range(i, n)]
+
+
+def _on_kernels(share: Tensor, pairs: list[tuple[int, int]]) -> Tensor:
+    """The matrix that writes sums over modes ``share @ kernels`` as sums over the kernels:
+    first the data, then the weights, in the order of :func:`_pairs` and of ``pairs``."""
+    a, b = (list(m) for m in zip(*_pairs(len(share)), strict=True))
+    i, j = (list(m) for m in zip(*pairs, strict=True))
+    both = share[a][:, i] * share[b][:, j] + share[b][:, i] * share[a][:, j]
+    once = torch.tensor([m == n for m, n in zip(a, b, strict=True)], device=both.device)
+    return torch.block_diag(share, torch.where(once[:, None], both / 2, both)).mT
+
+
 class _Sums:
     """The sums of one band while its exposures come in."""
 
@@ -1653,7 +1700,7 @@ class _Sums:
         self.count = 0
 
     def _empty(self) -> Tensor:
-        return self.like.new_zeros(self.target.shape[0] * self.target.shape[1])
+        return self.like.new_zeros(self.target.shape)
 
     def add(self, e: Exposure) -> None:
         if e.data.dtype != self.like.dtype:
@@ -1666,10 +1713,16 @@ class _Sums:
             raise _another_blur(e.band)
         self.kernel, q = kernel, len(kernel)
         self.data += [self._empty() for _ in range(q - len(self.data))]
-        for i, j in ((i, j) for i in range(q) for j in range(i, q)):
-            if (i, j) not in self.weight:
-                self.weight[i, j] = self._empty()
+        for pair in _pairs(q):
+            if pair not in self.weight:
+                self.weight[pair] = self._empty()
         width, seen, total = self.target.shape[1], False, self.like.new_zeros(())
+        # An exposure often has one mode where its band has many kernels. Its values are then
+        # read and summed in its own modes, and whole maps are written on the kernels.
+        few, pairs = len(share) < q, list(self.weight)
+        maps = [*self.data, *self.weight.values()]
+        if few:
+            write, pairs = _on_kernels(share, pairs), _pairs(len(share))
         # Leaning shares are less exact, so they are only for what a sky in hand leaves.
         sides = None if self.sky is None else _sides(e, self.target)
         for p in _pieces(e, self.target, e.keep):
@@ -1682,12 +1735,14 @@ class _Sums:
                     f"the inverse of a variance of {e.band} is out of the range of "
                     f"{iv.dtype}; use another unit"
                 )
-            c = share.mT @ p.c
+            c = p.c if few else share.mT @ p.c
             if self.sky is not None:
-                taps = _taps(p.x, p.y, width, _spline, self.sky)
-                d = d - (_read(self.sky, taps) * c).sum(0)
-            values = [iv * d * a for a in c]
-            values += [iv * c[i] * c[j] for i, j in self.weight]
+                box, taps = _box(_taps(p.x, p.y, width, _spline, self.sky))
+                sky = self.sky[:, box[0], box[1]]
+                if few:
+                    sky = torch.einsum("pq,qyx->pyx", share, sky)
+                d = d - (_read(sky, taps) * c).sum(0)
+            values = [iv * d * a for a in c] + [iv * c[i] * c[j] for i, j in pairs]
             ways: list[Callable[[Tensor], Tensor]] = [_cubic, _cubic]
             if sides is not None:
                 level = [self._level(side, p) for side in sides]
@@ -1695,7 +1750,16 @@ class _Sums:
                     partial(_leaning, low=level[k], high=level[k + 1]) for k in (0, 2)
                 ]
             taps = _taps(p.x, p.y, width, ways[0], e.data, ways[1])
-            _add([*self.data, *self.weight.values()], values, taps)
+            if not few:
+                _add([m.view(-1) for m in maps], values, taps)
+            else:
+                box, taps = _box(taps)
+                shape = box[0].stop - box[0].start, taps.width
+                own = [d.new_zeros(shape[0] * shape[1]) for _ in values]
+                _add(own, values, taps)
+                sums = torch.stack(own)
+                for out, row in zip(maps, write, strict=True):
+                    out[box] += (row @ sums).view(shape)
             total = total + iv.sum()
         self.count += int(seen)
         self.noise.append((total, _noise(e, self.target)))
@@ -1710,7 +1774,7 @@ class _Sums:
 
     def record(self, band: str) -> Record:
         q, shape = len(self.kernel), self.target.shape
-        data = torch.stack(self.data).view(1, q, *shape)
+        data = torch.stack(self.data)[None]
         order = [(min(i, j), max(i, j)) for i in range(q) for j in range(q)]
         weight = torch.stack([self.weight[pair] for pair in order])
         weight = weight.view(1, q, q, *shape)

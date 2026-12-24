@@ -422,6 +422,25 @@ def test_cells_with_very_unequal_parts_keep_their_weight():
     assert torch.allclose(fixed, weight, rtol=0, atol=1e-6)
 
 
+@pytest.mark.parametrize("unit", [1.0, 1e-15], ids=["plain", "small unit"])
+def test_only_weights_with_a_negative_part_are_repaired(unit):
+    """Empty cells, cells of fewer exposures than kernels, and negative ones, side by side."""
+    r = torch.Generator().manual_seed(4)
+    parts = torch.randn(5, 40, 3, 2, generator=r)  # two exposures and three kernels
+    signs = torch.tensor([[1, 1], [1, -0.3], [-1, -1], [-1, 1e-6], [0, 0]])
+    cells = (parts * signs[:, None, None]) @ parts.mT * unit
+    weight = cells.permute(2, 3, 0, 1)[None]
+    values, vectors = torch.linalg.eigh(cells.double())
+    want = (vectors * values.clamp(min=0)[..., None, :]) @ vectors.mT
+    fixed = rec._positive(weight)
+    found = fixed[0].permute(2, 3, 0, 1).double()
+    assert (
+        float((found - want).abs().max()) < 1e-6 * unit * float(parts.abs().max()) ** 2
+    )
+    assert torch.equal(fixed[..., 0, :], weight[..., 0, :])  # nothing to repair
+    assert torch.equal(fixed[..., 4, :], weight[..., 4, :])
+
+
 def test_the_gradient_of_a_repaired_weight_is_exact_for_equal_eigenvalues():
     r = torch.Generator().manual_seed(0)
     turn, _ = torch.linalg.qr(torch.randn(2, 3, 4, 4, dtype=torch.float64, generator=r))
@@ -622,6 +641,30 @@ def test_a_blur_that_varies_joins_one_that_varies_otherwise():
     truth = blurred(record.kernel[0], x, y, f)
     count = sum(int(e.keep.sum()) for e in first + second)
     assert pixel_chi2(first + second, truth) / count == pytest.approx(1.0, abs=0.02)
+
+
+@pytest.mark.parametrize("about", [False, True], ids=["plain", "about a sky"])
+def test_an_exposure_of_few_modes_is_summed_in_them(about):
+    """The result is that of the same exposures with every blur written on all kernels."""
+    (x, y, f), (one, other, _), _ = rolled(3)
+    varies = observe(blurred(VARYING, x, y, f), VARYING, n=1)
+    exposures = [one, other, *varies]
+    kernel, spread = gather(exposures, GRID).kernel[0], []
+    for e in exposures:
+        _, share = rec._span(kernel, rec._kernel(e, GRID))
+
+        def weights(u, v, own=e.response, share=share):
+            return own._coefficients(u, v) @ share
+
+        spread.append(replace(e, response=Response(kernel, weights)))
+    assert [len(e.response.psf) for e in exposures] == [1, 1, 3]
+    assert [len(e.response.psf) for e in spread] == [len(kernel)] * 3 == [5] * 3
+    sky = blurred(kernel, x, y, 0.9 * f) if about else None
+    few, all_ = (gather(m, GRID, sky=sky) for m in (exposures, spread))
+    assert torch.allclose(few.kernel, all_.kernel, atol=1e-6)
+    for a, b in ((few.data, all_.data), (few.weight, all_.weight)):
+        size = b.abs().amax((-1, -2), keepdim=True)
+        assert float(((a - b).abs() / size).max()) < 2e-5
 
 
 # ------------------------------------------------------------------ reads of a record
