@@ -328,9 +328,17 @@ appeared = change.detect("F277W", snr=6)
 vanished = change.detect("F277W", snr=6, negative=True)
 ```
 
-An error of this sky, however small, can pass for a change beside a very bright source:
-in simulated fields a few appear at 6 to 18 sigma, all within about five cells of a
-source that is itself measured at 1,000 sigma or more. Look twice at what is found there.
+The sky need not be exact. What it misses in both records is solved for, up to about 30
+times the noise in the area of one blur, and what this freedom costs is part of the error.
+Use a sky from [`Around`](#choose-a-prior) or [`Learned`](learned-prior.md), though. In ten
+made-up fields with sources up to 3,000 times the noise and two blurs, one false change
+above six sigma was left about the sky of `Around`, and about ten in each field about the
+cruder sky of `Positive` alone.
+
+A wrong blur or pointing still passes for a change beside a bright source. Public blur
+tables are wrong by a percent or more, so look twice at what is found within a few blurs of
+a source above 100 times the noise. [Two dates of Euclid](#tests-on-real-exposures) show how
+well the errors hold.
 
 ### A Blur That Changes Over the Detector
 
@@ -396,6 +404,21 @@ chi-square tests. The scripts are in campaign `sky_record` of
 | The same from a ripple of 1% in the light of every source | 684 against 696: 2% apart |
 | Fluxes of 18 sources, against [`profile_crowded_field`](../reference/catalogs.md#torchsky.catalogs.profile_crowded_field) on the pixels | 0.05 standard deviations apart in the median, with a scatter of 0.23 |
 | The same for 137 sources in the crowded middle of the cluster | 0.08 standard deviations apart in the median, with a scatter of 0.22 |
+
+Euclid saw GOODS-South in August 2024 and in January 2025. The fluxes on both dates were
+measured in 100 fields of 2.3 arcmin, about the sky that `Learned` made of all exposures,
+once their noise and pointing had been measured against a first sky. The table gives the
+scatter of the difference over its stated error, where 1 is right.
+
+| Filter | Sources of 3 to 10 times the noise | 10 to 30 | 30 to 100 | 100 to 300 |
+|---|---|---|---|---|
+| VIS | 1.03 | 1.06 | 1.31 | 3.47 |
+| Y | 1.04 | 1.06 | 1.15 | 2.52 |
+| J | 1.05 | 1.08 | 1.18 | 2.08 |
+| H | 1.09 | 1.10 | 1.16 | 1.38 |
+
+Above 100 times the noise the blur decides. Its public tables are wrong by 1 to 3%
+of the light of a source here, which no error states.
 
 ## Pitfalls
 

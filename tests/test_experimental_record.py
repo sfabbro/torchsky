@@ -753,12 +753,12 @@ def test_measure_takes_positions_of_any_kind():
     assert torch.equal(found.ra_deg, ra) and isinstance(found.dec_deg, torch.Tensor)
 
 
-@pytest.mark.parametrize(
-    ("other", "snr"), [(ROUND, 6.0), (WIDE, 10.0)], ids=["one blur", "two blurs"]
-)
-def test_residual_and_change_find_what_is_new(other, snr):
+@pytest.mark.parametrize("other", [ROUND, WIDE], ids=["one blur", "two blurs"])
+def test_residual_and_change_find_what_is_new(other):
     """Two blurs show an error of the sky in hand differently. It is a few parts in a
-    thousand of sources whose signal is thousands of times the noise."""
+    thousand of sources whose signal is thousands of times the noise, and would pass for a
+    change if it were not solved for."""
+    snr = 6.0
     x, y, f = sources(40, seed=8)
     old = blurred(other, x, y, f)
     extra = (torch.tensor([v]) for v in (150.3, 171.6, 25.0))
@@ -772,7 +772,7 @@ def test_residual_and_change_find_what_is_new(other, snr):
         assert float(found["flux"][0]) == pytest.approx(sign * 25 * PITCH**2, rel=0.25)
 
     known = blurred(ROUND, x, y, f)
-    one(gather(after, GRID, sky=known).residual(known).detect(BAND, 6.0))
+    one(gather(after, GRID, sky=known).residual(known).detect(BAND, snr))
     # neither record is compared with the truth, only with a sky that fits both
     sky = infer(gather(after + before, GRID), Positive(30))
     sky = replace(sky, variance=(0.1 * sky.mean[:, 0]) ** 2 + 0.05**2)
@@ -797,12 +797,66 @@ def test_a_change_has_the_noise_of_both_dates(sharp):
     at = GRID.wcs.pixel_to_world(x.double(), y.double())
     a, b = (r.measure(BAND, *at, sky=sky, background=False) for r in (new, old))
     change = new.change(old, sky).measure(BAND, *at, background=False)
-    assert torch.allclose(change.error, torch.hypot(a.error, b.error), rtol=0.02)
+    # and a little more, because the sky that both share is not known
+    more = change.error / torch.hypot(a.error, b.error)
+    assert 1.02 < float(more.min()) and float(more.max()) < 1.06
     want = (now - then) * PITCH**2
     apart = (change.flux - (a.flux - b.flux)).abs()
     assert bool((apart < 0.05 * want.abs() + 0.3 * change.error).all())
     assert float(((change.flux - want) / change.error).abs().max()) < 3.5
     assert float(change.flux[0] / change.error[0]) > 20
+
+
+@pytest.mark.parametrize("other", [ROUND, WIDE], ids=["one blur", "two blurs"])
+def test_the_flux_of_a_change_is_right_whatever_the_common_sky(other):
+    """A common sky that is free takes a part of what one date alone shows, about 6% of it
+    if the blurs differ. The change makes up for it, in its flux and in its error."""
+    r = torch.Generator().manual_seed(6)
+    x, y, f = sources(40, seed=1)
+    side = torch.arange(58, 270, 34).float()
+    u, v = (
+        m.reshape(-1) + torch.rand(49, generator=r)
+        for m in torch.meshgrid(side, side, indexing="xy")
+    )
+    alone = torch.hypot(u[:, None] - x, v[:, None] - y).amin(1) > 8
+    u, v = u[alone], v[alone]
+    one = [torch.cat(p) for p in ((x, u), (y, v), (f, torch.full_like(u, 20.0)))]
+    late = observe(blurred(ROUND, *one), ROUND, seed=2)
+    early = observe(blurred(other, x, y, f), other, seed=3)
+    sky = infer(gather(late + early, GRID), Positive(30))
+    sky = infer(gather(late + early, GRID, sky=sky), Positive(30))
+    new, old = (gather(e, GRID, sky=sky) for e in (late, early))
+    at = GRID.wcs.pixel_to_world(u.double(), v.double())
+    found = new.change(old, sky).measure(BAND, *at, background=False)
+    assert 25 < float((found.flux / found.error).median()) < 45
+    pulls = (found.flux - 20 * PITCH**2) / found.error
+    assert abs(float(pulls.mean())) < 3 / math.sqrt(len(u))
+    assert 0.75 < float(pulls.std()) < 1.3
+
+
+def test_a_change_of_nothing_has_the_error_that_it_states():
+    """Few exposures of wide pixels on fine cells: a common sky that is free then explains a
+    part of the noise as well. What is left has the error stated for it."""
+    noise = torch.zeros(1, N, N)
+    sky, out = Sky(GRID, (BAND,), noise[None], kernel=ROUND[None]), []
+    for seed in range(4):
+        r, records = torch.Generator().manual_seed(seed), []
+        for k, n in enumerate((3, 2)):  # exposures of each date
+            made = []
+            for i in range(n):
+                at = (torch.rand(2, generator=r) - 0.5) * 2e-5
+                wcs = header(
+                    RA + float(at[0]), DEC + float(at[1]), 0.12, (80, 80), 9.0 * k
+                )
+                data = 0.05 * torch.randn(80, 80, generator=r)
+                variance = torch.full((80, 80), 0.05**2)
+                made.append(Exposure(data, variance, wcs, Response(ROUND), BAND))
+            records.append(gather(made, GRID))
+        change = records[0].change(records[1], sky)
+        seen = rec._curvature(change.weight, change.kernel)[0]
+        found = rec._Blur(change.kernel, GRID.shape).back(change.data)[0]
+        out.append((found / seen.sqrt())[60:-60, 60:-60])
+    assert float(torch.stack(out).std()) == pytest.approx(1, abs=0.05)
 
 
 def test_a_change_is_the_best_fit_with_a_free_sky():

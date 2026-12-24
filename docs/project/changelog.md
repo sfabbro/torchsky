@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two cells of equal value.
 - `Record.detect` (experimental) returns empty lists if nothing reaches half of the
   threshold. It ended in an error.
+- `Record.change` (experimental) solves for what the sky misses in both records. An error
+  of this sky passed for a change beside every source above about 1,000 times the noise, up
+  to 250 sigma, and a true change through another blur came out 6% too faint.
 
 ## [0.7.0rc1] - Unreleased
 

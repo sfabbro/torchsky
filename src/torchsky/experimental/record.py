@@ -114,6 +114,11 @@ _ROUNDING = 1e-5
 # Blurs closer than this (relative, root sum of squares) count as one. A point source of
 # signal-to-noise 1000 then changes by less than one unit of chi-square.
 _SAME = 1e-3
+# Variance of the light in the area of one blur by which the sky that two dates share may
+# differ from the sky in hand, for that of a point source there: 30 times its noise. A sky
+# that was fitted to both dates comes much closer. More would cost more of what the dates
+# say of a change where their blurs differ.
+_FREE = 1000
 # Pixels that two exposures must have in common to tell what noise they share. They give
 # their correlation to 0.03.
 _COMMON = 1000
@@ -364,6 +369,121 @@ def _curvature(weight: Tensor, kernel: Tensor) -> Tensor:
             w = _to(weight[:, q, p, None], device, torch.float64)
             total = total + _Blur(pair, shape).back(w)
     return _to(total, weight.device, weight.dtype)
+
+
+def _descend(
+    r: Tensor,
+    times: Callable[[Tensor], Tensor],
+    done: Callable[[Tensor, Tensor], Tensor],
+    most: int,
+) -> Tensor:
+    """The maps ``x`` ``(B, H, W)`` with ``times(x) = r``, by conjugate gradients from zero,
+    until ``done(what is left, its sum of squares)`` in every band."""
+    x, p, size = torch.zeros_like(r), r, (r * r).sum((-1, -2), keepdim=True)
+    for _ in range(most):
+        if bool(done(r, size).all()):
+            break
+        q = times(p)
+        a = size / (p * q).sum((-1, -2), keepdim=True).clamp(min=1e-30)
+        x, r = x + a * p, r - a * q
+        new = (r * r).sum((-1, -2), keepdim=True)
+        p, size = r + new / size.clamp(min=1e-30) * p, new
+    return x
+
+
+class _Solved(torch.autograd.Function):
+    """``solve(r)`` for a symmetric system, whose gradient is the same solve."""
+
+    @staticmethod
+    def forward(ctx, r, solve):  # type: ignore[override]
+        ctx.solve = solve
+        return solve(r)
+
+    @staticmethod
+    def backward(ctx, gradient):  # type: ignore[override]
+        return ctx.solve(gradient), None
+
+
+def _shared_sky(data: Tensor, weight: Tensor, kernel: Tensor) -> Tensor:
+    """The sky ``K_q * delta`` ``(B, Q, H, W)`` that explains some sums best, if its light in
+    the area of one blur may be anything up to about 30 times the noise of a point source."""
+    shape = (int(data.shape[-2]), int(data.shape[-1]))
+    blur, curve = _Blur(kernel, shape), _curve(weight, kernel)
+    sharp = _curvature(curve, kernel)
+    on = sharp > 1e-6 * sharp.detach().amax((-1, -2), keepdim=True)
+    # in units of the noise of a point source in each place
+    scale = torch.where(on, 1 / sharp.where(on, 1).sqrt(), 0)
+    own = (kernel[:, 0] ** 2).sum((-1, -2), keepdim=True).reciprocal() / _FREE
+
+    def times(x: Tensor) -> Tensor:
+        return own * x + scale * blur.back(_times(curve, blur(scale * x)))
+
+    def solve(r: Tensor) -> Tensor:
+        with torch.no_grad():
+            return _descend(r, times, lambda r, _: r.abs().amax((-1, -2)) <= 0.1, 300)
+
+    left = scale * blur.back(data)
+    x = solve(left)
+    if left.requires_grad:
+        x = x + _Solved.apply(left - times(x), solve)
+    return blur(scale * x)
+
+
+def _left_of_a_change(
+    change: Tensor, pull: Callable[[Tensor], Tensor], both: Tensor, kernel: Tensor
+) -> tuple[Tensor, Tensor]:
+    """The shares ``(B, H, W)`` of the flux of a point source and of the variance of the
+    noise that are left in a change, if the sky that two dates have in common is free.
+
+    Where the blurs of the dates differ, or the pixels are wide, a free sky explains a part
+    of what one date alone shows, noise included. Point sources on a lattice tell how much.
+
+    Args:
+        change: the weight of the change if the common sky were known.
+        pull: what a sky that both dates share adds to the sums of the change.
+        both: the weight of both dates together.
+        kernel: the blurs of all.
+    """
+    shape, info = (int(both.shape[-2]), int(both.shape[-1])), _curvature(change, kernel)
+    step = max(8, kernel.shape[-1] // 2)
+    rows, columns = (
+        torch.arange((n - 1) % step // 2, n, step, device=both.device) for n in shape
+    )
+    there = info[:, rows[:, None], columns]
+    seen = there > 1e-6 * info.amax((-1, -2), keepdim=True)
+    # ten times the noise of each, with signs that cancel in the wings
+    flux = torch.where(seen, 10 / there.where(seen, 1).sqrt(), 0)
+    flux = flux * (1 - 2 * ((rows[:, None] + columns) // step % 2))
+    sources, blur = torch.zeros_like(info), _Blur(kernel, shape)
+    sources[:, rows[:, None], columns] = flux
+    taken = _shared_sky(pull(blur(sources)), both, kernel)
+    again = _shared_sky(_times(both, taken), both, kernel)
+    lost, twice = (
+        blur.back(pull(m))[:, rows[:, None], columns] * flux / 100
+        for m in (taken, again)
+    )
+    up, across = (
+        _lines(n, p, info) for n, p in zip(shape, (rows, columns), strict=True)
+    )
+    whole = up @ seen.to(info.dtype) @ across.mT
+    lost, twice = (
+        torch.where(whole > 0, up @ m @ across.mT / whole.where(whole > 0, 1), 0)
+        for m in (lost, twice)
+    )
+    light = 1 - lost.clamp(0, 1)
+    return light, torch.minimum((1 - 2 * lost + twice).maximum(light**2), light)
+
+
+def _lines(n: int, places: Tensor, like: Tensor) -> Tensor:
+    """The shares ``(n, P)`` that ``n`` cells in a row take of values at ``P`` of them: on
+    straight lines in between, and of the last one beyond."""
+    each = torch.eye(len(places), dtype=like.dtype, device=like.device)
+    if len(places) == 1:
+        return each.expand(n, 1)
+    cells = torch.arange(n, device=like.device)
+    i = torch.searchsorted(places, cells, right=True).clamp(1, len(places) - 1)
+    t = (cells - places[i - 1]) / (places[i] - places[i - 1])
+    return torch.lerp(each[i - 1], each[i], t.clamp(0, 1).to(like.dtype)[:, None])
 
 
 # ------------------------------------------------------------------ coordinates
@@ -1000,9 +1120,11 @@ class Record:
     def change(self, before: Record, sky: Sky) -> Record:
         """The record of what changed since ``before``, whatever sky the two share.
 
-        A point source that both show alike cancels, whatever the sky in hand makes of
-        it, so its noise in both adds up. :meth:`detect` and :meth:`measure` then find
-        and measure what appeared; what vanished has a negative flux.
+        What this sky misses in both is solved for, up to about 30 times the noise in the
+        area of one blur, and only what no common sky explains is left. The noise of both
+        adds up, and what the freedom of the common sky costs is part of the error.
+        :meth:`detect` and :meth:`measure` then find and measure what appeared; what
+        vanished has a negative flux.
 
         Args:
             before: the other record, on the same target.
@@ -1021,6 +1143,7 @@ class Record:
             new = _join(self.target, [(1, self), (0, before)])
             old = _join(self.target, [(0, self), (1, before)])
         new, old = new.residual(sky), old.residual(sky)
+        both = new.weight + old.weight
         # Single cells hold too few values to be compared. The share of each record comes
         # from what it says, through its own blurs, about a point source there. A source
         # that both show alike then cancels, and one that only one of them shows keeps
@@ -1030,9 +1153,19 @@ class Record:
         seen = total > 1e-6 * total.detach().amax((-1, -2), keepdim=True)
         over = torch.where(seen, 1 / total.where(seen, 1), 0)
         mine, other = ((m * over)[:, None] for m in (b, a))
-        data = mine * new.data - other * old.data
-        mine, other = (m[:, None] ** 2 for m in (mine, other))
-        weight = mine * new.weight + other * old.weight
+
+        def pull(maps: Tensor) -> Tensor:  # of what both dates share
+            return mine * _times(new.weight, maps) - other * _times(old.weight, maps)
+
+        missed = _shared_sky(new.data + old.data, both, new.kernel)
+        data = mine * new.data - other * old.data - pull(missed)
+        squares = (m[:, None] ** 2 for m in (mine, other))
+        weight, more = (m * r.weight for m, r in zip(squares, (new, old), strict=True))
+        weight = weight + more
+        with torch.no_grad():
+            light, noise = _left_of_a_change(weight, pull, both, new.kernel)
+            gain = torch.where(noise > 0, light / noise.where(noise > 0, 1), 0)
+        data, weight = data * gain[:, None], weight * (gain * light)[:, None, None]
         return replace(new, data=data, weight=weight)
 
     def coadd(self, band: str, fwhm_arcsec: float) -> tuple[Tensor, Tensor]:
@@ -1722,16 +1855,13 @@ class Around:
         own = 1 / (1 + v * sharp)
         scale = (v * own).sqrt()
         r = scale * blur.back(slope)
-        x, p, size = torch.zeros_like(r), r, (r * r).sum((-1, -2), keepdim=True)
-        goal = 1e-10 * size
-        for _ in range(self.iterations):
-            if bool((size <= goal).all()):
-                break
-            q = own * p + scale * blur.back(_times(curve, blur(scale * p)))
-            a = size / (p * q).sum((-1, -2), keepdim=True).clamp(min=1e-30)
-            x, r = x + a * p, r - a * q
-            new = (r * r).sum((-1, -2), keepdim=True)
-            p, size = r + new / size.clamp(min=1e-30) * p, new
+        goal = 1e-10 * (r * r).sum((-1, -2), keepdim=True)
+        x = _descend(
+            r,
+            lambda x: own * x + scale * blur.back(_times(curve, blur(scale * x))),
+            lambda _, size: size <= goal,
+            self.iterations,
+        )
         return scale * x, v, v * sharp / width
 
 
