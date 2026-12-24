@@ -6,7 +6,7 @@ type: software
 authors:
   - family-names: Fabbro
     given-names: Sébastien
-version: 0.7.0rc1
+version: 0.7.0
 license: MIT
 repository-code: "https://github.com/astroai/torchsky"
 url: "https://astroai.github.io/torchsky/"
