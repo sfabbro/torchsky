@@ -1234,14 +1234,21 @@ def flat(noise: float, photon: float, band: str = BAND, used: bool = True) -> Ex
     )
 
 
+def stating(exposures, error: float) -> list[Exposure]:
+    """The same exposures, with blurs that say how wrong they may be."""
+    return [replace(e, response=replace(e.response, error=error)) for e in exposures]
+
+
 def test_a_record_knows_what_the_noise_of_an_exposure_is_like():
-    """The weight in a cell, and what light adds; also of an exposure without a value."""
-    shallow, deep = flat(0.1, 0.02), flat(0.05, 0.01)
+    """The weight in a cell, what light adds, and the error of the blur; also of an
+    exposure without a value."""
+    shallow, deep = flat(0.1, 0.02), *stating([flat(0.05, 0.01)], 0.1)
     other = flat(0.2, 0.04, "F444W", used=False)
     record = gather([shallow, deep, other], GRID)
     assert record.count == (2, 0)
     # means weighted by the inverse variances, 100 and 400
-    want = torch.tensor([[0.2 * 25 + 0.8 * 100, 0.2 * 2 + 0.8 * 4], [6.25, 1.0]])
+    want = [[0.2 * 25 + 0.8 * 100, 0.2 * 2 + 0.8 * 4, 0.8 * 0.1**2], [6.25, 1.0, 0.0]]
+    want = torch.tensor(want)
     assert torch.allclose(record.noise, want, rtol=1e-4)
     rest = gather([deep, other], GRID)
     first = gather([shallow], GRID)
@@ -1314,6 +1321,106 @@ def test_photon_noise_makes_no_sources_in_what_is_left_or_in_a_change():
         # it holds this noise already, so no sky adds it again
         again = left.measure(BAND, *at, sky=replace(truth, mean=0 * truth.mean))
         assert torch.allclose(again.error, fluxes.error)
+
+
+def test_the_error_of_a_flux_counts_the_error_of_the_blur():
+    """It is a share of the light of a bright source, and nothing for a faint one."""
+    x, y = torch.tensor([90.2, 230.7, 160.0]), torch.tensor([100.4, 220.0, 60.3])
+    f, share = torch.tensor([2.0e3, 1.0e3, 6.0]), 0.02
+    truth = blurred(ROUND, x, y, f)
+    at = GRID.wcs.pixel_to_world(x.double(), y.double())
+    exposures = observe(truth, ROUND, n=3)
+    sure = gather(exposures, GRID, sky=truth)
+    record = gather(stating(exposures, share), GRID, sky=truth)
+    before, after = (r.measure(BAND, *at) for r in (sure, record))
+    assert torch.equal(before.flux, after.flux)
+    more = (after.error**2 - before.error**2).sqrt() / (f * PITCH**2)
+    assert torch.allclose(more[:2], torch.full((2,), share).to(more), rtol=0.03)
+    assert float(after.error[2] / before.error[2]) < 1.15
+    diagonal = after.covariance.to_dense().diagonal()
+    assert torch.allclose(diagonal, after.error**2)
+
+    found, known = (r.detect(BAND, 5.0) for r in (record, sure))
+    assert torch.allclose(found["snr"].double(), after.flux / after.error, rtol=0.05)
+    for key in ("ra_deg", "dec_deg", "flux"):
+        assert torch.equal(found[key], known[key])
+
+    # it counts as soon as the light is known, and not before
+    blind = gather(stating(exposures, share), GRID)
+    plain = gather(exposures, GRID)
+    assert torch.equal(*(r.measure(BAND, *at).error for r in (blind, plain)))
+    left = blind.measure(BAND, *at, sky=truth)
+    assert torch.allclose(left.error, after.error, rtol=1e-2)
+
+
+@pytest.mark.parametrize("seed", [1, 2])
+def test_a_blur_that_says_how_wrong_it_is_makes_no_changes(seed):
+    """Two dates with one stated blur, and true ones that are 0.7% and 0.2% off it."""
+    late, early = gauss(4.62, 4.44, 0.3)[None], gauss(4.40, 4.58, -0.6)[None]
+    x, y, f = sources(40, seed=seed, low=2.3, dex=1.5)
+    # what appears is faint, and as far from the others as a place can be
+    gy, gx = torch.meshgrid(torch.arange(60, 260), torch.arange(60, 260), indexing="ij")
+    far = torch.hypot(gx[..., None] - x, gy[..., None] - y).amin(-1)
+    place = divmod(int(far.argmax()), 200)
+    u, v = place[1] + 60.0, place[0] + 60.0
+    now = blurred(late, [*x, u], [*y, v], [*f, 12.0])
+    new = observe(now, late, n=3, seed=2)
+    old = observe(blurred(early, x, y, f), early, n=3, seed=3)
+    told = Response(ROUND)
+    new, old = ([replace(e, response=told) for e in es] for es in (new, old))
+    sky = infer(gather(new + old, GRID), Positive(30))
+    sky = replace(sky, variance=(0.1 * sky.mean[:, 0]) ** 2 + 0.05**2)
+    sky = infer(gather(new + old, GRID, sky=sky), Around(sky))
+
+    def change(error: float) -> Record:
+        a, b = (gather(stating(es, error), GRID, sky=sky) for es in (new, old))
+        return a.change(b, sky)
+
+    blind, aware = change(0.0), change(0.01)
+    assert blind.misplaced is None
+    assert len(blind.detect(BAND, 5.0)["snr"]) > 20
+    found = aware.detect(BAND, 5.0)
+    assert len(found["snr"]) == 1
+    assert len(aware.detect(BAND, 5.0, negative=True)["snr"]) == 0
+    a, b = GRID.wcs.world_to_pixel(found["ra_deg"], found["dec_deg"])
+    assert math.hypot(float(a) - u, float(b) - v) < 1.0
+    # what is far from bright light loses little
+    at = GRID.wcs.pixel_to_world(torch.tensor([u]).double(), torch.tensor([v]).double())
+    errors = [float(c.measure(BAND, *at).error) for c in (blind, aware)]
+    assert errors[1] < 1.4 * errors[0]
+    # and the fluxes of the others agree within their errors
+    at = GRID.wcs.pixel_to_world(x.double(), y.double())
+    known = aware.measure(BAND, *at)
+    assert float((known.flux / known.error).abs().max()) < 4.0
+
+
+def test_the_errors_of_blurs_stay_with_a_record():
+    """When records are added or taken apart by filter."""
+    x, y, f = sources(20, low=2.0)
+    one = blurred(ROUND, x, y, f)
+    red = replace(one, bands=("F444W",))
+    maps, kernel = (m.repeat(2, 1, 1, 1) for m in (one.mean, one.kernel))
+    both = Sky(GRID, (BAND, "F444W"), maps, kernel=kernel)
+    blue = stating(observe(one, ROUND, n=2), 0.01)
+    exposures = [*blue, *observe(red, ROUND, n=2, band="F444W")]
+    left = gather(exposures, GRID, sky=both).residual(both)
+    alone = gather(blue, GRID, sky=one).residual(one)
+    assert float(left.misplaced[1].abs().max()) == 0.0
+    # exposures of one telescope have the error in common, so more of them do not help
+    for r in (left, left + left, left + alone, alone + alone):
+        assert torch.allclose(r.misplaced[0], alone.misplaced[0])
+
+    # an even sky looks the same through any blur
+    even = replace(one, mean=torch.full_like(one.mean, 1e3))
+    level = gather(blue, GRID, sky=even).residual(even).misplaced
+    assert float(level.max()) < 1e-6
+    # a record that was made before blurs could state an error
+    record = gather(blue, GRID, sky=one)
+    old = replace(record, noise=record.noise[:, :2])
+    assert old.residual(one).misplaced is None
+    for error in (-0.1, math.inf, math.nan):
+        with pytest.raises(ValueError, match="error of a blur"):
+            Response(ROUND, error=error)
 
 
 def test_a_record_knows_the_sky_that_it_was_gathered_about():
