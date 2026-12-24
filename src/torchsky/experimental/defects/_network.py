@@ -11,6 +11,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from ...device import _to
+
 #: Log odds are kept in one byte per pixel, in steps of one over this number.
 STEPS = 16
 
@@ -108,7 +110,7 @@ class DefectNetwork(nn.Module):
         network = cls(slope, offset)
         network.load_state_dict(weights)
         network.requires_grad_(False)
-        network.to(place, short(place) if dtype is None else dtype)
+        network = _to(network, place, short(place) if dtype is None else dtype)
         return network.to(memory_format=torch.channels_last)
 
     def forward(
