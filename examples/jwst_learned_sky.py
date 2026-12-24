@@ -30,6 +30,7 @@ STDPSF library of STScI (J. Anderson).
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from pathlib import Path
 import tempfile
 
@@ -65,11 +66,12 @@ STEPS = (40, 160, 640)  # of three fits that know only that the sky is not negat
 RAY = 8.0  # noises: what is further from every sky is a cosmic ray
 
 
-def open_exposure(band: str, k: int, blur: Response) -> Exposure:
+def open_exposure(band: str, k: int, blur: Response, device: str) -> Exposure:
     """One cutout: its values without the background, and the noise of a blank pixel."""
     path = str(fetch_cutout(f"smacs0723_{band.lower()}_cal_{k}"))
     data, error, read = (
-        torchfits.read(path, name).float() for name in ("SCI", "ERR", "VAR_RNOISE")
+        torchfits.read(path, name).float().to(device)
+        for name in ("SCI", "ERR", "VAR_RNOISE")
     )
     good = torch.isfinite(data) & torch.isfinite(error) & (read > 0)
     level = data[good].quantile(0.2)
@@ -104,7 +106,9 @@ def leftover(skies: dict[str, Sky], exposure: Exposure) -> dict[str, float]:
     return dict(zip(skies, all_[:, some].mean(1).tolist(), strict=True))
 
 
-def colours(maps: list[torch.Tensor], scale: list[torch.Tensor]) -> torch.Tensor:
+def colours(
+    maps: Sequence[torch.Tensor], scale: Sequence[torch.Tensor]
+) -> torch.Tensor:
     """Three filters as blue, green and red: one stretch for the total light, colours kept."""
     white = torch.stack([m.quantile(0.995) for m in scale])[:, None, None]
     x = (torch.stack(maps).nan_to_num() / white).clamp(min=0)
@@ -130,8 +134,8 @@ def main() -> None:
                     pixel_integrated=True,
                 )
             )
-            given += [open_exposure(band, k, blur) for k in GIVEN]
-            kept.append(open_exposure(band, KEPT, blur))
+            given += [open_exposure(band, k, blur, args.device) for k in GIVEN]
+            kept.append(open_exposure(band, KEPT, blur, args.device))
 
     target = Target(
         {
@@ -167,8 +171,8 @@ def main() -> None:
     out = args.out or Path(tempfile.mkdtemp(prefix="torchsky-jwst-learned-"))
     out.mkdir(parents=True, exist_ok=True)
     one = gather([given[i * len(GIVEN)] for i in range(len(FILTERS))], target)
-    first = [one.coadd(b, 0.06)[0] for b in FILTERS]
-    final, error = (list(m) for m in zip(*(sky.image(b) for b in FILTERS), strict=True))
+    first = [one.coadd(b, 0.06)[0].cpu() for b in FILTERS]
+    final, error = zip(*((m.cpu() for m in sky.image(b)) for b in FILTERS), strict=True)
     fig, axes = plt.subplots(1, 3, figsize=(12, 4.3), constrained_layout=True)
     titles = (
         "One exposure per filter",

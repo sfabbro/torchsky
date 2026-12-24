@@ -1568,6 +1568,21 @@ def test_whiten_takes_out_what_exposures_share(told):
     assert stated < 0.75 * scatter(shared(plain), truth)[1]
 
 
+def test_whiten_knows_that_a_sky_follows_the_noise_of_its_own_exposures():
+    """What a sky leaves in the exposures that it was fitted to scatters less than their
+    noise, 13% in variance here, and less than their noise and the sky's variance together."""
+    exposures = observe(blurred(ROUND, *sources(**FAINT)), ROUND, n=3, **APART)
+    sky = infer(gather(exposures, GRID), Positive(30))
+    sky = replace(sky, variance=(0.1 * sky.mean[:, 0]) ** 2 + 0.05**2)
+    sky = infer(gather(exposures, GRID, sky=sky), Around(sky))
+    fixed, _ = whiten(exposures, sky)
+    more = [
+        float((f.variance / e.variance)[e.keep & f.keep].median())
+        for f, e in zip(fixed, exposures, strict=True)
+    ]
+    assert sum(more) / len(more) == pytest.approx(1, abs=0.05)
+
+
 @pytest.mark.parametrize("places", [1, 2])
 def test_exposures_at_one_place_state_the_noise_of_their_sum(places):
     """What they share cannot be told from light. It stays in, and counts once in their

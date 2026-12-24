@@ -2170,7 +2170,8 @@ def whiten(
 
     Args:
         exposures: any number, of one or several bands. All are kept in memory.
-        sky: what they see, from :func:`infer`.
+        sky: what they see, from :func:`infer` on these exposures. Its variance tells how
+            far it follows their noise.
         clip: values further from the sky than this many standard deviations, such as
             cosmic rays, tell nothing about the pattern.
         wide: only what differs from the mean over so many rows and columns, an odd
@@ -2192,40 +2193,56 @@ def whiten(
     if len({tuple(e.data.shape) for e in exposures}) > 1:
         raise ValueError("whiten needs exposures whose arrays have one shape")
     with torch.no_grad():
-        rows = [_remainder(e, *_shown(sky, e), clip, wide) for e in exposures]
+        rows = []
+        for e in exposures:
+            shown, noise, followed = _shown(sky, e)
+            rows.append(_remainder(e, shown, noise, clip, wide, followed))
         return _parted(exposures, rows, list(_apart(exposures, sky.target)))
 
 
-def _shown(sky: Sky, e: Exposure) -> tuple[Tensor, Tensor]:
-    """The light that ``sky`` shows in the pixels of an exposure, and the variance of what is
-    left there without it: zero where a value does not count."""
+def _shown(sky: Sky, e: Exposure) -> tuple[Tensor, Tensor, Tensor]:
+    """The light that ``sky`` shows in the pixels of an exposure, the variance of a value
+    about it, zero where a value does not count, and the part of it that is the sky's."""
     maps = _maps(sky, sky.target, e.band, _kernel(e, sky.target))
     knots = _with_variance(_knots(maps), sky, e.band)
-    shown, noise = torch.zeros_like(e.data), torch.zeros_like(e.data)
+    shown, noise, own = (torch.zeros_like(e.data) for _ in range(3))
     photon = torch.as_tensor(e.photon, device=e.data.device).expand(e.data.shape)
     for p in _pieces(e, sky.target, e.keep):
         taps = _taps(p.x, p.y, sky.target.shape[1], _spline, knots)
         read, q = _read(knots, taps), len(maps)
         read = _to(read, e.data.device, e.data.dtype)
-        light = (read[:q] * p.c).sum(0)
-        more = read[q:].sum(0) + photon[p.v, p.u] * light.clamp(min=0)
+        light, own[p.v, p.u] = (read[:q] * p.c).sum(0), read[q:].sum(0)
+        more = own[p.v, p.u] + photon[p.v, p.u] * light.clamp(min=0)
         shown[p.v, p.u] = light
         noise[p.v, p.u] = e.variance[p.v, p.u] + more
-    return shown, noise
+    return shown, noise, own
 
 
 def _remainder(
-    e: Exposure, shown: Tensor, noise: Tensor, clip: float, wide: int
+    e: Exposure,
+    shown: Tensor,
+    noise: Tensor,
+    clip: float,
+    wide: int,
+    followed: Tensor | None = None,
 ) -> _Remainder:
     """An exposure without the light ``shown`` and without the mean over ``wide`` pixels of
-    what is left. Values that ``noise`` leaves out or ``clip`` calls outliers do not count."""
+    what is left. Values that ``noise`` leaves out or ``clip`` calls outliers do not count.
+    ``followed`` is the part of ``noise`` that comes from the sky, if this sky was fitted to
+    the same values."""
     there = noise > 0
     if not bool(there.any()):
         raise ValueError(f"an exposure of {e.band} has no values on the sky's target")
     left = torch.where(there, e.data - shown, 0.0)
     # The scatter comes from the half with the least light, where the sky is known best.
     more = noise[there] / e.variance[there]
-    z = (left[there] / noise[there].sqrt())[more <= more.median()]
+    quiet = there.clone()
+    quiet[there] = more <= more.median()
+    # The best sky follows the values it was fitted to: the scatter about it is smaller than
+    # their noise by the variance of this sky, not larger.
+    seen = noise if followed is None else noise - 2 * followed
+    quiet &= seen > 0
+    z = left[quiet] / seen[quiet].sqrt()
     scale = float((1.4826 * (z - z.median()).abs().median()) ** 2)
     if not scale > 0:
         raise ValueError(f"the sky leaves no noise in an exposure of {e.band}")

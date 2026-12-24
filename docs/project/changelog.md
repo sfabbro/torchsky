@@ -33,6 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Record.change` (experimental) solves for what the sky misses in both records. An error
   of this sky passed for a change beside every source above about 1,000 times the noise, up
   to 250 sigma, and a true change through another blur came out 6% too faint.
+- `whiten` (experimental) allows for the noise that a sky follows in the exposures that it
+  was fitted to. The variances it stated were 8 to 28% too small for two or three
+  exposures, and are within 5% now.
 
 ## [0.7.0rc1] - Unreleased
 

@@ -335,6 +335,17 @@ made-up fields with sources up to 3,000 times the noise and two blurs, one false
 above six sigma was left about the sky of `Around`, and about ten in each field about the
 cruder sky of `Positive` alone.
 
+For the fluxes of known sources on both dates, measure each date about this sky. The
+shape of a galaxy then does not matter, because the flux is what a date shows beyond it.
+
+```python
+# fragment: `early`, `late` and `sky` as above; `ra` and `dec` are positions of sources
+import torch
+
+then, now = (r.measure("F277W", ra, dec, sky=sky) for r in (early, late))
+sigmas = (now.flux - then.flux) / torch.hypot(now.error, then.error)
+```
+
 A wrong blur or pointing still passes for a change beside a bright source. Public blur
 tables are wrong by a percent or more, so look twice at what is found within a few blurs of
 a source above 100 times the noise. [Two dates of Euclid](#tests-on-real-exposures) show how
