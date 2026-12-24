@@ -11,12 +11,13 @@ detector, with another blur, and another roll angle, and their pointings differ 
 what each date of 2025 has beyond the common sky of that date and of 2023. No image is
 subtracted from another, and no blur is matched to another.
 
-``detect`` finds up to seven changes on a date. All but one lie around a bright galaxy, where
-the tables of the blur are not exact enough, and none of these is there on all three dates.
-The other one is, within 0.01 arcsec of the same place. ``measure`` tells its flux on every
-date. It stands 1.3 arcsec from the middle of that galaxy. Euclid saw it in January 2025, but
-not yet in August 2024 (``campaigns/sky_record/many_fields`` of torchsky-harness), so a
-supernova is by far the likeliest explanation.
+``detect`` finds one new source above seven times the noise on each of these dates, always
+within 0.01 arcsec of the same place. It stands 1.3 arcsec from the middle of a bright
+galaxy. The tables of the blur are not exact, and what they get wrong of the light of this
+galaxy looks like more sources around it. But each blur states its error, and ``detect``
+counts it. ``measure`` tells the flux of the source on every date. Euclid saw it in January
+2025, but not yet in August 2024 (``campaigns/sky_record/many_fields`` of torchsky-harness),
+so a supernova is by far the likeliest explanation.
 
 The cutouts come from MAST by HTTP range reads (``examples/_mast_cutout.py``): about 60 MB
 are transferred once and 4.5 MB are cached. The blur of each detector is a public table of
@@ -43,7 +44,6 @@ import torch
 from _mast_cutout import SUPERNOVA, SUPERNOVA_VISITS, fetch_blurs, fetch_cutout
 from _sample_data import skip_if_unavailable
 
-from torchsky.catalogs import crossmatch
 from torchsky.experimental.learned import Learned
 from torchsky.experimental.record import calibrate, gather, infer
 from torchsky.experimental.telescopes import open_exposures
@@ -52,7 +52,6 @@ from torchsky.map import Target
 BAND, EACH = "F200W", 3  # exposures of a visit
 CELL, SIZE = 0.02, 161  # arcsec; cells along a side
 NJY = 23504.43  # of one MJy/sr over one square arcsecond
-SAME = 0.03  # arcsec: two dates show one source if they place it so close
 
 
 def main() -> None:
@@ -98,23 +97,16 @@ def main() -> None:
         for k in range(0, len(exposures), EACH)
     )
     changes = [after.change(before, sky) for after in later]
-    found = [c.detect(BAND, 5) for c in changes]
-    places = [(f["ra_deg"], f["dec_deg"]) for f in found]
-    everywhere = torch.ones(len(places[0][0]), dtype=torch.bool)
-    for other in places[1:]:
-        near = crossmatch(places[0], other, SAME, find="all").left_index.cpu()
-        everywhere &= torch.isin(torch.arange(len(everywhere)), near)
-    ra, dec = (p[everywhere.to(p.device)] for p in places[0])
-    assert len(ra) == 1, "one source is new on every date"
-    months = list(SUPERNOVA_VISITS)
-    counts = ", ".join(
-        f"{len(f['snr'])} in {m}" for m, f in zip(months[1:], found, strict=True)
-    )
-    print(f"changes above five times the noise: {counts}; one of them on every date,")
+    found = [c.detect(BAND, 7) for c in changes]
+    assert all(len(f["snr"]) == 1 for f in found), "one source is new on every date"
+    ra, dec = found[0]["ra_deg"], found[0]["dec_deg"]
+    ratios = ", ".join(f"{float(f['snr']):.0f}" for f in found)
+    print(f"one change on every date, at {ratios} times the noise,")
     print(f"at RA {float(ra):.6f}, Dec {float(dec):.6f}:")
 
     days, fluxes, errors = [], [], []
-    for k, (month, record) in enumerate(zip(months, [before, *changes], strict=True)):
+    records = zip(SUPERNOVA_VISITS, [before, *changes], strict=True)
+    for k, (month, record) in enumerate(records):
         got = record.measure(BAND, ra, dec)
         fluxes.append(float(got.flux) * NJY)
         errors.append(float(got.error) * NJY)

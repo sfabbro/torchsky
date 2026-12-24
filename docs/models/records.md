@@ -159,8 +159,15 @@ record = gather(exposures, target)
   `gather((e for f in files for e in open_exposures(f, "blurs", target=target)), target)`.
 - **Shapes, or exposures from different places of a detector:** with `modes=3` the blur of
   JWST and Hubble [changes over the detector](#a-blur-that-changes-over-the-detector).
+- **The error of the blur:** each blur [states how much of a source it gets
+  wrong](#state-the-error-of-a-blur), as measured on real exposures.
+- **Marks of cosmic rays:** the files of Hubble and Euclid mark them, and with them the
+  middle of many a bright star, which is as sharp. Marked values are left out until
+  [`calibrate`](#fix-pointing-gain-and-background) finds that the sky explains them.
 - **A blur of your own:** give a `Response` in place of the folder, for example one
-  [measured from the stars](measure-psf.md).
+  [measured from the stars](measure-psf.md). Do this for bright stars in Euclid's visible
+  camera, and plan cells of 0.06 arcseconds. Its public table has one value per pixel, and
+  puts 5% too much of a star's light within 0.3 arcseconds.
 
 For any other instrument make the `Exposure` yourself, from tensors and a header. Its
 variance is that of a pixel without a source, and `photon` is what each unit of light adds
@@ -213,8 +220,9 @@ stars = record.measure("F277W", ra, dec, sky=model)
 print(stars.flux, stars.error)  # an infinite error: the data cannot tell this source apart
 ```
 
-The errors count the photon noise of the light that the record knows. Gather it about a sky
-that has your sources, `gather(exposures, target, sky=sky)`, so that their own light counts.
+The errors count the photon noise of the light that the record knows, and what [a wrong
+blur](#state-the-error-of-a-blur) moves of it. Gather the record about a sky that has your
+sources, `gather(exposures, target, sky=sky)`, so that their own light counts.
 
 ### Fix Pointing, Gain and Background
 
@@ -234,6 +242,18 @@ Say what you know before: `pointing_error`, `gain_error` and `background_error` 
 standard deviations of what the header states, and zero keeps it. Many surveys have
 already placed their exposures by the stars. Euclid's are right to about 0.01 arcseconds,
 so there `pointing_error=0.01` with `reach_arcsec=0` is a good choice.
+
+With `reject=5` a value further than five standard deviations from the corrected sky is left
+out, such as one that a cosmic ray hit. An exposure can also carry values in doubt, in
+`Exposure.doubt`, where an archive only suspects a cosmic ray. A cosmic ray adds light, and
+to values side by side. So those that touch come back together, unless one of them is five
+standard deviations brighter than the sky. What stays in doubt is judged again when you call
+`calibrate` with a better sky.
+
+Stars move. A bright one that moved between two dates would take the pointing of its
+exposures with it, and everything else there would seem to have moved the other way. Say
+with `motion_error=0.01` that single stars may have moved by about 0.01 arcseconds. The
+pointing then follows what most sources say.
 
 ### Take Out Noise That Stays on the Detector
 
@@ -352,10 +372,10 @@ then, now = (r.measure("F277W", ra, dec, sky=sky) for r in (early, late))
 sigmas = (now.flux - then.flux) / torch.hypot(now.error, then.error)
 ```
 
-A wrong blur or pointing still passes for a change beside a bright source. Public blur
-tables are wrong by a percent or more, so look twice at what is found within a few blurs of
-a source above 100 times the noise. [Two dates of Euclid](#tests-on-real-exposures) show how
-well the errors hold.
+Beside a bright source, a wrong blur or pointing passes for a change. So run
+[`calibrate`](#fix-pointing-gain-and-background) first, and
+[state the error of the blur](#state-the-error-of-a-blur), as `open_exposures` does.
+[Two dates of Euclid](#tests-on-real-exposures) show how well the errors hold then.
 
 ### A Blur That Changes Over the Detector
 
@@ -397,6 +417,134 @@ sky = infer(gather([*old, *blurs], target), Positive())
 new, table = calibrate(new, sky)
 ```
 
+### Measure How Stars Move
+
+[`Record.motion`](../reference/experimental-record.md#torchsky.experimental.record.Record.motion)
+says how far a source lies from where a sky has it, and how much brighter it is. Take one
+sky for all dates, and one record for each. The difference between two dates is the motion,
+whatever the sky has wrong.
+
+<!-- docs: run -->
+```python
+import torch
+
+from torchsky.experimental.record import Exposure, Positive, Response, gather, infer
+from torchsky.experimental.render import PSFModes
+from torchsky.map import plan
+from torchsky.wcs import WCS
+
+PIXEL = 0.1  # arcsec
+header = {
+    "NAXIS": 2, "NAXIS1": 64, "NAXIS2": 64,
+    "CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN", "CRVAL1": 53.1, "CRVAL2": -27.8,
+    "CRPIX1": 32.5, "CRPIX2": 32.5, "CD1_1": -PIXEL / 3600, "CD1_2": 0.0, "CD2_1": 0.0,
+    "CD2_2": PIXEL / 3600,
+}
+blur = Response(PSFModes.gaussian(0.9, oversample=4))
+edges = torch.arange(65) - 0.5
+
+
+def expose(east, seed):
+    """A star of 2,000 units, this many arcsec east of its place, between dithered pixels."""
+    r = torch.Generator().manual_seed(seed)
+    dither = torch.rand(2, generator=r) - 0.5
+    x, y = 31.5 + dither[0] - east / PIXEL, 31.5 + dither[1]
+    column, row = (torch.special.ndtr((edges - p) / 0.9).diff() for p in (x, y))
+    data = 2_000 * row[:, None] * column + torch.randn(64, 64, generator=r)
+    place = header | {"CRPIX1": 32.5 + float(dither[0]), "CRPIX2": 32.5 + float(dither[1])}
+    return Exposure(data, torch.ones(64, 64), place, blur, "VIS")
+
+
+before = [expose(0.0, seed) for seed in range(6)]
+after = [expose(0.005, seed) for seed in range(6, 12)]
+target = plan(before + after, pixel_scale_arcsec=0.05)
+sky = infer(gather(before + after, target), Positive(320))
+
+ra, dec = WCS(header).pixel_to_world(torch.tensor([31.5]), torch.tensor([31.5]))
+old, new = (
+    gather(date, target, sky=sky).motion("VIS", ra, dec, sky) for date in (before, after)
+)
+moved = float(new.east_arcsec - old.east_arcsec)
+error = float((new.covariance + old.covariance)[0, 0, 0].sqrt())
+assert error < 0.0005  # arcsec, a two-hundredth of a pixel
+assert abs(moved - 0.005) < 4 * error
+```
+
+For more than two dates, fit a line and the parallax to the shifts of all of them. The
+exposures need the same pointing to that accuracy, so
+[calibrate them](#fix-pointing-gain-and-background) against the same sky, with a
+`motion_error`.
+
+### State the Error of a Blur
+
+No blur is exact. Beside a bright source, the light that it gets wrong can stand far above
+the noise. `error` says how much that may be, as a share of the flux of a point source.
+`measure`, `detect` and `change` then count it.
+
+Here a star is seen on two dates, and on the second one the blur is 2% wider than its table
+says:
+
+<!-- docs: run -->
+```python
+import torch
+
+from torchsky.experimental.record import Exposure, Positive, Response, gather, infer
+from torchsky.experimental.render import PSFModes
+from torchsky.map import plan
+
+header = {
+    "NAXIS": 2, "NAXIS1": 128, "NAXIS2": 128,
+    "CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN",
+    "CRPIX1": 64.5, "CRPIX2": 64.5, "CRVAL1": 150.0, "CRVAL2": 2.0,
+    "CD1_1": -0.06 / 3600, "CD1_2": 0.0, "CD2_1": 0.0, "CD2_2": 0.06 / 3600,
+}
+edges = torch.arange(129) - 64.0
+
+
+def expose(width, error, seed):
+    """A star of 10,000 units, whose true blur has this width in pixels. The table says 1."""
+    part = torch.special.ndtr(edges / width).diff()
+    noise = torch.randn(128, 128, generator=torch.Generator().manual_seed(seed))
+    blur = Response(PSFModes.gaussian(1.0, oversample=4), error=error)
+    data = 10_000 * part[:, None] * part + noise
+    return Exposure(data, torch.ones(128, 128), header, blur, "F277W")
+
+
+def false_changes(error):
+    dates = expose(1.00, error, 0), expose(1.02, error, 1)
+    target = plan(dates, pixel_scale_arcsec=0.03)
+    sky = infer(gather(dates, target), Positive())
+    before, after = (gather([d], target, sky=sky) for d in dates)
+    change = after.change(before, sky)
+    return change.detect("F277W", snr=5, negative=True)["snr"].tolist()
+
+
+assert max(false_changes(error=0.0)) > 30  # times the noise, though the star is the same
+assert false_changes(error=0.01) == []
+```
+
+The error counts once a record knows the light, so gather about a sky. It is largest on the
+source and falls with the distance \(r\) from it, as \(r^{-1.5}\). A source \(w\) times as wide
+as the blur has less of it, by \(w^{-2.5}\). Real blurs follow this law, over all the
+telescopes below.
+
+Sources that did not change between two dates tell how large the error is. `open_exposures`
+states these numbers:
+
+| Blur | Share of a source that one date gets wrong | Pairs of dates |
+|---|---|---|
+| JWST NIRCam | 1.9% | 107 |
+| JWST NIRCam, a filter without a table of its own | 4.0% | 31 |
+| Hubble ACS | 2.3% | 29 |
+| Hubble WFC3 UVIS | 2.5% | 8 |
+| Hubble WFC3 IR | 1.3% | 49 |
+| Euclid VIS | 1.1% | 100 |
+| Euclid NISP | 0.8% | 300 |
+| WISE | 0.5% | 88 |
+
+The exposures of one record count as sharing their error, because they often share their
+blur. Those of the two dates in `change` do not. The variance of a `Sky` leaves it out.
+
 ## Accuracy
 
 | Step | Error | What to do |
@@ -429,13 +577,15 @@ scatter of the difference over its stated error, where 1 is right.
 
 | Filter | Sources of 3 to 10 times the noise | 10 to 30 | 30 to 100 | 100 to 300 |
 |---|---|---|---|---|
-| VIS | 1.03 | 1.06 | 1.31 | 3.47 |
-| Y | 1.04 | 1.06 | 1.15 | 2.52 |
-| J | 1.05 | 1.08 | 1.18 | 2.08 |
-| H | 1.09 | 1.10 | 1.16 | 1.38 |
+| VIS | 1.02 | 1.05 | 1.22 | 2.13 |
+| Y | 1.02 | 1.03 | 0.97 | 1.32 |
+| J | 1.03 | 1.05 | 1.02 | 1.14 |
+| H | 1.06 | 1.06 | 0.97 | 0.81 |
 
-Above 100 times the noise the blur decides. Its public tables are wrong by 1 to 3%
-of the light of a source here, which no error states.
+The error of the blur counts here, with 0.9% of the light of a source on each date in VIS and
+1.1 to 1.5% in the others. Without it the last column would be 3.47, 2.52, 2.08 and 1.38. In
+VIS some sources did change: stars [moved](#measure-how-stars-move) by up to 25
+milliarcseconds, and active nuclei became brighter or fainter.
 
 ## Pitfalls
 

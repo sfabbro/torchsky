@@ -10,6 +10,7 @@ import gzip
 import io
 import math
 import tarfile
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import NamedTuple
@@ -80,6 +81,7 @@ class Made(NamedTuple):
     ahead: float  # columns by which its distortion moves a position
     lost: list[tuple[int, int]]  # values of the first detector that do not count
     time: float
+    doubt: Sequence[tuple[int, int]] = ()  # those that may be hit by a cosmic ray
 
 
 def scene(level: float, share: float, read: float, seed: int = 1) -> torch.Tensor:
@@ -132,8 +134,9 @@ def acs(folder: Path, time: float = 59000.25) -> Made:
             about |= {"CPDIS1": "LOOKUP", "DP1": "EXTVER: 1.0"}
         name = {"EXTVER": chip}
         error = (data.clamp(min=0) + read).sqrt()
-        # warm, bad, and bad where the archive saw a cosmic ray
-        marked = flags((3, 5, 64), (4, 6, 4), (7, 8, 4096 + 4))
+        # warm, bad, bad where the archive saw a cosmic ray, and two with only that
+        marked = flags((3, 5, 64), (4, 6, 4), (7, 8, 4096 + 4), (9, 12, 4096))
+        marked[72, 64] = 8192
         images += [
             (data, frame | about | name | {"EXTNAME": "SCI"}),
             (error, name | {"EXTNAME": "ERR"}),
@@ -158,6 +161,7 @@ def acs(folder: Path, time: float = 59000.25) -> Made:
         0.5,
         [(4, 6), (7, 8)],
         time,
+        [(9, 12), (72, 64)],
     )
 
 
@@ -173,8 +177,10 @@ def euclid(folder: Path, visible: bool) -> Made:
         data = scene(level, share, blank - share * level, k)
         noise = (blank + share * (data - level)).clamp(min=1.0).sqrt()
         about = {"FLXSCALE": 1e-3, "GAIN": 4.0} if visible else {"ZPAB": 30.0}
-        # hit by a cosmic ray, bad, and a flag that spoils nothing
-        marked = flags((50, 60, 1 | 16), (80, 90, 1 | 2), (120, 20, 64))
+        # hit by a cosmic ray, on an object too, bad, saturated and hit, and a flag that
+        # spoils nothing
+        marked = flags((50, 60, 1 | 16), (70, 20, 1 | 16 | 1 << 24), (80, 90, 1 | 2))
+        marked += flags((30, 40, 1 | 8 | 16), (120, 20, 64))
         frame = header(pixel, DEC + k / 60)
         kind = "FLG" if visible else "DQ"
         images += [
@@ -186,9 +192,13 @@ def euclid(folder: Path, visible: bool) -> Made:
     name = "EUC_VIS_SWL-DET-1" if visible else "EUC_NIR_W-CAL-IMAGE_H-1"
     path = write(folder / f"{name}.fits", (torch.zeros(1), top), *images)
     jansky = 1e-9 if visible else 3631 * 10 ** (-0.4 * 30.0)
-    lost = [(50, 60), (80, 90)]
+    lost, doubt = [(80, 90), (30, 40)], [(50, 60), (70, 20)]
     if visible:  # the pixels beside a cosmic ray hold a part of its charge
-        lost += [(50 + i, 60 + j) for i in (-1, 0, 1) for j in (-1, 0, 1) if i or j]
+        beside = [(i, j) for i in (-1, 0, 1) for j in (-1, 0, 1)]
+        doubt = [(v + i, u + j) for v, u in (*doubt, lost[1]) for i, j in beside]
+        doubt.remove(lost[1])
+    else:
+        lost, doubt = lost + doubt, []
     return Made(
         [path],
         "Euclid VIS" if visible else "Euclid H",
@@ -200,6 +210,7 @@ def euclid(folder: Path, visible: bool) -> Made:
         0.0,
         lost,
         60530.25,
+        doubt,
     )
 
 
@@ -254,8 +265,8 @@ def test_the_exposures_of_every_camera_mean_the_same(make, tmp_path):
     for e, seen in zip(exposures, made.seen, strict=True):
         blank = e.keep.clone()
         blank[SQUARE] = False
-        # light above the background, which is one number
-        level = (seen * made.unit - e.data)[e.keep]
+        # light above the background, which is one number, also where a value is in doubt
+        level = (seen * made.unit - e.data)[replace(e, doubt=None).keep]
         assert float(level.max() - level.min()) < 1e-3 * noise
         assert abs(float(e.data[blank].mean())) < 0.15 * noise
         # the noise of a pixel without a source, also where there is one
@@ -265,7 +276,10 @@ def test_the_exposures_of_every_camera_mean_the_same(make, tmp_path):
         assert e.photon == pytest.approx(made.share * made.unit, rel=1e-3)
         assert e.time_mjd == made.time
     e = exposures[0]
-    assert sorted((~e.keep).nonzero().tolist()) == sorted(map(list, made.lost))
+    usable = replace(e, doubt=None).keep
+    assert sorted((~usable).nonzero().tolist()) == sorted(map(list, made.lost))
+    doubt = (usable & ~e.keep).nonzero().tolist()
+    assert sorted(doubt) == sorted(map(list, made.doubt))
     x, y = torch.tensor([3.0, 150.0], dtype=F64), torch.tensor([20.0, 99.0], dtype=F64)
     mine = e.wcs.pixel_to_world(x, y)
     truth = WCS(made.frame).pixel_to_world(x + made.ahead, y)
@@ -295,6 +309,8 @@ def test_only_the_part_of_a_detector_that_shows_the_target_is_kept(tmp_path):
     assert rows < SHAPE[0] and columns < SHAPE[1]
     # both take the shape of the pixels in the middle of the same one
     corner = (cut.data[0, 0] == second.data).nonzero()[0].tolist()
+    doubt = second.doubt[corner[0] :, corner[1] :][:rows, :columns]
+    assert torch.equal(cut.doubt, doubt) and bool(doubt.any())
     middle = (columns - 1) / 2 + corner[1], (rows - 1) / 2 + corner[0]
     second = replace(second, response=replace(blur, at=middle))
     whole, part = gather([second], target), gather([cut], target)
@@ -403,6 +419,7 @@ def test_a_filter_without_a_table_takes_those_of_its_neighbours(tmp_path):
     truth = bell(FILTERS["F405N"][0] / 1.8, half=40)
     assert isinstance(e.response.psf, PSFModes)
     assert width(e.response.psf.modes[0]) == pytest.approx(width(truth), rel=0.01)
+    assert e.response.error == 0.040
     # a new table in the place of an old one counts
     assert open_exposures(path, folder)[0].response is e.response
     for name in names:
@@ -421,6 +438,7 @@ def test_the_blur_of_a_chip_is_that_of_its_place_and_time(time, name, tmp_path):
     first, second = open_exposures(files, tmp_path, modes=2)
     at = torch.tensor([5.0]), torch.tensor([0.0])
     low, high = (e.response.weights(*at)[0, 1] for e in (first, second))
+    assert first.response.error == second.response.error == 0.023
     # the middle between both places is where the second chip begins
     assert float(low.abs()) == pytest.approx(1, rel=1e-3)
     assert float(high) == pytest.approx(0, abs=1e-3)

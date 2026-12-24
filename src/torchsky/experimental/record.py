@@ -90,6 +90,7 @@ __all__ = [
     "Around",
     "Exposure",
     "Fluxes",
+    "Motions",
     "Positive",
     "Record",
     "Response",
@@ -162,6 +163,17 @@ def _knots(maps: Tensor) -> Tensor:
     out = torch.fft.irfft2(torch.fft.rfft2(wide, s=size) / (y * x), s=size)
     h, w = maps.shape[-2:]
     return out[:, _ROOM : _ROOM + h, _ROOM : _ROOM + w]
+
+
+def _slope(knots: Tensor, axis: int) -> Tensor:
+    """Slope at every cell along ``axis`` of the splines with the coefficients ``knots``."""
+    size = knots.shape[axis]
+    at = torch.arange(size, device=knots.device)
+
+    def beside(step: int) -> Tensor:
+        return knots.index_select(axis, (at + step).clamp(0, size - 1))
+
+    return (10 * (beside(1) - beside(-1)) + beside(2) - beside(-2)) / 24
 
 
 def _cubic(t: Tensor) -> Tensor:
@@ -837,6 +849,9 @@ class Exposure:
         photon: the variance that one unit of light adds to a value, a number or
             ``(H, W)``. It counts wherever a sky says how much light there is, never the
             values themselves, which would bias faint fluxes low.
+        doubt: ``(H, W)`` Boolean, ``True`` for values that a cosmic ray may have hit, as
+            far as an archive can tell. They are not used until :func:`calibrate` finds
+            that they hold no more light than a sky does.
     """
 
     data: Tensor
@@ -847,11 +862,12 @@ class Exposure:
     mask: Tensor | None = None
     time_mjd: float | None = None
     photon: Tensor | float = 0.0
+    doubt: Tensor | None = None
 
     def __post_init__(self) -> None:
         if self.data.ndim != 2 or not self.data.is_floating_point():
             raise ValueError("data must be a floating-point tensor of shape (H, W)")
-        maps = {"variance": self.variance, "mask": self.mask}
+        maps = {"variance": self.variance, "mask": self.mask, "doubt": self.doubt}
         if isinstance(self.photon, Tensor) and self.photon.ndim:
             maps["photon"] = self.photon
         for name, value in maps.items():
@@ -861,10 +877,17 @@ class Exposure:
             raise ValueError("photon must be zero or more")
         if self.mask is not None and self.mask.dtype != torch.bool:
             raise TypeError("mask must be Boolean, True for the values to use")
+        if self.doubt is not None and self.doubt.dtype != torch.bool:
+            raise TypeError("doubt must be Boolean, True for values that may be hit")
 
     @property
     def keep(self) -> Tensor:
         """``(H, W)`` Boolean, ``True`` for the values that are used."""
+        return self._usable if self.doubt is None else self._usable & ~self.doubt
+
+    @property
+    def _usable(self) -> Tensor:
+        """``(H, W)`` Boolean, ``True`` for the values to use and for those in doubt."""
         ok = torch.isfinite(self.data) & torch.isfinite(self.variance)
         ok = ok & (self.variance > 0)
         return ok if self.mask is None else ok & self.mask
@@ -1048,7 +1071,8 @@ class Fluxes:
         flux: ``(N,)`` in the data's unit times arcsec^2.
         error: ``(N,)`` standard deviation, with the other sources and the background
             free. Infinite for a source that the data say nothing about, or cannot tell
-            from another.
+            from another. Its flux then means nothing by itself, but the sum over sources
+            that cannot be told apart does.
         covariance: sparse ``(N, N)``, with every pair that was solved together.
         ra_deg: ``(N,)`` positions.
         dec_deg: ``(N,)`` positions.
@@ -1059,6 +1083,33 @@ class Fluxes:
     covariance: Tensor
     ra_deg: Tensor
     dec_deg: Tensor
+
+
+@dataclass(frozen=True, eq=False)
+class Motions:
+    """How far sources lie from where a sky has them, and how much brighter they are.
+
+    Args:
+        east_arcsec: ``(N,)`` shift to the east.
+        north_arcsec: ``(N,)`` shift to the north.
+        brighter: ``(N,)`` change of the light, as a share of it.
+        covariance: ``(N, 3, 3)`` of these three, in this order. Infinite for a source of
+            which the data cannot tell a shift.
+        ra_deg: ``(N,)`` positions.
+        dec_deg: ``(N,)`` positions.
+    """
+
+    east_arcsec: Tensor
+    north_arcsec: Tensor
+    brighter: Tensor
+    covariance: Tensor
+    ra_deg: Tensor
+    dec_deg: Tensor
+
+    @property
+    def error(self) -> Tensor:
+        """Standard deviations ``(N, 3)`` of the three."""
+        return self.covariance.diagonal(dim1=-2, dim2=-1).sqrt()
 
 
 def _index(bands: Sequence[str], band: str) -> int:
@@ -1437,6 +1488,174 @@ class Record:
             pairs, values * pitch**4, (n, n), check_invariants=False
         )
         return Fluxes(flux * pitch**2, error * pitch**2, covariance, ra_deg, dec_deg)
+
+    def motion(
+        self,
+        band: str,
+        ra_deg: Tensor,
+        dec_deg: Tensor,
+        sky: Sky,
+        *,
+        background: bool = True,
+        radius_arcsec: float | None = None,
+    ) -> Motions:
+        """How far sources lie from where ``sky`` has them, and how much brighter they are.
+
+        The records of two dates about one sky give the motion between them: subtract the
+        shifts and add the covariances. What the sky has wrong then cancels. The light of
+        the sky within a radius of a position moves as one, so nothing is assumed of its
+        shape. Give a close neighbour that stays a position of its own: every cell belongs
+        to the nearest one.
+
+        The errors count the photon noise of the light. Those of the blurs count too, as if
+        a blur moved light sideways as easily as in or out.
+
+        Args:
+            band: the filter.
+            ra_deg: ``(N,)`` positions in the frame of the target.
+            dec_deg: ``(N,)`` positions.
+            sky: one sky for all dates.
+            background: solve one level per source too.
+            radius_arcsec: see above. ``None`` takes the width of the blur, which for a
+                Gaussian is one and a half times its FWHM.
+        """
+        r = self._select(band)
+        q, device = _modes(r.kernel[0]), _work_device(r.data)
+        light, r = _maps(sky, self.target, band, r.kernel[0]), r.residual(sky)
+        light, data, weight, kernel = (
+            _to(m, device, torch.float64)
+            for m in (light[:q], r.data[0, :q], r.weight[0, :q, :q], r.kernel[0, :q])
+        )
+        ra_deg, dec_deg = (
+            p if isinstance(p, Tensor) else torch.as_tensor(p, dtype=torch.float64)
+            for p in (ra_deg, dec_deg)
+        )
+        ra, dec = (_to(p, device, torch.float64) for p in (ra_deg, dec_deg))
+        x, y = self.target.wcs.world_to_pixel(ra, dec)
+        power = float((kernel[0] ** 2).sum())
+        wrong = torch.zeros_like(data[0])
+        if r.misplaced is not None:
+            wrong = power * _to(r.misplaced[0], device, torch.float64)
+        radius = power**-0.5
+        if radius_arcsec is not None:
+            radius = radius_arcsec / _pitch(self.target)
+        uniform = kernel.sum((1, 2)) if background else None
+        rounding = 10 * torch.finfo(r.data.dtype).eps
+        moved, covariance = _solve_motions(
+            data, weight, light, uniform, wrong, x, y, radius, rounding
+        )
+        # how far one cell along each axis goes to the east and to the north
+        turn = moved.new_zeros(len(x), 3, 3)
+        turn[:, 2, 2] = 1
+        for i in (0, 1):
+            a, d = self.target.wcs.pixel_to_world(x + (i == 0), y + (i == 1))
+            east = torch.remainder(a - ra + 180, 360) - 180
+            turn[:, 0, i] = 3600 * east * torch.cos(torch.deg2rad(dec))
+            turn[:, 1, i] = 3600 * (d - dec)
+        known = torch.isfinite(covariance).flatten(1).all(1)
+        moved = moved.where(known[:, None], 0)
+        turn = turn.where(known[:, None, None], 0)
+        covariance = turn @ covariance.where(known[:, None, None], 0) @ turn.mT
+        covariance = covariance.where(known[:, None, None], math.inf)
+        east, north, brighter = (turn @ moved[..., None])[..., 0].unbind(1)
+        return Motions(east, north, brighter, covariance, ra_deg, dec_deg)
+
+
+def _solve_motions(
+    data: Tensor,
+    weight: Tensor,
+    light: Tensor,
+    uniform: Tensor | None,
+    wrong: Tensor,
+    x: Tensor,
+    y: Tensor,
+    radius: float,
+    rounding: float,
+) -> tuple[Tensor, Tensor]:
+    """Shifts in cells and gain of every source ``(N, 3)``, and their covariance.
+
+    Gauss-Newton steps until a step is below a tenth of its own error. ``uniform`` is what
+    the modes show of an even light, or ``None`` for no level, and ``wrong`` the power that
+    wrong blurs may add to the image of a source."""
+    (h, w), q, n = data.shape[-2:], len(data), len(x)
+    knots = _knots(light)
+    slopes = _knots(torch.cat([_slope(knots, axis) for axis in (-1, -2)]))
+    layers, light = torch.cat([knots, slopes]), light.flatten(1)
+    half = math.ceil(radius)
+    span = torch.arange(-half, half + 1, device=x.device)
+    oy, ox = (v.reshape(-1) for v in torch.meshgrid(span, span, indexing="ij"))
+    moved = x.new_zeros(n, 3)
+    covariance = torch.full((n, 3, 3), math.inf, dtype=x.dtype, device=x.device)
+    on = (x > -0.5) & (y > -0.5) & (x < w - 0.5) & (y < h - 0.5)  # false for NaN
+    chunks = torch.nonzero(on)[:, 0].split(_CHUNK // len(ox) + 1)
+
+    def around(j: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """The cells within the radius of some sources, and the squares of the distances."""
+        gx, gy = (p[j].round()[:, None] + o for p, o in ((x, ox), (y, oy)))
+        apart = (gx - x[j, None]) ** 2 + (gy - y[j, None]) ** 2
+        on = (gx >= 0) & (gx < w) & (gy >= 0) & (gy < h) & (apart <= radius**2)
+        cell = (gy.clamp(0, h - 1) * w + gx.clamp(0, w - 1)).long()
+        return gx, gy, cell, on, apart
+
+    nearest = torch.full((h * w,), math.inf, dtype=x.dtype, device=x.device)
+    for j in chunks:
+        _, _, cell, on, apart = around(j)
+        nearest.scatter_reduce_(0, cell[on], apart[on], "amin")
+    for j in chunks:
+        gx, gy, cell, on, apart = around(j)
+        on = on & (apart <= nearest[cell])
+        d, iv = data.flatten(1)[:, cell] * on, weight.flatten(2)[:, :, cell] * on
+        old, state = light[:, cell], x.new_zeros(len(j), 3 + (uniform is not None))
+        settled = torch.zeros_like(j, dtype=torch.bool)
+        for _ in range(20):
+            read = _sample(layers, gx - state[:, :1], gy - state[:, 1:2])
+            seen, *slope = read.unflatten(0, (3, q))
+            gain = 1 + state[:, 2:3]
+            design = [-gain * slope[0], -gain * slope[1], seen]
+            model = gain * seen - old
+            if uniform is not None:
+                design.append(uniform[:, None, None].expand_as(seen))
+                model = model + design[-1] * state[:, 3:]
+            design = torch.stack(design)  # (3 or 4, Q, sources, cells)
+            left = d - torch.einsum("qpjc,pjc->qjc", iv, model)
+            weighed = torch.einsum("qpjc,apjc->aqjc", iv, design)
+            normal = torch.einsum("aqjc,bqjc->jab", design, weighed)
+            right = torch.einsum("aqjc,qjc->ja", design, left)
+            inverse, known = _inverses(normal, rounding)
+            step = (inverse @ right[..., None])[..., 0]
+            state = state + step * ~settled[:, None]
+            # a source that may as well lie outside its own cells is too faint for a shift
+            error = inverse.diagonal(dim1=1, dim2=2).sqrt()
+            reach = torch.maximum(state[:, :2].abs(), error[:, :2])
+            known = known & (reach <= radius).all(1)
+            state = state * known[:, None]
+            small = step.abs() <= 0.1 * error
+            settled = settled | small.all(1) | ~known
+            if bool(settled.all()):
+                break
+        power = (design[:3, 0] ** 2 * on).sum(-1).clamp(min=1e-300)  # (3, sources)
+        middle = wrong.flatten()[cell[:, len(ox) // 2]]
+        error = torch.diag_embed((middle / power).T)
+        moved[j] = state[:, :3]
+        covariance[j] = torch.where(
+            (known & settled)[:, None, None], inverse[:, :3, :3] + error, math.inf
+        )
+    return moved, covariance
+
+
+def _inverses(normal: Tensor, rounding: float) -> tuple[Tensor, Tensor]:
+    """Inverses of small symmetric matrices ``(N, P, P)``, and which of them have one."""
+    own = normal.diagonal(dim1=1, dim2=2)
+    known = (own > 0).all(1)
+    scale = own.where(known[:, None], 1).rsqrt()
+    scale = scale[:, :, None] * scale[:, None]
+    unit = torch.eye(normal.shape[-1], dtype=normal.dtype, device=normal.device)
+    inverse, bad = torch.linalg.inv_ex(
+        (normal * scale).where(known[:, None, None], unit)
+    )
+    spread = inverse.diagonal(dim1=1, dim2=2)
+    known = known & (bad == 0) & ((spread > 0) & (spread * rounding < 1)).all(1)
+    return (inverse * scale).where(known[:, None, None], 0), known
 
 
 def _tops(values: Tensor) -> Tensor:
@@ -2043,6 +2262,7 @@ def calibrate(
     pointing_error: float = math.inf,
     gain_error: float = math.inf,
     background_error: float = math.inf,
+    motion_error: float = 0.0,
     clip: float = 4.0,
     reject: float | None = None,
 ) -> tuple[list[Exposure], dict[str, Tensor]]:
@@ -2050,8 +2270,8 @@ def calibrate(
 
     Four numbers per exposure, by Gauss-Newton steps until a step is below a tenth of its
     own error. A value further than ``clip`` standard deviations counts as if it were at
-    that distance (Huber). The photon noise of the sky and its stated variance add to the
-    noise of a value.
+    that distance (Huber). The photon noise of the sky, its stated variance and the light
+    that a wrong blur moves add to the noise of a value.
 
     Args:
         exposures: read one at a time.
@@ -2063,9 +2283,16 @@ def calibrate(
             and a ``WCS`` a ``WCS``; any other object comes back within one that moves it.
         gain_error: standard deviation of the gain about one before the fit; zero keeps it.
         background_error: the same for the background about zero.
+        motion_error: how far a star may have moved since the other exposures, as a
+            standard deviation in arcsec along each axis. One bright star that moved would
+            otherwise take the pointing with it. Every patch of the sky as wide as the
+            kernel of the blur then has a shift of its own beside that of the exposure.
         clip: see above.
         reject: leave out values further from the corrected sky than this many standard
-            deviations, such as cosmic rays. ``None`` leaves out nothing.
+            deviations, such as cosmic rays. Values in doubt come back, unless one is so
+            far above the sky: a cosmic ray only adds light, and to values side by side,
+            so these stay in doubt together. The fit is then made once more. ``None``
+            leaves all as it is.
 
     Returns:
         The corrected exposures, and a table with one entry per exposure: ``dx_arcsec``
@@ -2077,13 +2304,13 @@ def calibrate(
         "gain_error": gain_error,
         "background_error": background_error,
     }
-    for name, value in errors.items():
+    for name, value in (*errors.items(), ("motion_error", motion_error)):
         if not value >= 0:
             raise ValueError(f"{name} must be zero or more")
     out, rows = [], []
     for e in exposures:
         fixed, row = _calibrate(
-            e, sky, reach_arcsec, tuple(errors.values()), clip, reject
+            e, sky, reach_arcsec, tuple(errors.values()), motion_error, clip, reject
         )
         out.append(fixed)
         rows.append(row)
@@ -2099,24 +2326,28 @@ def _calibrate(
     sky: Sky,
     reach_arcsec: float,
     known: tuple[float, ...],
+    motion: float,
     clip: float,
     reject: float | None,
 ) -> tuple[Exposure, Tensor]:
     """One exposure corrected against ``sky``, and its row of the table."""
     target, dtype = sky.target, torch.float64
-    maps = _maps(sky, target, e.band, _kernel(e, target))
+    kernel = _kernel(e, target)
+    maps = _maps(sky, target, e.band, kernel)
     modes, device, pitch = maps.shape[0], _work_device(maps), _pitch(target)
-    layers = [maps, *(torch.gradient(maps, dim=axis)[0] for axis in (-1, -2))]
-    layers = _with_variance(_knots(torch.cat(layers)), sky, e.band)
-    keep = e.keep
-    pieces = list(_pieces(e, target, keep))
+    knots = _knots(maps)
+    slopes = _knots(torch.cat([_slope(knots, axis) for axis in (-1, -2)]))
+    layers = _with_variances(torch.cat([knots, slopes]), sky, e, maps, kernel)
+    usable, keep = e._usable, e.keep
+    pieces = list(_pieces(e, target, keep if reject is None else usable))
     v, u, x, y = (torch.cat([p[i] for p in pieces]) for i in range(4))
     c = _to(torch.cat([p.c for p in pieces], 1), device, dtype)
+    sure = _to(keep[v, u], device)
     photon = torch.as_tensor(e.photon, device=e.data.device).expand(e.data.shape)
     d, noise, photon = (
         _to(m[v, u], device, dtype) for m in (e.data, e.variance, photon)
     )
-    if d.numel() < 8:
+    if int(sure.sum()) < 8:
         raise ValueError(f"an exposure of {e.band} has no values on the sky's target")
     points = known[0] > 0
     search = points and reach_arcsec > 0
@@ -2129,56 +2360,89 @@ def _calibrate(
         torch.tensor([*first, 1.0, 0.0], dtype=dtype).to(device),
     )
     start = torch.tensor([0.0, 0.0, 1.0, 0.0], dtype=dtype, device=device)
+    patches = _Patches.of(x, y, kernel.shape[-1], motion / pitch)
 
-    def look(p: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    def look(
+        p: Tensor, patches: _Patches, among: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """Which values the shifted sky covers, their residual, slopes and variance."""
-        on = _inside(x + p[0], y + p[1], target.shape)
-        taps = _taps(x[on] + p[0], y[on] + p[1], target.shape[1], _spline, layers)
+        at_x, at_y = patches.places(x + p[0], y + p[1])
+        on = _inside(at_x, at_y, target.shape) & among
+        taps = _taps(at_x[on], at_y[on], target.shape[1], _spline, layers)
         read = _to(_read(layers, taps), device, dtype)
         value, slope_x, slope_y = (
             (read[i * modes : (i + 1) * modes] * c[:, on]).sum(0) for i in range(3)
         )
         extra = photon[on] * (p[2] * value).clamp(min=0)
-        if sky.variance is not None:
-            extra = extra + read[-1] * p[2] ** 2
+        extra = extra + read[3 * modes :].sum(0) * p[2] ** 2
         design = torch.stack(
             [p[2] * slope_x, p[2] * slope_y, value, torch.ones_like(value)], -1
         )
         return on, d[on] - p[3] - p[2] * value, design, noise[on] + extra
 
-    for _ in range(20):
-        _, z, a, variance = look(p)
-        soft = torch.ones_like(z)
-        for _ in range(5):
-            aw = a * (soft / variance)[:, None]
-            normal = (aw.T @ a + torch.diag(prior))[free][:, free]
-            right = (aw.T @ z + prior * (start - p))[free]
-            covariance, bad = torch.linalg.inv_ex(normal)
-            if int(bad) or not bool((covariance.diagonal() > 0).all()):
-                raise ValueError(
-                    f"the sky of {e.band} has nothing to calibrate against"
-                )
-            step = torch.zeros_like(p)
-            step[free] = covariance @ right
-            soft = clip / ((z - a @ step).abs() / variance.sqrt()).clamp(min=clip)
-        p = p + step
-        error = torch.zeros_like(p)
-        error[free] = covariance.diagonal().sqrt()
-        if bool((step.abs() <= 0.1 * error).all()):
-            break
-    else:
+    def fit(
+        p: Tensor, patches: _Patches, among: Tensor
+    ) -> tuple[Tensor, _Patches, Tensor]:
+        """The four numbers from some of the values, the patches with their own shifts, and
+        the covariance of the free numbers."""
+        for _ in range(20):
+            on, z, a, variance = look(p, patches, among)
+            soft, own = torch.ones_like(z), patches.at(on)
+            for _ in range(5):
+                normal, right, moves = own.solve(a, z, soft / variance)
+                normal = (normal + torch.diag(prior))[free][:, free]
+                right = (right + prior * (start - p))[free]
+                covariance, bad = torch.linalg.inv_ex(normal)
+                if int(bad) or not bool((covariance.diagonal() > 0).all()):
+                    raise ValueError(
+                        f"the sky of {e.band} has nothing to calibrate against"
+                    )
+                step = torch.zeros_like(p)
+                step[free] = covariance @ right
+                moves = moves.after(step)
+                left = z - a @ step - own.light(a, moves.step)
+                soft = clip / (left.abs() / variance.sqrt()).clamp(min=clip)
+            p, patches = p + step, patches.moved(moves)
+            if bool((step[free].abs() <= 0.1 * covariance.diagonal().sqrt()).all()):
+                if not p[2] > 0:
+                    raise ValueError(
+                        f"an exposure of {e.band} does not resemble the sky"
+                    )
+                return p, patches, covariance
         raise RuntimeError(
             f"the calibration of an exposure of {e.band} did not settle in 20 steps"
         )
-    shift_x, shift_y, gain, level = p.tolist()
-    if gain <= 0:
-        raise ValueError(f"an exposure of {e.band} does not resemble the sky")
+
+    def compare(
+        p: Tensor, patches: _Patches, covariance: Tensor, reject: float
+    ) -> tuple[Tensor, Tensor | None]:
+        """``(H, W)`` Booleans for the values too far from the shifted sky, and for those
+        that stay in doubt."""
+        on, z, a, variance = look(p, patches, torch.ones_like(sure))
+        # those in doubt may have had no part in the fit, so its error counts
+        variance = variance + ((a[:, free] @ covariance) * a[:, free]).sum(-1)
+        variance = variance + patches.at(on).variance(a)
+        on, pull = (_to(m, v.device) for m in (on, z / variance.sqrt()))
+        at = v[on], u[on]
+        far = torch.zeros_like(keep).index_put(at, pull.abs() > reject) & keep
+        if e.doubt is None:
+            return far, None
+        # what this sky does not show can be a part of a cosmic ray
+        hit = (usable & e.doubt).index_put(at, pull > reject) & e.doubt
+        return far, _spread(hit, e.doubt)
+
+    p, patches, covariance = fit(p, patches, sure)
+    mask, doubt, rejected = usable, e.doubt, 0
     if reject is not None:
-        on, z, _, variance = look(p)
-        far = _to(on, v.device).nonzero()[:, 0][
-            _to(z.abs() > reject * variance.sqrt(), v.device)
-        ]
-        keep = keep.index_put((v[far], u[far]), torch.zeros_like(far, dtype=torch.bool))
+        far, doubt = compare(p, patches, covariance, reject)
+        if doubt is not None and bool((usable & ~keep & ~doubt).any()):
+            # some came back, and the middles of stars tell the pointing best
+            p, patches, covariance = fit(p, patches, _to(~doubt[v, u], device))
+            far, doubt = compare(p, patches, covariance, reject)
+        mask, rejected = usable & ~far, int(far.sum())
+    shift_x, shift_y, gain, level = p.tolist()
+    error = torch.zeros_like(p)
+    error[free] = covariance.diagonal().sqrt()
     fixed = replace(
         e,
         data=(e.data - level) / gain,
@@ -2187,23 +2451,129 @@ def _calibrate(
         wcs=_moved(e.wcs, target, (shift_x, shift_y), tuple(e.data.shape))
         if points
         else e.wcs,
-        mask=keep,
+        mask=mask,
+        doubt=doubt,
     )
-    rejected = 0 if reject is None else far.numel()
     unit = torch.tensor([pitch, pitch, 1.0, 1.0], dtype=dtype, device=device)
     last = torch.tensor([float(rejected)], dtype=dtype, device=device)
     return fixed, torch.cat([p * unit, error * unit, last])
 
 
-def _with_variance(knots: Tensor, sky: Sky, band: str) -> Tensor:
-    """``knots`` and, as one more map, the variance that the sky states, if it does.
+class _Moves(NamedTuple):
+    """One step of the shifts of all patches."""
 
-    Splines through the variance would swing below zero beside a bright star, and a value
+    step: Tensor  # (count, 2) in cells
+    share: Tensor  # (count, 2, P) that a step of the other unknowns takes back
+    covariance: Tensor  # (count, 2, 2)
+
+    def after(self, step: Tensor) -> _Moves:
+        """The same once the other unknowns have made a step."""
+        return self._replace(step=self.step - self.share @ step)
+
+
+class _Patches(NamedTuple):
+    """Patches of the sky that may each have moved a little by themselves.
+
+    The shift of a patch along both axes, with a known standard deviation, stands beside the
+    unknowns of a whole exposure. It is solved for and taken out patch by patch."""
+
+    index: Tensor  # (N,) the patch of every value
+    error: float  # standard deviation of a shift, in cells; zero for no shifts at all
+    shift: Tensor  # (count, 2) in cells
+    covariance: Tensor  # (count, 2, 2) of the shifts, once they are fitted
+
+    @classmethod
+    def of(cls, x: Tensor, y: Tensor, side: int, error: float) -> _Patches:
+        """The patches of these positions, ``side`` cells wide."""
+        if not error:
+            return cls(x.new_zeros(len(x), dtype=torch.long), 0.0, *_still(x, 1))
+        cells = torch.stack([torch.floor(y / side), torch.floor(x / side)])
+        found, index = torch.unique(cells, dim=1, return_inverse=True)
+        return cls(index, error, *_still(x, found.shape[1]))
+
+    def at(self, some: Tensor) -> _Patches:
+        """The same patches for some of the values."""
+        return self._replace(index=self.index[some])
+
+    def moved(self, moves: _Moves) -> _Patches:
+        return self._replace(shift=self.shift + moves.step, covariance=moves.covariance)
+
+    def places(self, x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
+        """Where the sky has what lies at ``x`` and ``y``."""
+        if not self.error:
+            return x, y
+        dx, dy = self.shift[self.index].unbind(1)
+        return x + dx, y + dy
+
+    def solve(
+        self, a: Tensor, z: Tensor, weight: Tensor
+    ) -> tuple[Tensor, Tensor, _Moves]:
+        """Normal matrix and right side of the unknowns with the design ``a`` ``(N, P)``,
+        whose first two are the shift of all, and the step of every patch without them."""
+        aw = a * weight[:, None]
+        normal, right = aw.T @ a, aw.T @ z
+        count = len(self.shift)
+        if not self.error:
+            none = a.new_zeros(count, 2, a.shape[1])
+            return normal, right, _Moves(self.shift, none, self.covariance)
+
+        def total(values: Tensor) -> Tensor:
+            return values.new_zeros(count).index_add_(0, self.index, values)
+
+        sums = [[total(aw[:, i] * c) for c in (*a.T, z)] for i in (0, 1)]
+        each = torch.stack([torch.stack(row, 1) for row in sums], 1)
+        each[..., -1] -= self.shift / self.error**2  # they are about zero
+        known = torch.eye(2, dtype=a.dtype, device=a.device) / self.error**2
+        covariance = torch.linalg.inv(each[..., :2] + known)
+        share = covariance @ each
+        lost = torch.einsum("tij,tik->jk", each[..., :-1], share)
+        moves = _Moves(share[..., -1], share[..., :-1], covariance)
+        return normal - lost[:, :-1], right - lost[:, -1], moves
+
+    def light(self, a: Tensor, step: Tensor) -> Tensor | float:
+        """What a step of the patches adds to every value."""
+        return (a[:, :2] * step[self.index]).sum(-1) if self.error else 0.0
+
+    def variance(self, a: Tensor) -> Tensor | float:
+        """What the errors of the shifts add to the variance of every value."""
+        if not self.error:
+            return 0.0
+        a = a[:, :2]
+        return ((self.covariance[self.index] @ a[..., None])[..., 0] * a).sum(-1)
+
+
+def _still(like: Tensor, count: int) -> tuple[Tensor, Tensor]:
+    """Shifts of zero, and their covariance."""
+    return like.new_zeros(count, 2), like.new_zeros(count, 2, 2)
+
+
+def _spread(some: Tensor, among: Tensor) -> Tensor:
+    """``some`` of the pixels ``among``, with all of these that they touch, step by step."""
+    while True:
+        beside = F.max_pool2d(some.float()[None, None], 3, 1, 1)[0, 0] > 0
+        if torch.equal(beside & among, some):
+            return some
+        some = beside & among
+
+
+def _with_variances(
+    knots: Tensor, sky: Sky, e: Exposure, maps: Tensor, kernel: Tensor
+) -> Tensor:
+    """``knots`` and, as one more map each, the variance that ``sky`` states and the one
+    that a wrong blur adds to a value of ``e``, which sees ``maps`` of light. A map is
+    there only if its variance is known.
+
+    Splines through a variance would swing below zero beside a bright star, and a value
     there would seem to have no noise. So the splines, which are never negative, weigh the
     cells as they are."""
-    if sky.variance is None:
-        return knots
-    return torch.cat([knots, sky.variance[_index(sky.bands, band)][None]])
+    out = [knots]
+    if sky.variance is not None:
+        out.append(sky.variance[_index(sky.bands, e.band)][None])
+    if e.response.error:
+        # a value misses what the point source that is lost there would show at its peak
+        peak = e.response.error * float(kernel[0].max())
+        out.append(peak**2 * _misplaced(maps[:1], kernel[:1]))
+    return torch.cat(out)
 
 
 def _coarse_shift(
@@ -2351,16 +2721,18 @@ def whiten(
 def _shown(sky: Sky, e: Exposure) -> tuple[Tensor, Tensor, Tensor]:
     """The light that ``sky`` shows in the pixels of an exposure, the variance of a value
     about it, zero where a value does not count, and the part of it that is the sky's."""
-    maps = _maps(sky, sky.target, e.band, _kernel(e, sky.target))
-    knots = _with_variance(_knots(maps), sky, e.band)
+    kernel = _kernel(e, sky.target)
+    maps = _maps(sky, sky.target, e.band, kernel)
+    knots = _with_variances(_knots(maps), sky, e, maps, kernel)
+    q, stated = len(maps), 0 if sky.variance is None else 1
     shown, noise, own = (torch.zeros_like(e.data) for _ in range(3))
     photon = torch.as_tensor(e.photon, device=e.data.device).expand(e.data.shape)
     for p in _pieces(e, sky.target, e.keep):
         taps = _taps(p.x, p.y, sky.target.shape[1], _spline, knots)
-        read, q = _read(knots, taps), len(maps)
-        read = _to(read, e.data.device, e.data.dtype)
-        light, own[p.v, p.u] = (read[:q] * p.c).sum(0), read[q:].sum(0)
-        more = own[p.v, p.u] + photon[p.v, p.u] * light.clamp(min=0)
+        read = _to(_read(knots, taps), e.data.device, e.data.dtype)
+        light = (read[:q] * p.c).sum(0)
+        own[p.v, p.u] = read[q : q + stated].sum(0)
+        more = read[q:].sum(0) + photon[p.v, p.u] * light.clamp(min=0)
         shown[p.v, p.u] = light
         noise[p.v, p.u] = e.variance[p.v, p.u] + more
     return shown, noise, own

@@ -21,6 +21,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Sky.draw` gives another sky that is as likely. A third small network of `Learned` states
   the errors that cells share. Guide:
   [Measure an Aperture or a Shape](../models/learned-prior.md#measure-an-aperture-or-a-shape).
+- `Response(error=...)` (experimental) states the share of a source's light that a blur gets
+  wrong, and `open_exposures` states what real exposures show, from 0.5% for WISE to 4% for
+  JWST filters without a blur table of their own. `Record.measure`, `Record.detect`,
+  `Record.change`, `calibrate` and `whiten` count it, by a law that has no scale of its own.
+  Errors then also hold for sources above 30 times the noise, and what a wrong blur moves
+  beside a bright source is no longer found as a change. Guide:
+  [State the Error of a Blur](../models/records.md#state-the-error-of-a-blur).
+- `Exposure(doubt=...)` (experimental) marks values that a cosmic ray may have hit.
+  `calibrate` with `reject` takes back those that the sky explains. `open_exposures` marks
+  them from the flags of Hubble and Euclid, which also cover the middles of bright stars.
 - Example `jwst_supernova.py`: a supernova in GOODS-South, found and measured in twelve
   public JWST exposures of four dates with `open_exposures`, `calibrate` and
   `Record.change`. `jwst_learned_sky.py` opens its exposures with `open_exposures` too.
@@ -34,6 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exposures of JWST at seven roll angles, which need 14 kernels, took 19.5 seconds and take
   1.8. `infer`, `Record.change` and `Record.detect` look for the eigenvalues of a weight only
   in the few cells that need them, and are two to six times faster with that many kernels.
+
+- `calibrate` (experimental) takes the exact slopes of the sky that it reads, and settles in
+  three to five steps instead of eight. It takes about half the time.
 
 ### Fixed
 
