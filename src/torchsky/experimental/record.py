@@ -83,6 +83,7 @@ from ..map.image_plane_common import _convert_world_between_wcs
 from ..map.observation import Target
 from ..map.operators.nested_kernel import _fast_len
 from ..wcs.core import WCS, _sky_wcs
+from . import _sums
 from .render import PSFModes
 
 __all__ = [
@@ -120,6 +121,8 @@ _COMMON = 1000
 _FINE = (18 / 35) ** 2
 # Step of the search for the least shared noise. It sets the speed, not the result.
 _PRICE = 1e-3
+# Points along each axis of a cell that give the mean of a weight over it.
+_FINER = 4
 
 
 # ------------------------------------------------------------------ reading and adding
@@ -691,6 +694,10 @@ class Sky:
         variance: ``(B, H, W)``, of mode 0, or ``None`` if it is not known.
         kernel: ``(B, Q, K, K)``, the blur the maps contain. With it, an exposure with
             another blur is refused.
+        shared: how far cells share their errors: the variance of the part of the error
+            that is alike over about ``2**l`` cells, for ``l`` = 0, 1, 2 ... Each is a map
+            ``(B, h, w)`` on squares of ``2**max(1, l - 1)`` cells. ``None`` if it is not
+            known.
     """
 
     target: Target
@@ -698,6 +705,7 @@ class Sky:
     mean: Tensor
     variance: Tensor | None = None
     kernel: Tensor | None = None
+    shared: tuple[Tensor, ...] | None = None
 
     def __post_init__(self) -> None:
         shape = (len(self.bands), *self.target.shape)
@@ -712,6 +720,10 @@ class Sky:
             raise ValueError("variance must not be negative")
         if self.kernel is not None and self.kernel.shape[:2] != self.mean.shape[:2]:
             raise ValueError("kernel must have shape (bands, modes, K, K)")
+        for level, part in enumerate(self.shared or ()):
+            side = 2 ** _sums.coarseness(level)
+            if part.shape != (shape[0], *(-(-n // side) for n in shape[1:])):
+                raise ValueError(f"part {level} of the shared error has a wrong shape")
 
     def __getitem__(self, band: str) -> Tensor:
         """The maps ``(Q, H, W)`` of one band."""
@@ -722,6 +734,122 @@ class Sky:
         ``(H, W)`` each."""
         b = _index(self.bands, band)
         return self.mean[b, 0], None if self.variance is None else self.variance[b]
+
+    def _errors(self, band: str, rows: Tensor, columns: Tensor) -> Tensor:
+        """The size ``(L, N, h, w)`` of every part of the error of a band, in the cells of ``N``
+        rectangles with these ``rows (N, h)`` and ``columns (N, w)``."""
+        if self.variance is None or self.shared is None:
+            raise ValueError(
+                "this sky does not say how far cells share their errors; "
+                "that of Learned() does"
+            )
+        b = _index(self.bands, band)
+        found = [part[b] for part in self.shared]
+        return _sums.amplitudes(self.variance[b], found, rows, columns)
+
+    def sum(
+        self,
+        band: str,
+        ra_deg: Tensor,
+        dec_deg: Tensor,
+        weight: Callable[[Tensor, Tensor], Tensor],
+        radius_arcsec: float,
+    ) -> tuple[Tensor, Tensor]:
+        """Weighted sums of the light around some positions, and their errors, ``(N,)`` each.
+
+        The errors count what neighbouring cells share. They are those of this sky: the
+        noise, and the light that the prior takes from a faint source or adds to it. The
+        second does not average out over many sources, so use :meth:`Record.measure` for the
+        mean of a sample. A shape or a mean radius is a function of several sums. Its error
+        is that of one sum, whose weight is the derivative of the function.
+
+        Args:
+            band: the filter.
+            ra_deg: ``(N,)`` positions in the frame of the target.
+            dec_deg: ``(N,)`` positions.
+            weight: gives the weight at so many arcsec east and north of a position, for two
+                tensors of one shape. If it is one within some radius, the sum is the flux
+                in this aperture, in the data's unit times arcsec^2. A cell takes the mean
+                of the weight over the cell.
+            radius_arcsec: how far the weight reaches to the east and the north. Beyond it
+                counts nothing. A sum that reaches over the edge of the target is not known,
+                and comes out as NaN.
+        """
+        b, wcs = _index(self.bands, band), self.target.wcs
+        light, device = self.mean[b, 0], _work_device(self.mean)
+        ra, dec = (
+            _to(p if isinstance(p, Tensor) else torch.tensor(p), device, torch.float64)
+            for p in (ra_deg, dec_deg)
+        )
+        x, y = wcs.world_to_pixel(ra, dec)
+        # arcsec to the east and north from one cell to the next, along both axes
+        half = _to(torch.tensor([[-0.5, 0.0], [0.5, 0.0]]), device, torch.float64)
+        ways = [
+            _offsets(*wcs.pixel_to_world(x[:, None] + dx, y[:, None] + dy), ra, dec)
+            for dx, dy in (half.T, half.T.flip(0))
+        ]
+        turn = torch.stack([w[:, 1] - w[:, 0] for w in ways], 1)  # (N, axis, direction)
+        area = (turn[:, 0, 0] * turn[:, 1, 1] - turn[:, 0, 1] * turn[:, 1, 0]).abs()
+        reach = 1 + math.ceil(radius_arcsec * 2**0.5 / _pitch(self.target))
+        line = torch.arange(-reach, reach + 1, device=device)
+        fine = _to(torch.arange(_FINER) + 0.5, device, torch.float64) / _FINER - 0.5
+        values, errors = (torch.full_like(x, math.nan) for _ in range(2))
+        some = max(1, _CHUNK // (len(line) * _FINER) ** 2)
+        for mine in torch.nonzero(torch.isfinite(x) & torch.isfinite(y))[:, 0].split(
+            some
+        ):
+            middle = torch.stack([y[mine], x[mine]])
+            cells = middle.round()[..., None] + line  # (row or column, n, side)
+            along = (cells[..., None] + fine - middle[..., None, None]).flatten(2)
+            east, north = (
+                turn[mine, 0, k, None, None] * along[1][:, None]
+                + turn[mine, 1, k, None, None] * along[0][..., None]
+                for k in (0, 1)
+            )
+            near = torch.maximum(east.abs(), north.abs()) <= radius_arcsec
+            own = torch.where(near, weight(east, north).to(east), 0.0)
+            own = F.avg_pool2d(own[:, None], _FINER)[:, 0] * area[mine, None, None]
+            cells = _to(cells.long(), light.device)
+            rows, columns = (
+                k.clamp(0, n - 1) for k, n in zip(cells, light.shape, strict=True)
+            )
+            inside = (rows == cells[0])[..., None] & (columns == cells[1])[:, None]
+            known = (_to(inside, device) | (own == 0)).all((-1, -2))
+            size = _to(self._errors(band, rows, columns), device, torch.float64)
+            error = _sums.variance_of(own, size).sqrt()
+            there = light[rows[..., None], columns[:, None]]
+            total = (own * _to(there, device, torch.float64)).sum((-1, -2))
+            values[mine] = torch.where(known, total, math.nan)
+            errors[mine] = torch.where(known, error, math.nan)
+        return _to(values, light.device, light.dtype), _to(
+            errors, light.device, light.dtype
+        )
+
+    def draw(self, generator: torch.Generator | None = None) -> Tensor:
+        """The light ``(B, H, W)`` of another sky that is as likely as this one: that of this
+        sky, with an example of the errors that it states. Neighbours share them as far as
+        ``shared`` says. Every call gives another example, and every band its own."""
+        lines = [
+            torch.arange(n, device=self.mean.device)[None] for n in self.target.shape
+        ]
+        skies = [
+            self[band][0] + _sums.noise(self._errors(band, *lines)[:, 0], generator)
+            for band in self.bands
+        ]
+        return torch.stack(skies)
+
+
+def _offsets(ra: Tensor, dec: Tensor, ra0: Tensor, dec0: Tensor) -> Tensor:
+    """How far positions ``(N, M)`` lie east and north of ``N`` others, on the tangent plane
+    there: ``(N, M, 2)`` in arcsec. All positions are in degrees."""
+    ra, dec, ra0, dec0 = (
+        torch.deg2rad(p) for p in (ra, dec, ra0[:, None], dec0[:, None])
+    )
+    lift = 2 * dec.cos() * ((ra - ra0) / 2).sin() ** 2
+    east = dec.cos() * (ra - ra0).sin()
+    north = (dec - dec0).sin() + lift * dec0.sin()
+    ahead = (dec - dec0).cos() - lift * dec0.cos()
+    return torch.rad2deg(torch.stack([east / ahead, north / ahead], -1)) * 3600
 
 
 @dataclass(frozen=True, eq=False)
@@ -1465,7 +1593,10 @@ class _Sums:
 
 
 # ------------------------------------------------------------------ record to sky
-Prior = Callable[[Record], tuple[Tensor, Tensor | None]]
+Prior = Callable[
+    [Record],
+    tuple[Tensor, Tensor | None] | tuple[Tensor, Tensor, tuple[Tensor, ...]],
+]
 
 
 def infer(record: Record, prior: Prior) -> Sky:
@@ -1474,10 +1605,11 @@ def infer(record: Record, prior: Prior) -> Sky:
     Args:
         record: from :func:`gather`.
         prior: :class:`Positive`, :class:`Around`, or any callable from a record to a
-            mean ``(B, Q, H, W)`` and a variance ``(B, H, W)`` or ``None``.
+            mean ``(B, Q, H, W)`` and a variance ``(B, H, W)`` or ``None``, and to what
+            :class:`Sky` calls ``shared`` if it knows that.
     """
-    mean, variance = prior(record)
-    return Sky(record.target, record.bands, mean, variance, record.kernel)
+    mean, variance, *shared = prior(record)
+    return Sky(record.target, record.bands, mean, variance, record.kernel, *shared)
 
 
 @dataclass(frozen=True)

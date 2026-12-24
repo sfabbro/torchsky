@@ -15,7 +15,7 @@ Modules (imported on first access):
 * :mod:`torchsky.experimental.exposure_fit`: experiments on the exposure fit of
   :mod:`torchsky.map.exposure_fit`.
 * :mod:`torchsky.experimental.learned`: a prior for the fits of a record that public
-  exposures have taught to two small networks. One line turns any record into a sky.
+  exposures have taught to three small networks. One line turns any record into a sky.
 * :mod:`torchsky.experimental.psf`: the blur of an instrument measured from the stars on
   its exposures, finer than the pixels and changing over the detector.
 * :mod:`torchsky.experimental.record`: everything that a set of exposures says about

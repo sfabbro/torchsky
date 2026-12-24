@@ -17,9 +17,9 @@ sky = infer(gather(exposures, target), Learned())
 ```
 
 [`Learned`](../reference/experimental-learned.md#torchsky.experimental.learned.Learned) is a
-prior for a [record](records.md). Two small networks hold what public exposures have
-taught them about skies: how light is spread over scales and filters, and how far to trust
-a value. The weights are the same for every place, scale, filter and telescope. No
+prior for a [record](records.md). Three small networks hold what public exposures have
+taught them about skies: how light is spread over scales and filters, how far to trust a
+value, and how far neighbouring cells share their errors. The weights are the same for every place, scale, filter and telescope. No
 catalogue, no simulation and no finished image went into them.
 
 ## Choose a Prior
@@ -48,6 +48,10 @@ catalogue, no simulation and no finished image went into them.
 4. **The error.** The second network says how much of this last step to take in every
    cell, and how wrong the solve is. The error of the result goes from the one that the
    first network states to that one, just as the sky does.
+5. **The errors that cells share.** The third network says how wrong the mean light of
+   squares of 2, 4, 8 and more cells is. It hears three numbers of a square: its width in
+   blurs, how much the exposures tell of it, and how bright it is. The errors of all sizes
+   together give the error of [any other sum](#measure-an-aperture-or-a-shape).
 
 Bands are told apart by a short description of the instrument alone: wavelength, width of
 the filter, blur and noise. So the networks also take filters and telescopes that they
@@ -131,6 +135,14 @@ for band in WIDTH:
     )
     assert error < 0.5 * best  # the best of three images that are never negative
     assert error < 1.5 * variance.mean()  # and no larger than it says
+
+# the light of the galaxy within 0.6 arcsec of its middle, in MJy/sr times arcsec^2
+at_x, at_y, *flux, width = SOURCES[2]
+ra, dec = target.wcs.pixel_to_world(*(torch.tensor([95.5 + p / CELL]) for p in (at_x, at_y)))
+for band, whole in zip(WIDTH, flux):
+    got, error = sky.sum(band, ra, dec, lambda e, n: (torch.hypot(e, n) < 0.6).double(), 0.6)
+    want = whole * (1 - math.exp(-0.6**2 / 2 / (width**2 + WIDTH[band] ** 2)))
+    assert abs(got - want) < 3 * error < 0.2 * want
 ```
 
 ## On Real Exposures
@@ -215,6 +227,44 @@ sky = infer(gather(exposures, target), Learned())
 sky = infer(gather(exposures, target, sky=sky), Learned())
 ```
 
+### Measure an Aperture or a Shape
+
+[`Sky.sum`](../reference/experimental-record.md#torchsky.experimental.record.Sky.sum) adds up
+the light around a list of positions, with any weight, and gives the error of the sum. Its
+error counts what neighbouring cells share.
+
+```python
+# fragment: `sky` as above; `ra` and `dec` are positions in degrees
+import torch
+
+
+def aperture(east, north):  # arcsec from the position
+    return (torch.hypot(east, north) < 0.5).double()
+
+
+def less_its_ring(east, north):
+    away = torch.hypot(east, north)
+    ring = (away > 0.8) & (away < 1.2)
+    return aperture(east, north) - 0.5**2 / (1.2**2 - 0.8**2) * ring.double()
+
+
+def long_to_the_north(east, north):
+    return (north**2 - east**2) * torch.exp(-(east**2 + north**2) / 0.3)
+
+
+flux, error = sky.sum("F277W", ra, dec, aperture, 0.5)  # MJy/sr times arcsec^2
+flux, error = sky.sum("F277W", ra, dec, less_its_ring, 1.2)
+shape, error = sky.sum("F277W", ra, dec, long_to_the_north, 1.5)
+```
+
+A difference, such as an aperture less the ring around it, is one sum with one weight. So
+its error knows what both parts have in common. The error of a function of several sums is
+that of one more sum, whose weight is the derivative of the function.
+
+For anything that is not a sum, look at other skies that are as likely.
+[`Sky.draw`](../reference/experimental-record.md#torchsky.experimental.record.Sky.draw) gives
+a new one with every call, and the scatter of your number over them is its error.
+
 ### Predict a Filter Without Exposures
 
 Give one exposure of the filter, with its blur and its noise, and mask all its values.
@@ -296,8 +346,14 @@ because a record keeps only the ways in which the blurs of its exposures differ.
 
 ## Pitfalls
 
-- **The error is that of one cell.** Neighbouring cells share a part of their errors, so
-  the error of a sum over many cells is larger than that of independent ones.
+- **The variance is that of one cell.** Neighbouring cells share a part of their errors, so
+  the error of a sum over many cells is far larger than that of independent ones. Let
+  [`Sky.sum`](#measure-an-aperture-or-a-shape) state it.
+- **The mean of a sample is another matter.** A prior takes light from sources that are too
+  faint to see. The error of each counts that, but it does not average out over many of
+  them. Take their fluxes with
+  [`Record.measure`](../reference/experimental-record.md#torchsky.experimental.record.Record.measure),
+  which knows no prior.
 - **Noise is taken as white.** The level of a near-infrared detector drifts while it is
   read. In F115W exposures of one JWST field, the mean over 64 by 64 pixels had 29 times the
   variance that white noise would give it. The stated error knows nothing of this, so check

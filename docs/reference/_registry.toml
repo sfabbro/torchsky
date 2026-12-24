@@ -424,7 +424,7 @@ name = "torchsky.experimental.learned"
 slug = "experimental-learned"
 tier = "experimental"
 related = ["models/learned-prior.md", "models/records.md"]
-intro = "A prior on the sky that two small networks learned from public exposures: it turns a record of any telescope, pixel size and depth into the sky of every filter with its variance, and predicts filters that have no exposures."
+intro = "A prior on the sky that three small networks learned from public exposures: it turns a record of any telescope, pixel size and depth into the sky of every filter with its variance and the errors that cells share, and predicts filters that have no exposures."
 
 [[module]]
 name = "torchsky.experimental.psf"

@@ -52,7 +52,7 @@ flowchart LR
 | [`Exposure`](../reference/experimental-record.md#torchsky.experimental.record.Exposure) | Calibrated values, their variance, where they point, the filter, and the blur |
 | [`Response`](../reference/experimental-record.md#torchsky.experimental.record.Response) | The blur, in the instrument's own pixels |
 | [`Record`](../reference/experimental-record.md#torchsky.experimental.record.Record) | The sums of many exposures, per filter |
-| [`Sky`](../reference/experimental-record.md#torchsky.experimental.record.Sky) | An estimate of the sky as the telescope passes it, with its variance |
+| [`Sky`](../reference/experimental-record.md#torchsky.experimental.record.Sky) | An estimate of the sky as the telescope passes it, with its variance, and with [sums over it](learned-prior.md#measure-an-aperture-or-a-shape) |
 | [`gather`](../reference/experimental-record.md#torchsky.experimental.record.gather) | From exposures to a record |
 | [`infer`](../reference/experimental-record.md#torchsky.experimental.record.infer) | From a record and a prior to a sky |
 | [`predict`](../reference/experimental-record.md#torchsky.experimental.record.predict) | From a sky to the pixels of any exposure |
@@ -175,11 +175,12 @@ SMACS 0723 in three filters, and turns them into one sky.
 
 ### Choose a Prior
 
-A prior is any callable that takes a record and returns a mean and a variance.
+A prior is any callable that takes a record and returns a mean and a variance. It may also
+return how far cells share their errors, as `Sky.shared` holds it.
 
 | Prior | Use it when |
 |---|---|
-| [`Learned`](learned-prior.md) | You want the least error, in all filters at once, with its size. Two small networks know what skies look like. |
+| [`Learned`](learned-prior.md) | You want the least error, in all filters at once, with its size, also for the light in an aperture. Three small networks know what skies look like. |
 | [`Positive`](../reference/experimental-record.md#torchsky.experimental.record.Positive) | You want the data alone to speak. The sky is never negative; it has no variance. |
 | [`Around`](../reference/experimental-record.md#torchsky.experimental.record.Around) | You have a sky with a variance: a fitted model, last year's, or a smooth guess. The data correct it where they know better. |
 | Your own | You have another model or network that turns the sums into a sky. |

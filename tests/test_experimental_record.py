@@ -13,6 +13,7 @@ from dataclasses import replace
 import pytest
 import torch
 
+from torchsky.experimental import _sums
 from torchsky.experimental import record as rec
 from torchsky.experimental.record import (
     Around,
@@ -1648,6 +1649,132 @@ def test_whiten_refuses_what_it_cannot_compare():
         whiten([e, away], truth)
     alone, share = whiten([e], truth)
     assert torch.equal(alone[0].data[e.keep], e.data[e.keep]) and float(share) == 0.0
+
+
+# of the variance, what the parts have, and what the mean over 2, 4, 8 and 16 cells keeps
+PARTS = 0.1, 0.2, 0.3, 0.25, 0.15
+SHARES = (_sums._mixing(len(PARTS)) @ torch.tensor(PARTS).double())[1:].tolist()
+
+
+@pytest.fixture(scope="module")
+def alike() -> Sky:
+    """A sky on a turned grid whose cells share their errors, which are large at a star."""
+    grid = Target(header(201.0, 67.0, 0.05, (72, 80), angle=35.0, flip=-1.0))
+    y, x = torch.meshgrid(torch.arange(72), torch.arange(80), indexing="ij")
+    star = torch.exp(-((x - 30) ** 2 + (y - 40) ** 2) / 9)
+    variance = torch.stack([1 + 50 * star + x / 80, 2 + 100 * star + x / 40])
+    squares, mean = [], variance
+    for share in SHARES:
+        mean = _sums.halve(mean)
+        squares.append(share * mean)
+    light = torch.exp(-((x - 30.3) ** 2 + (y - 40.8) ** 2) / 2 / 6**2)
+    light = torch.stack([light, 3 * light])[:, None]
+    parts = _sums.parts(variance, squares)
+    return Sky(grid, ("a", "b"), light, variance, torch.ones(2, 1, 1, 1), parts)
+
+
+def places(*cells: tuple[float, float], sky: Sky) -> tuple[torch.Tensor, torch.Tensor]:
+    x, y = torch.tensor(cells, dtype=torch.float64).T
+    return sky.target.wcs.pixel_to_world(x, y)
+
+
+def within(radius: float) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    return lambda east, north: (torch.hypot(east, north) < radius).double()
+
+
+def bar(east: torch.Tensor, north: torch.Tensor) -> torch.Tensor:
+    """What tells a shape that is long in declination from one that is long across it."""
+    return (north**2 - east**2) * torch.exp(-(east**2 + north**2) / 0.18)
+
+
+def test_the_flux_in_an_aperture(alike):
+    """Of a round Gaussian, whose flux within any radius is known."""
+    sigma = 6 * 0.05
+    for radius in (0.12, 0.6):
+        flux, _ = alike.sum(
+            "b", *places((30.3, 40.8), sky=alike), within(radius), radius
+        )
+        want = 3 * 2 * math.pi * sigma**2 * (1 - math.exp(-(radius**2) / 2 / sigma**2))
+        assert float(flux) == pytest.approx(want, rel=0.01)
+
+
+def test_a_weight_knows_east_and_north(alike):
+    """On a grid that is turned: the light of a source that lies to the north-east."""
+    ra, dec = places((30.3, 40.8), sky=alike)
+    cosine = math.cos(math.radians(67.0))
+    ra, dec = ra - 0.24 / 3600 / cosine, dec - 0.18 / 3600
+    window = within(0.9)
+    flux, east, north = (
+        float(alike.sum("a", ra, dec, weight, 0.9)[0])
+        for weight in (
+            window,
+            lambda e, n: e * window(e, n),
+            lambda e, n: n * window(e, n),
+        )
+    )
+    assert east / flux == pytest.approx(0.24, rel=0.1)
+    assert north / flux == pytest.approx(0.18, rel=0.1)
+
+
+@pytest.mark.parametrize("weight", [within(0.6), within(0.12), bar])
+def test_the_error_of_a_sum_is_the_scatter_of_other_skies(alike, weight):
+    """On the star and beside it, for an aperture of many cells or few, and for a shape."""
+    ra, dec = places((30.3, 40.8), (52.0, 36.0), sky=alike)
+    light = alike.mean.clone().requires_grad_()
+    flux, error = replace(alike, mean=light).sum("b", ra, dec, weight, 0.9)
+    own = [torch.autograd.grad(f, light, retain_graph=True)[0][1, 0] for f in flux]
+    r = torch.Generator().manual_seed(3)
+    skies = torch.stack([alike.draw(r)[1] for _ in range(400)])
+    scatter = (skies[:, None] * torch.stack(own)).sum((-1, -2)).std(0)
+    assert torch.allclose(scatter, error, rtol=0.15)
+    alone = (torch.stack(own) ** 2 * alike.variance[1]).sum((-1, -2)).sqrt()
+    assert bool((error > 3 * alone).all())  # neighbours that err alike
+
+
+def test_other_skies_have_the_stated_error(alike):
+    first, again = (alike.draw(torch.Generator().manual_seed(5)) for _ in range(2))
+    assert torch.equal(first, again)
+    assert not torch.equal(alike.draw(), alike.draw())
+    r = torch.Generator().manual_seed(4)
+    off = torch.stack([alike.draw(r) for _ in range(300)]) - alike.mean[:, 0]
+    assert float((off.var(0) / alike.variance).mean()) == pytest.approx(1, abs=0.03)
+    z = off / alike.variance.sqrt()
+    assert abs(float((z[:, 0] * z[:, 1]).mean())) < 0.03  # every band errs by itself
+
+
+def test_the_parts_give_the_errors_of_squares(alike):
+    """What was asked for, at every size, also where a star makes the errors uneven."""
+    for level, share in enumerate(SHARES, 1):
+        side = 2**level
+        corner = torch.cartesian_prod(
+            torch.arange(0, 72 - side + 1, side), torch.arange(0, 80 - side + 1, side)
+        )
+        rows, columns = (k[:, None] + torch.arange(side) for k in corner.T)
+        size = alike._errors("a", rows, columns)
+        got = _sums.variance_of(torch.full(size.shape[1:], side**-2.0), size)
+        cells = alike.variance[0][rows[..., None], columns[:, None]]
+        off = (got / (share * cells.mean((-1, -2)))).log()
+        assert float(off.abs().median()) < 0.03
+        assert float(off.abs().quantile(0.9)) < 0.1
+
+
+def test_sums_that_cannot_be_known(alike):
+    ra, dec = places((30.0, 40.0), (3.0, 40.0), (30.0, 400.0), sky=alike)
+    ra = torch.cat([ra, ra.new_tensor([math.nan])])
+    dec = torch.cat([dec, dec[:1]])
+    for band in alike.bands:
+        for m in alike.sum(band, ra, dec, within(0.5), 0.5):
+            assert m.isfinite().tolist() == [True, False, False, False]
+    # the corners of a square around it lie outside, but no weight does
+    edge = places((12.0, 40.0), sky=alike)
+    assert bool(alike.sum("a", *edge, within(0.5), 5.0)[1].isfinite())
+    blind = replace(alike, shared=None)
+    with pytest.raises(ValueError, match="does not say how far cells share"):
+        blind.sum("a", ra, dec, within(0.5), 0.5)
+    with pytest.raises(ValueError, match="does not say how far cells share"):
+        blind.draw()
+    with pytest.raises(ValueError, match="part 1 of the shared error"):
+        replace(alike, shared=(alike.shared[0], alike.shared[0][:, 1:]))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
