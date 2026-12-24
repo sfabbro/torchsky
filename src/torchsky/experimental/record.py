@@ -1649,8 +1649,8 @@ def calibrate(
         reach_arcsec: range of the first search for the shift, in whole cells. Two visits
             of one telescope can disagree by many pixels. Zero starts from the header.
         pointing_error: standard deviation of the pointing about the header before the fit,
-            in arcsec along each axis. Zero keeps the pointing, and then ``wcs`` can be
-            anything that an exposure takes.
+            in arcsec along each axis. Zero keeps the pointing. A header stays a header
+            and a ``WCS`` a ``WCS``; any other object comes back within one that moves it.
         gain_error: standard deviation of the gain about one before the fit; zero keeps it.
         background_error: the same for the background about zero.
         clip: see above.
@@ -1818,6 +1818,19 @@ def _coarse_shift(
     return float(best % n - reach), float(best // n - reach)
 
 
+@dataclass(frozen=True, eq=False)
+class _Moved:
+    """A pointing of any kind, moved by some cells of a target whose WCS is ``frame``."""
+
+    wcs: Any
+    frame: WCS
+    shift: tuple[float, float]
+
+    def pixel_to_world(self, x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
+        x, y = _place(self.wcs, self.frame, x, y)
+        return self.frame.pixel_to_world(x + self.shift[0], y + self.shift[1])
+
+
 def _moved(wcs: Any, target: Target, shift: tuple[float, float], image: Any) -> Any:
     """``wcs`` moved by ``shift`` cells of the target, without turning it.
 
@@ -1826,10 +1839,7 @@ def _moved(wcs: Any, target: Target, shift: tuple[float, float], image: Any) -> 
     header = isinstance(wcs, Mapping)
     old = _as_wcs(wcs)
     if not isinstance(old, WCS):
-        raise TypeError(
-            "calibrate moves a FITS header or a WCS; this is neither. "
-            "With pointing_error=0 the pointing stays"
-        )
+        return _Moved(wcs, target.wcs, shift)
     frame, device = target.wcs, old.crval.device
     lon, lat = (old._celestial_lon_axis + 1, old._celestial_lat_axis + 1)
 

@@ -1388,7 +1388,7 @@ def test_single_values_beside_a_star_do_not_pull_the_pointing():
     assert float(torch.hypot(table["dx_arcsec"], table["dy_arcsec"]).max()) < 7e-4
 
 
-def test_calibrate_moves_a_distorted_wcs_and_refuses_other_objects():
+def test_calibrate_moves_a_distorted_wcs_and_any_other_pointing():
     x, y, f = sources(80, seed=6)
     truth = blurred(ROUND, x, y, f)
     e = observe(truth, ROUND, n=1)[0]
@@ -1405,10 +1405,19 @@ def test_calibrate_moves_a_distorted_wcs_and_refuses_other_objects():
 
     class Opaque:
         def pixel_to_world(self, u, v):
-            return WCS(e.wcs).pixel_to_world(u, v)
+            return WCS(bent.wcs).pixel_to_world(u, v)
 
-    with pytest.raises(TypeError, match="neither"):
-        calibrate([replace(e, wcs=Opaque())], truth)
+    fixed, table = calibrate([replace(bent, wcs=Opaque())], truth)
+    u, v = torch.tensor([[0.0, 0.0, 140.0], [0.0, 140.0, 140.0]]).double()
+    for mine, want in zip(
+        fixed[0].wcs.pixel_to_world(u, v), WCS(e.wcs).pixel_to_world(u, v), strict=True
+    ):
+        assert float((mine - want).abs().max()) * 3600 < 2e-5
+    # and it can be moved again
+    again, now = calibrate(fixed, truth)
+    assert abs(float(table["dy_arcsec"])) == pytest.approx(0.01, rel=0.01)
+    assert abs(float(now["dy_arcsec"])) < 2e-5
+    assert torch.allclose(predict(truth, again[0]), e.data, atol=1e-4, equal_nan=True)
 
 
 def test_calibrate_refuses_an_empty_sky():

@@ -231,7 +231,8 @@ record = gather(exposures, target, sky=sky)
 
 Say what you know before: `pointing_error`, `gain_error` and `background_error` are the
 standard deviations of what the header states, and zero keeps it. Many surveys have
-already placed their exposures by the stars, so there `pointing_error=0.0` is right.
+already placed their exposures by the stars. Euclid's are right to about 0.01 arcseconds,
+so there `pointing_error=0.01` with `reach_arcsec=0` is a good choice.
 
 ### Take Out Noise That Stays on the Detector
 
