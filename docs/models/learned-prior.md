@@ -153,7 +153,7 @@ first sky corrects the pointing and the background of every exposure and finds i
 rays. The second one is made about the first, because the galaxies here are bright.
 
 ```python
-# fragment: `given` holds the exposures; `open_exposures` opens whole files of the archive
+# fragment: `given` holds the exposures that `open_exposures` opened
 sky = infer(gather(given, target), Learned())
 given, moved = calibrate(given, sky, gain_error=0.01, reject=8.0)
 sky = infer(gather(given, target, sky=sky), Learned())
@@ -167,9 +167,9 @@ have whole arrays instead of cutouts,
 sky.
 
 A fourth exposure of each filter, which no step has read, tells how good the sky is. The
-mean square of what the sky leaves in it is 1.16 to 1.41 times that of the noise, where the
+mean square of what the sky leaves in it is 1.18 to 1.43 times that of the noise, where the
 light is more than five times the noise. The best of three images that know only that
-nothing is negative leaves 1.44 to 2.08 times.
+nothing is negative leaves 1.48 to 1.98 times.
 
 ## How Well It Does
 

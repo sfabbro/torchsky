@@ -335,6 +335,12 @@ made-up fields with sources up to 3,000 times the noise and two blurs, one false
 above six sigma was left about the sky of `Around`, and about ten in each field about the
 cruder sky of `Positive` alone.
 
+[An example](../published-examples/jwst_supernova.py) finds a supernova of 30 nJy this way, in
+twelve JWST exposures of four dates that come from four detectors at four roll angles. It
+follows the source as it fades over ten weeks.
+
+![The place before and after, what is new, and the flux of the new source on three dates](../assets/gallery/examples/jwst_supernova.png)
+
 For the fluxes of known sources on both dates, measure each date about this sky. The
 shape of a galaxy then does not matter, because the flux is what a date shows beyond it.
 

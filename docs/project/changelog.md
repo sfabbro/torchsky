@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Sky.draw` gives another sky that is as likely. A third small network of `Learned` states
   the errors that cells share. Guide:
   [Measure an Aperture or a Shape](../models/learned-prior.md#measure-an-aperture-or-a-shape).
+- Example `jwst_supernova.py`: a supernova in GOODS-South, found and measured in twelve
+  public JWST exposures of four dates with `open_exposures`, `calibrate` and
+  `Record.change`. `jwst_learned_sky.py` opens its exposures with `open_exposures` too.
 - `calibrate` (experimental) moves a pointing of any kind, not only a FITS header, and
   `pointing_error` says how well it is known already. Zero keeps it.
 
