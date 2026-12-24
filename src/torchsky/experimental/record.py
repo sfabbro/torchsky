@@ -973,9 +973,8 @@ class Record:
         least = _ROUNDING * float(norm.max())
         ratio = signal / norm.clamp(min=_tiny(norm)).sqrt()
         ratio = torch.where(norm > least, ratio, 0.0)
-        peak = ratio == F.max_pool2d(ratio[None, None], 5, 1, 2)[0, 0]
         # between the cells it is higher, but never twice as high
-        peak &= ratio > snr / 2
+        peak = _tops(ratio) & (ratio > snr / 2)
         peak[[0, -1]] = False
         peak[:, [0, -1]] = False
         maps = torch.stack([signal, norm.clamp(min=max(least, _tiny(norm)))])
@@ -1042,6 +1041,10 @@ class Record:
         r = self._select(band)
         r = r._lit(None) if sky is None else r.residual(sky)
         device = _work_device(r.data)
+        ra_deg, dec_deg = (  # a list of numbers would come out in single precision
+            p if isinstance(p, Tensor) else torch.as_tensor(p, dtype=torch.float64)
+            for p in (ra_deg, dec_deg)
+        )
         data, weight, kernel = (
             _to(m[0], device, torch.float64) for m in (r.data, r.weight, r.kernel)
         )
@@ -1050,7 +1053,7 @@ class Record:
             radius = max(1, min(radius, math.ceil(radius_arcsec / pitch)))
         kernel = _grow(kernel, kernel.shape[-1] + _NODES)  # room to read its border
         x, y = self.target.wcs.world_to_pixel(
-            *(_to(torch.as_tensor(p), device, torch.float64) for p in (ra_deg, dec_deg))
+            *(_to(p, device, torch.float64) for p in (ra_deg, dec_deg))
         )
         rounding = 10 * torch.finfo(r.data.dtype).eps
         solved = _solve_fluxes(
@@ -1062,6 +1065,16 @@ class Record:
             pairs, values * pitch**4, (n, n), check_invariants=False
         )
         return Fluxes(flux * pitch**2, error * pitch**2, covariance, ra_deg, dec_deg)
+
+
+def _tops(values: Tensor) -> Tensor:
+    """The cells that none within two rows and columns exceeds. Of equal ones the first
+    counts, so that a source in the middle between two cells is found once."""
+    v = F.pad(values[None, None], (2, 2, 2, 2), value=-math.inf)
+    highest = F.max_pool2d(v, 5, 1)[0, 0]
+    above = F.max_pool2d(v[..., :-3, :], (2, 5), 1)[0, 0]
+    left = F.max_pool2d(v[..., 2:-2, :-3], (1, 2), 1)[0, 0]
+    return (values == highest) & (values > torch.maximum(above, left))
 
 
 def _stamps(knots: Tensor, x: Tensor, y: Tensor, radius: int) -> Tensor:
@@ -1617,6 +1630,7 @@ def calibrate(
     sky: Sky,
     *,
     reach_arcsec: float = 1.0,
+    pointing_error: float = math.inf,
     gain_error: float = math.inf,
     background_error: float = math.inf,
     clip: float = 4.0,
@@ -1634,6 +1648,9 @@ def calibrate(
         sky: the sky they are compared with.
         reach_arcsec: range of the first search for the shift, in whole cells. Two visits
             of one telescope can disagree by many pixels. Zero starts from the header.
+        pointing_error: standard deviation of the pointing about the header before the fit,
+            in arcsec along each axis. Zero keeps the pointing, and then ``wcs`` can be
+            anything that an exposure takes.
         gain_error: standard deviation of the gain about one before the fit; zero keeps it.
         background_error: the same for the background about zero.
         clip: see above.
@@ -1645,16 +1662,18 @@ def calibrate(
         and ``dy_arcsec`` along the axes of the target, ``gain`` and ``background``, each
         with its ``_error``, and ``rejected``, the number of values left out.
     """
-    for name, value in (
-        ("gain_error", gain_error),
-        ("background_error", background_error),
-    ):
+    errors = {
+        "pointing_error": pointing_error,
+        "gain_error": gain_error,
+        "background_error": background_error,
+    }
+    for name, value in errors.items():
         if not value >= 0:
             raise ValueError(f"{name} must be zero or more")
     out, rows = [], []
     for e in exposures:
         fixed, row = _calibrate(
-            e, sky, reach_arcsec, (gain_error, background_error), clip, reject
+            e, sky, reach_arcsec, tuple(errors.values()), clip, reject
         )
         out.append(fixed)
         rows.append(row)
@@ -1669,7 +1688,7 @@ def _calibrate(
     e: Exposure,
     sky: Sky,
     reach_arcsec: float,
-    known: tuple[float, float],
+    known: tuple[float, ...],
     clip: float,
     reject: float | None,
 ) -> tuple[Exposure, Tensor]:
@@ -1689,13 +1708,12 @@ def _calibrate(
     )
     if d.numel() < 8:
         raise ValueError(f"an exposure of {e.band} has no values on the sky's target")
-    first = (
-        _coarse_shift(e, sky, maps, reach_arcsec) if reach_arcsec > 0 else (0.0, 0.0)
-    )
-    free = torch.tensor([s != 0 for s in (1.0, 1.0, *known)], device=device)
-    prior = torch.tensor(
-        [0.0, 0.0, *(1 / s**2 if s else 0.0 for s in known)], dtype=dtype
-    )
+    points = known[0] > 0
+    search = points and reach_arcsec > 0
+    first = _coarse_shift(e, sky, maps, reach_arcsec) if search else (0.0, 0.0)
+    known = (known[0] / pitch, known[0] / pitch, *known[1:])
+    free = torch.tensor([s != 0 for s in known], device=device)
+    prior = torch.tensor([1 / s**2 if s else 0.0 for s in known], dtype=dtype)
     prior, p = (
         prior.to(device),
         torch.tensor([*first, 1.0, 0.0], dtype=dtype).to(device),
@@ -1756,7 +1774,9 @@ def _calibrate(
         data=(e.data - level) / gain,
         variance=e.variance / gain**2,
         photon=e.photon / gain,
-        wcs=_moved(e.wcs, target, (shift_x, shift_y), tuple(e.data.shape)),
+        wcs=_moved(e.wcs, target, (shift_x, shift_y), tuple(e.data.shape))
+        if points
+        else e.wcs,
         mask=keep,
     )
     rejected = 0 if reject is None else far.numel()
@@ -1806,7 +1826,10 @@ def _moved(wcs: Any, target: Target, shift: tuple[float, float], image: Any) -> 
     header = isinstance(wcs, Mapping)
     old = _as_wcs(wcs)
     if not isinstance(old, WCS):
-        raise TypeError("calibrate moves a FITS header or a WCS; this is neither")
+        raise TypeError(
+            "calibrate moves a FITS header or a WCS; this is neither. "
+            "With pointing_error=0 the pointing stays"
+        )
     frame, device = target.wcs, old.crval.device
     lon, lat = (old._celestial_lon_axis + 1, old._celestial_lat_axis + 1)
 

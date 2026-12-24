@@ -161,33 +161,42 @@ nothing is negative leaves 1.44 to 2.08 times.
 
 ## How Well It Does
 
-The table compares it with classical skies, in F277W, on three JWST fields that no
-training has read. It gives the squared error of the sky over that of the best classical
-one, by the signal-to-noise ratio of a cell. Below 1 the learned prior is better.
+The table compares it with classical skies on 45 public fields that no training has read:
+blank sky, galaxies, clusters, nebulae and stars, from 0.27 to 22 micron. No training has
+read any exposure of Euclid. An entry is the squared error of the sky over that of the best
+classical one, in the median of the filters of all fields, by the signal-to-noise ratio that
+the given exposures show over one blur. Below 1 the learned prior is better.
 
-| Field | Exposures | Below 1 | 1 to 3 | 3 to 10 | 10 to 50 | 50 to 200 | Above 200 |
-|---|---|---|---|---|---|---|---|
-| SMACS 0723, a cluster of galaxies | 1 | 0.46 | 0.62 | 0.78 | 0.88 | 0.85 | 0.92 |
-| SMACS 0723, a cluster of galaxies | 4 | 0.40 | 0.56 | 0.52 | 0.41 | 0.28 | 0.27 |
-| NGDEEP, blank sky | 1 | 0.72 | 0.70 | 0.73 | 0.63 | 0.36 | 0.63 |
-| NGDEEP, blank sky | 4 | 0.63 | 0.69 | 0.68 | 0.75 | 0.84 | 0.52 |
-| Stephan's Quintet, nearby galaxies | 1 | 0.33 | 0.63 | 0.78 | 0.84 | 0.91 | 1.08 |
-| Stephan's Quintet, nearby galaxies | 3 | 0.30 | 0.66 | 0.74 | 0.90 | 0.42 | 0.00 |
+| Telescope | Fields | Exposures | Below 1 | 1 to 3 | 3 to 10 | 10 to 50 | 50 to 200 | Above 200 |
+|---|---|---|---|---|---|---|---|---|
+| JWST | 18 | 1 | 0.48 | 0.37 | 0.51 | 0.55 | 0.65 | 0.95 |
+| JWST | 18 | 3 | 0.58 | 0.56 | 0.52 | 0.56 | 0.75 | 0.77 |
+| Hubble, beside JWST | 6 | 1 | 0.88 | 0.75 | 0.64 | 0.67 | 0.87 | 1.05 |
+| Hubble, beside JWST | 2 | 3 | 1.26 | 1.19 | 0.99 | 0.83 | 1.04 | 1.75 |
+| CFHT MegaCam | 6 | 1 | 0.14 | 0.68 | 0.65 | 0.78 | 0.69 | 0.88 |
+| CFHT MegaCam | 4 | 3 |  |  |  | 0.69 | 0.67 | 0.81 |
+| WISE | 10 | 1 | 0.58 | 0.41 | 0.58 | 1.03 | 1.30 | 1.15 |
+| WISE | 10 | 3 | 0.76 | 0.60 | 0.63 | 0.94 | 1.07 | 1.05 |
+| Euclid | 11 | 1 | 0.35 | 0.29 | 0.40 | 0.64 | 0.81 |  |
+| Euclid | 11 | 2 or 3 | 0.42 | 0.37 | 0.43 | 0.70 | 0.69 |  |
 
 - **How the error is measured.** Two halves of the other exposures check each sky. The
-  product of what it leaves in the one and in the other holds no noise on average. The last
-  entry of the table came out at zero.
-- **What it is compared with.** The best classical sky is picked afterwards for each entry,
-  from six coadds with different smoothing and from fits by `Positive` of up to 640 steps.
-  No user could pick so well. The learned prior had the two passes that
-  [bright sources](#bright-sources) need, and always the same settings.
-- **Where a classical fit does better.** In F090W the pixels of JWST are wide for the blur.
-  From one exposure of a star field, `Positive` with 1,280 steps on cells half as wide had
-  0.7 times the squared error of the learned prior at a signal-to-noise ratio of 10 to 50,
-  and 0.6 times between 50 and 200.
-- **Its stated error.** It tends to be too large. On six other JWST and Hubble fields that
-  no training has read, the stated variance is in the median 1.7 times the squared error of
-  a filter at one brightness, and within a factor of two of it in 54% of the cases.
+  product of what it leaves in the one and in the other holds no noise on average.
+- **What it is compared with.** The best classical sky is picked afterwards for each entry of
+  each filter, from eight coadds with different smoothing and from up to 60 fits by
+  `Positive` of 5 to 2,560 steps, some on cells half as wide. No user could pick so well. The
+  learned prior had the two passes that [bright sources](#bright-sources) need, and always
+  the same settings.
+- **Where a classical fit does as well.** Bright stars in WISE's images gain nothing, and
+  neither do Hubble's filters from three exposures, though only three filters tell. In the
+  Galactic centre, where the stars crowd, the median ratio of all entries is 1.03. In F090W
+  the pixels of JWST are wide for the blur. There, from one exposure of a star field,
+  `Positive` with 1,280 steps on cells half as wide had 0.6 to 0.7 times the squared error of
+  the learned prior above a signal-to-noise ratio of 10.
+- **Its stated error.** It tends to be too large. Up to a signal-to-noise ratio of 200, the
+  stated variance of JWST and Hubble is in the median 1.2 to 1.4 times the squared error of a
+  filter at one brightness, that of WISE 1.0 to 1.8 times, that of MegaCam 0.8 to 1.6 times
+  and that of Euclid 0.7 to 2.0 times. In 68% of all cases it is within a factor of two.
 - **Its cost.** A target of 1,068 by 1,068 cells in five filters takes 32 seconds on four
   CPU cores, after its record is gathered. One core needs 14 seconds for a million cells of
   one filter.
@@ -221,11 +230,19 @@ sky = infer(gather([*exposures, blank], target), Learned())
 mean, variance = sky.image(planned.band)
 ```
 
-Such a guess is as good as the colours of the sources are usual. On 18 JWST fields that no
-training has read, the light of a filter without exposures was off by 40 to 64%, as a root
-mean square over the pixels of one brightness. A power law through the two nearest filters
-was off by 44 to 60%. The stated variance was twice the real squared error in the median.
-It was within a factor of two of it in 38% of the cases.
+Such a guess is as good as the colours of the sources are usual. On the test fields
+[above](#how-well-it-does), the light of a filter without exposures was off by this much, as a
+root mean square over the pixels of one brightness, in the median:
+
+| Filter of | This prior | A power law through the two nearest filters |
+|---|---|---|
+| JWST | 45% | 49% |
+| Hubble | 59% | 117% |
+| CFHT MegaCam | 20% | 21% |
+| WISE | 58% | 55% |
+| Euclid | 53% | 36% |
+
+The stated variance was 1.2 to 3.1 times the real squared error in the median.
 
 ### A Filter That It Does Not Know
 
@@ -285,6 +302,10 @@ because a record keeps only the ways in which the blurs of its exposures differ.
   read. In F115W exposures of one JWST field, the mean over 64 by 64 pixels had 29 times the
   variance that white noise would give it. The stated error knows nothing of this, so check
   faint light that is wide against other exposures.
+- **A far wider blur needs a target of its own.** Filters whose blurs differ by up to about
+  five times share a target well. The blur of CFHT's MegaCam is often more than ten times as
+  wide as that of JWST. On cells made for JWST, the learned rule stated variances about nine
+  times too large for its filters, and the final sky was no better than a classical one.
 - **A guess is not a measurement.** Where the exposures say little, the sky is what usually
   is there. A faint source of a rare kind comes out too low or too smooth until the data
   outweigh the prior. Look at `Record.residual` before you claim something new, and at

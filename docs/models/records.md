@@ -229,6 +229,10 @@ print(table["dx_arcsec"], table["dx_arcsec_error"], table["rejected"])
 record = gather(exposures, target, sky=sky)
 ```
 
+Say what you know before: `pointing_error`, `gain_error` and `background_error` are the
+standard deviations of what the header states, and zero keeps it. Many surveys have
+already placed their exposures by the stars, so there `pointing_error=0.0` is right.
+
 ### Take Out Noise That Stays on the Detector
 
 A part of the noise can stay on the pixels of a detector from one exposure to the next,

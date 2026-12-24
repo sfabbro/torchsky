@@ -720,6 +720,30 @@ def test_detect_reads_between_the_cells():
     assert float((found["flux"] / PITCH**2 / 60 - 1).abs().max()) < 0.01
 
 
+def test_a_source_between_two_equal_cells_counts_once():
+    values = torch.zeros(12, 14)
+    values[3, 4:6] = 5.0  # side by side
+    values[7:10:2, 9] = 4.0  # two rows apart, with less between them
+    values[8, 9] = 1.0
+    values[0, 0] = 3.0
+    found = torch.nonzero(rec._tops(values) & (values > 2)).tolist()
+    assert found == [[0, 0], [3, 4], [7, 9]]
+    # without equals, the tops are those that no neighbour exceeds
+    values = torch.rand(60, 70, generator=torch.Generator().manual_seed(0))
+    alone = values == torch.nn.functional.max_pool2d(values[None], 5, 1, 2)[0]
+    assert torch.equal(rec._tops(values), alone) and int(alone.sum()) > 100
+
+
+def test_measure_takes_positions_of_any_kind():
+    x, y, f = (torch.tensor([v]) for v in (150.3, 171.6, 500.0))
+    record = gather(observe(blurred(ROUND, x, y, f), ROUND, n=2), GRID)
+    ra, dec = GRID.wcs.pixel_to_world(x.double(), y.double())
+    found = record.measure(BAND, ra.numpy(), dec.tolist())
+    same = record.measure(BAND, ra, dec)
+    assert torch.equal(found.flux, same.flux)
+    assert torch.equal(found.ra_deg, ra) and isinstance(found.dec_deg, torch.Tensor)
+
+
 @pytest.mark.parametrize(
     ("other", "snr"), [(ROUND, 6.0), (WIDE, 10.0)], ids=["one blur", "two blurs"]
 )
@@ -1297,6 +1321,43 @@ def test_calibrate_keeps_what_is_known():
     assert torch.equal(fixed[0].data[fixed[0].keep], bent[0].data[bent[0].keep])
     _, tied = calibrate(bent, truth, gain_error=1e-4)
     assert abs(float(tied["gain"]) - 1) < 0.5 * abs(float(free["gain"]) - 1)
+
+
+def test_calibrate_keeps_the_pointing_or_knows_it():
+    x, y, f = sources(80, seed=6)
+    truth = blurred(ROUND, x, y, f)
+    e = observe(truth, ROUND, n=1)[0]
+
+    class Opaque:
+        def pixel_to_world(self, u, v):
+            return WCS(e.wcs).pixel_to_world(u, v)
+
+    place = Opaque()
+    bent = replace(e, data=1.03 * e.data + 0.05, wcs=place)
+    (fixed,), table = calibrate([bent], truth, pointing_error=0.0)
+    assert fixed.wcs is place
+    assert float(table["dx_arcsec"]) == float(table["dy_arcsec_error"]) == 0.0
+    assert float(table["gain"]) == pytest.approx(1.03, abs=5e-4)
+    assert float(table["background"]) == pytest.approx(0.05, abs=1e-3)
+    # with everything known, only outliers are looked for
+    data = e.data.clone()
+    data[70, 80] += 5.0
+    kept = dict(pointing_error=0.0, gain_error=0.0, background_error=0.0)
+    (fixed,), table = calibrate([replace(e, data=data)], truth, reject=6.0, **kept)
+    assert int(table["rejected"]) == int(e.keep[70, 80]) and not fixed.keep[70, 80]
+    assert torch.equal(fixed.data, data)
+
+    # what is known before counts by its error, as in a weighted mean
+    known = float(calibrate([e], truth)[1]["dy_arcsec_error"])
+    moved = replace(e, wcs=e.wcs | {"CRVAL2": e.wcs["CRVAL2"] + 4 * known / 3600})
+    _, free = calibrate([moved], truth)
+    _, tied = calibrate([moved], truth, pointing_error=known)
+    half = float(free["dy_arcsec"]) / 2
+    assert abs(half) > known
+    assert float(tied["dy_arcsec"]) == pytest.approx(half, rel=0.05)
+    assert float(tied["dy_arcsec_error"]) == pytest.approx(known / 2**0.5, rel=0.02)
+    with pytest.raises(ValueError, match="pointing_error"):
+        calibrate([e], truth, pointing_error=-1.0)
 
 
 def test_calibrate_rejects_cosmic_rays_and_nothing_else():
