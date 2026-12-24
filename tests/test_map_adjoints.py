@@ -54,6 +54,24 @@ def _simple_header(
     }
 
 
+@pytest.fixture(autouse=True)
+def _seed() -> None:
+    torch.manual_seed(0)
+
+
+def _assert_adjoint(x: torch.Tensor, ax: torch.Tensor) -> None:
+    """``<A x, y> == <x, A^T y>`` for a random ``y``, to the round-off of float32.
+
+    The terms of both sums have random signs, so a sum can come out far smaller than its
+    round-off. That is a part of ``|A x| |y|``, not of the sum.
+    """
+    y = torch.randn_like(ax)
+    (adjoint,) = torch.autograd.grad(ax, x, y)
+    ax, x, y, adjoint = (v.detach().double() for v in (ax, x, y, adjoint))
+    error = (ax * y).sum() - (x * adjoint).sum()
+    assert float(error.abs() / (ax.norm() * y.norm())) < 1e-6
+
+
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("kernel_name", ["nearest", "bilinear", "lanczos3"])
 @pytest.mark.parametrize("value_semantics", ["surface_brightness", "flux"])
@@ -104,20 +122,7 @@ def test_interpolation_resampler_adjoint(
         f"y_pred is completely zero for {kernel_name} ({value_semantics})"
     )
 
-    # y is a random target-space dual vector
-    y = torch.randn_like(y_pred)
-
-    # Dot product in target space: <A(x), y>
-    val1 = torch.sum(y_pred * y)
-
-    # Compute gradient (adjoint): A^T(y)
-    val1.backward()
-
-    # x.grad is A^T(y). Dot product in source space: <x, A^T(y)>
-    val2 = torch.sum(x * x.grad)
-
-    # Verify <A(x), y> == <x, A^T(y)>
-    torch.testing.assert_close(val1, val2, rtol=1e-4, atol=1e-4)
+    _assert_adjoint(x, y_pred)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -166,13 +171,7 @@ def test_conservative_polygon_remapper_adjoint(
         f"y_pred is completely zero for conservative_polygon ({value_semantics})"
     )
 
-    y = torch.randn_like(y_pred)
-    val1 = torch.sum(y_pred * y)
-    val1.backward()
-
-    val2 = torch.sum(x * x.grad)
-
-    torch.testing.assert_close(val1, val2, rtol=1e-4, atol=1e-4)
+    _assert_adjoint(x, y_pred)
 
 
 def _project_and_assert_adjoint(
@@ -223,11 +222,7 @@ def _project_and_assert_adjoint(
         f"y_pred is completely zero for {type(geometry).__name__}/{resampling_kernel} ({value_semantics})"
     )
 
-    y = torch.randn_like(y_pred)
-    val1 = torch.sum(y_pred * y)
-    val1.backward()
-    val2 = torch.sum(x * x.grad)
-    torch.testing.assert_close(val1, val2, rtol=1e-4, atol=1e-4)
+    _assert_adjoint(x, y_pred)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
