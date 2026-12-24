@@ -1,0 +1,288 @@
+"""The light that a trail adds to the pixels under it: a profile across, a brightness along.
+
+Stars on the trail must not enter it, or taking the model out would remove their light. So
+the brightness comes from medians over rows, rows that stick out of their neighbourhood do
+not count, and each segment is drawn towards the level around it by as much as the trail is
+steady.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+
+from ._detector import FWHM
+
+if TYPE_CHECKING:
+    from ._fit import Line
+
+# Width up to which a trail has the wings of a star: they reach further the brighter it is.
+_NARROW = 12.0
+# Rounds of level, profile and brightness in turn.
+_ROUNDS = 3
+# Pixels that the level beside a segment needs.
+_LEVEL = 60
+# Error of the model itself, as a share of the light.
+_MODEL = 0.03
+# Out to this many widths from the centre the profile may have any shape, so that the noise
+# of a faint trail makes it neither brighter nor fainter. Beyond it, it may only fall, and
+# ends where it is lost in the noise.
+_CORE = 1.25
+# Square of 1.2533: the variance of a median over that of a mean.
+_MEDIAN_VARIANCE = 1.571
+
+
+@dataclass(frozen=True, eq=False)
+class Light:
+    """What a line of light adds to the pixels under it, in units of the noise of the sky.
+
+    Args:
+        rows: ``(N,)`` rows of the pixels.
+        columns: ``(N,)`` their columns.
+        mean: ``(N,)`` light on each.
+        variance: ``(N,)`` how uncertain that is.
+        radius: distance from the centre in pixels at which the light is lost in the noise.
+        along: ``(S,)`` brightness of the centre, one per segment of the lit part.
+        distance: ``(R,)`` distances from the centre in pixels.
+        profile: ``(R,)`` light at these distances, as a share of the brightness.
+    """
+
+    rows: Tensor
+    columns: Tensor
+    mean: Tensor
+    variance: Tensor
+    radius: float
+    along: Tensor
+    distance: Tensor
+    profile: Tensor
+
+
+def trail_light(
+    line: Line,
+    shape: tuple[int, int],
+    *,
+    curve: Tensor | None = None,
+    along: Tensor | None = None,
+    profile: Tensor | None = None,
+) -> Tensor:
+    """The light of a trail as an image, with a gradient in what describes the trail.
+
+    A fit that solves for the sky and the trail together starts from the measured trail,
+    adds this image to its own, and gives those parts of the trail that it wants to change.
+
+    Args:
+        line: a trail with its light, one of :attr:`Defects.trails`.
+        shape: rows and columns of the detector.
+        curve: ``(3,)`` the centre of the trail in place of ``line.path.curve``.
+        along: ``(S,)`` the brightness of its segments in place of ``line.light.along``.
+        profile: ``(R,)`` its profile in place of ``line.light.profile``.
+
+    Returns:
+        ``(H, W)`` in units of the noise of the sky. It is zero further from the trail than
+        ``line.light.radius``.
+
+    Raises:
+        ValueError: if the light of the line was not measured.
+    """
+    light, path = line.light, line.path
+    if light is None:
+        raise ValueError("the light of this line was not measured")
+    bright = light.along if along is None else along
+    across = light.profile if profile is None else profile
+    if curve is None:
+        curve = bright.new_tensor(path.curve)
+    major, minor = (
+        (light.rows, light.columns) if path.steep else (light.columns, light.rows)
+    )
+    distance = path.distance(major, minor, curve)
+    value = _along(bright, major - path.first, path.segment)
+    value = value * _across(across, light.distance, distance)
+    image = value.new_zeros(shape)
+    return image.index_put((light.rows, light.columns), value, accumulate=True)
+
+
+def _along(bright: Tensor, row: Tensor, size: int) -> Tensor:
+    """Brightness at rows of the lit part: linear between the middles of the segments."""
+    place = row.float() / size - 0.5
+    before = place.floor().long().clamp(0, len(bright) - 1)
+    after = (before + 1).clamp(0, len(bright) - 1)
+    share = (place - before).clamp(0, 1)
+    return bright[before] * (1 - share) + bright[after] * share
+
+
+def _across(profile: Tensor, places: Tensor, distance: Tensor) -> Tensor:
+    """The profile at any distance: linear between the centres of the rings."""
+    places = places.to(distance.dtype)
+    inner = (torch.searchsorted(places, distance.detach()) - 1).clamp(
+        0, len(places) - 2
+    )
+    width = (places[inner + 1] - places[inner]).clamp_min(1e-3)
+    share = ((distance - places[inner]) / width).clamp(0, 1)
+    return profile[inner] * (1 - share) + profile[inner + 1] * share
+
+
+def measure_light(residual: Tensor, weight: Tensor, line: Line) -> Light:
+    """Profile and brightness of a fitted line, with their errors.
+
+    Args:
+        residual: ``(H, W)`` data minus sky, in units of the noise.
+        weight: ``(H, W)`` one for a value to use, zero otherwise.
+        line: the line.
+
+    Returns:
+        Its light.
+    """
+    path, device = line.path, residual.device
+    reach = _reach(line)
+    rows, columns, away, along = path.pixels(
+        (residual.shape[0], residual.shape[1]), reach, device
+    )
+    value, used = residual[rows, columns], weight[rows, columns]
+    row = along - path.first
+    segment = row // path.segment
+    count = (path.last - path.first) // path.segment + 1
+    distance = away.abs()
+    edges = _rings(line.fwhm, reach).to(device)
+    rings = len(edges) - 1
+    ring = torch.bucketize(distance, edges[1:-1], right=True)
+
+    def summed(size: int, index: Tensor, x: Tensor) -> Tensor:
+        return torch.zeros(size, device=device).index_add_(0, index, x)
+
+    number = summed(rings, ring, torch.ones_like(distance))
+    centre = torch.where(
+        number > 0,
+        summed(rings, ring, distance) / number.clamp_min(1),
+        (edges[1:] + edges[:-1]) / 2,
+    )
+    far = distance > 0.75 * reach
+    within = int((centre <= _CORE * line.fwhm).sum())
+    profile = torch.exp(-0.5 * (distance / (line.fwhm / FWHM)) ** 2)
+    bright = torch.full((count,), max(line.peak, 1e-3), device=device)
+    error = bright
+    level = torch.zeros(count, device=device)
+    fair = torch.ones(count * path.segment, dtype=torch.bool, device=device)
+    for round_ in range(_ROUNDS):
+        light = bright[segment] * profile
+        if round_:
+            use = used * (
+                (value - level[segment] - light).abs() < 4 * (1 + 0.25 * light)
+            )
+        else:
+            use = used * (value.abs() < 7 + 3 * light)
+        # The level on both sides of each segment.
+        beside = summed(count, segment, use * far)
+        level = summed(count, segment, use * far * value) / beside.clamp_min(1)
+        known = beside > _LEVEL
+        level = torch.where(known, level, level[known].median() if known.any() else 0.0)
+        excess = value - level[segment]
+        # Across: the brightness of every ring, by least squares.
+        told = use * fair[row]
+        across = summed(rings, ring, told * bright[segment] * excess)
+        weights = summed(rings, ring, told * bright[segment] ** 2).clamp_min(1e-6)
+        across, across_error = across / weights, weights.rsqrt()
+        lost = torch.nonzero((across < 1.5 * across_error)[within:])
+        cut = within + int(lost[0, 0]) if len(lost) else rings - 1
+        across = torch.where(torch.arange(rings, device=device) < cut, across, 0.0)
+        across = _falling(across, within)
+        profile = _across(across, centre, distance)
+        # Along: the brightness of every row, then of every segment.
+        core = (profile > 0.05 * profile.max()) * (use if round_ else used)
+        weights = summed(len(fair), row, core * profile * profile)
+        ratio = summed(len(fair), row, core * excess * profile) / weights.clamp_min(
+            1e-6
+        )
+        seen = weights > 0.3 * weights[weights > 0].median()
+        found = _brightness(
+            ratio.view(count, -1), weights.view(count, -1), seen.view(count, -1)
+        )
+        if found is None:
+            break
+        bright, error, fair = found
+    here = _along(bright, row, path.segment)
+    mean = here * profile
+    radius = float(edges[min(cut, rings)])
+    variance = (
+        (error[segment] * profile) ** 2
+        + (here * _across(across_error, centre, distance)) ** 2
+        + (_MODEL * mean) ** 2
+    )
+    lit = (distance <= radius + 1) & (mean > 0)
+    return Light(
+        rows=rows[lit],
+        columns=columns[lit],
+        mean=mean[lit],
+        variance=variance[lit],
+        radius=radius,
+        along=bright,
+        distance=centre,
+        profile=across,
+    )
+
+
+def _reach(line: Line) -> int:
+    """How far from the centre the pixels are read."""
+    if line.fwhm >= _NARROW:
+        return int(3.2 * line.fwhm)
+    wings = 14 * math.log1p(max(line.peak, 0)) + 3 * line.fwhm
+    return max(40, int(min(90, wings)))
+
+
+def _rings(fwhm: float, reach: int) -> Tensor:
+    """Edges of the rings: half a pixel wide in the core, wider and wider beyond it."""
+    core = torch.arange(0, 1.5 * fwhm, 0.5)
+    wings = 1.5 * fwhm + torch.cumsum(torch.linspace(0.75, reach / 6, 14), 0)
+    edges = torch.cat((core, wings))
+    return torch.cat((edges[edges < reach - 1], edges.new_tensor([float(reach)])))
+
+
+def _falling(across: Tensor, within: int) -> Tensor:
+    """The profile with wings that never rise, from ring ``within`` on."""
+    if within >= len(across):
+        return across
+    wings = torch.cummin(across[max(within - 1, 0) :], 0).values[1 if within else 0 :]
+    return torch.cat((across[:within], wings))
+
+
+def _brightness(
+    ratio: Tensor, weight: Tensor, seen: Tensor
+) -> tuple[Tensor, Tensor, Tensor] | None:
+    """Brightness of the segments, its error, and the rows without a star on them.
+
+    Args:
+        ratio: ``(S, R)`` light over profile for the ``R`` rows of each segment.
+        weight: ``(S, R)`` one over its variance.
+        seen: ``(S, R)`` Boolean, ``True`` for rows with enough pixels.
+    """
+    count, rows = ratio.shape
+    variance = 1 / weight.clamp_min(1e-6)
+    good = seen.sum(1) > rows // 4
+    if good.sum() < 3:
+        return None
+    middle = torch.where(seen, ratio, torch.nan).nanmedian(1).values
+    middle = torch.where(good, middle, torch.nan)
+    typical = float(middle.nanmedian())
+    half = 2 if count >= 5 else 1
+    near = F.pad(middle[None, None], (half, half), value=torch.nan)[0, 0]
+    around = near.unfold(0, 2 * half + 1, 1).nanmedian(1).values
+    around = torch.nan_to_num(around, nan=typical)
+    noise = torch.where(seen, 1 / variance, 0.0).sum(1).clamp_min(1e-6).reciprocal()
+    noise = torch.where(good, _MEDIAN_VARIANCE * noise, torch.nan)
+    scatter = float(((middle - around) ** 2).nanmedian()) * 2.2
+    change = max(scatter - float(noise.nanmedian()) * 0.8, 0.0) + (0.01 * typical) ** 2
+    change = max(change, 1e-12)
+    around = around[:, None]
+    limit = (variance + change + (_MODEL * around) ** 2).sqrt()
+    # A star is always positive, so the cut is tighter above.
+    fair = seen & (ratio - around < 2.5 * limit) & (ratio - around > -4 * limit)
+    weight = torch.where(fair, 1 / variance, 0.0)
+    total = weight.sum(1)
+    mean = (ratio * weight).sum(1) / total.clamp_min(1e-6)
+    prior = 1 / change
+    bright = (mean * total + around[:, 0] / change) / (total + prior)
+    return bright, (total + prior).rsqrt(), (fair | ~seen).view(-1)

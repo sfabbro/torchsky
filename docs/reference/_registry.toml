@@ -413,6 +413,13 @@ related = ["models/exposure_fit.md"]
 intro = "Work under test, outside the stable API. Names may change or disappear without a deprecation period; a module is promoted once it has been tested on real data."
 
 [[module]]
+name = "torchsky.experimental.defects"
+slug = "experimental-defects"
+tier = "experimental"
+related = ["models/find-defects.md", "models/records.md"]
+intro = "What is wrong with the pixels of a single exposure: cosmic rays, trails of satellites and aircraft, bad columns, dead pixels and full wells, as quality bits, log odds, and the light that trails add with its variance. The image is never changed."
+
+[[module]]
 name = "torchsky.experimental.exposure_fit"
 slug = "experimental-exposure-fit"
 tier = "experimental"
