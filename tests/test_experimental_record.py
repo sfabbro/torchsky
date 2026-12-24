@@ -772,7 +772,7 @@ def test_residual_and_change_find_what_is_new(other, snr):
     late, early = (gather(e, GRID, sky=sky) for e in (after, before))
     one(late.change(early, sky).detect(BAND, snr))
     one(early.change(late, sky).detect(BAND, snr, negative=True), -1.0)
-    assert late.change(early, sky).detect(BAND, 6.0, negative=True)["snr"].numel() == 0
+    assert late.change(early, sky).detect(BAND, snr, negative=True)["snr"].numel() == 0
 
 
 @pytest.mark.parametrize("sharp", [ROUND, VARYING], ids=["one mode", "three modes"])

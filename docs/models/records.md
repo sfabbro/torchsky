@@ -328,6 +328,10 @@ appeared = change.detect("F277W", snr=6)
 vanished = change.detect("F277W", snr=6, negative=True)
 ```
 
+An error of this sky, however small, can pass for a change beside a very bright source:
+in simulated fields a few appear at 6 to 18 sigma, all within about five cells of a
+source that is itself measured at 1,000 sigma or more. Look twice at what is found there.
+
 ### A Blur That Changes Over the Detector
 
 Give the blur as several tables and a function that returns their coefficients at
