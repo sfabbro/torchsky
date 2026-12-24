@@ -735,6 +735,14 @@ def test_a_source_between_two_equal_cells_counts_once():
     assert torch.equal(rec._tops(values), alone) and int(alone.sum()) > 100
 
 
+def test_nothing_to_find_is_an_empty_list():
+    x, y, f = (torch.tensor([v]) for v in (150.3, 171.6, 500.0))
+    record = gather(observe(blurred(ROUND, x, y, f), ROUND, n=2), GRID)
+    found = record.detect(BAND, 1e9)
+    assert [v.shape for v in found.values()] == [(0,)] * 4
+    assert record.measure(BAND, found["ra_deg"], found["dec_deg"]).flux.numel() == 0
+
+
 def test_measure_takes_positions_of_any_kind():
     x, y, f = (torch.tensor([v]) for v in (150.3, 171.6, 500.0))
     record = gather(observe(blurred(ROUND, x, y, f), ROUND, n=2), GRID)

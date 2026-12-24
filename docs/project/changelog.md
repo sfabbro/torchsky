@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Record.detect` (experimental) counted a source twice when it lay in the middle between
   two cells of equal value.
+- `Record.detect` (experimental) returns empty lists if nothing reaches half of the
+  threshold. It ended in an error.
 
 ## [0.7.0rc1] - Unreleased
 
