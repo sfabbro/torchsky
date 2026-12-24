@@ -31,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Exposure(doubt=...)` (experimental) marks values that a cosmic ray may have hit.
   `calibrate` with `reject` takes back those that the sky explains. `open_exposures` marks
   them from the flags of Hubble and Euclid, which also cover the middles of bright stars.
+- `Record.motion` (experimental): how far a source lies from where a sky has it on one date,
+  and how much brighter it is, with the errors of both and what they share. Sources that lie
+  close together are solved for together. `calibrate(motion_error=...)` lets single stars
+  move by themselves, so that a bright one that moved does not take the pointing of its
+  exposures with it. Guide: [Measure How Stars Move](../models/records.md#measure-how-stars-move).
 - Example `jwst_supernova.py`: a supernova in GOODS-South, found and measured in twelve
   public JWST exposures of four dates with `open_exposures`, `calibrate` and
   `Record.change`. `jwst_learned_sky.py` opens its exposures with `open_exposures` too.
@@ -44,7 +49,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exposures of JWST at seven roll angles, which need 14 kernels, took 19.5 seconds and take
   1.8. `infer`, `Record.change` and `Record.detect` look for the eigenvalues of a weight only
   in the few cells that need them, and are two to six times faster with that many kernels.
-
 - `calibrate` (experimental) takes the exact slopes of the sky that it reads, and settles in
   three to five steps instead of eight. It takes about half the time.
 
