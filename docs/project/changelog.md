@@ -487,6 +487,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The run-time C kernels (`TORCHSKY_NATIVE=1`) use the CPU's vector
+  instructions. The Gauss–Hermite rows evaluate a row's knots together, with
+  their own exponential and normal tail (3e-16 relative), and take 2.5 to 3.4
+  times less time; values agree with the earlier kernel to 2e-12 of the
+  operator's largest entry. The band product interleaves the copies'
+  coefficients and takes 1.5 to 2.6 times less time, with the same values to the
+  last bit. One cached library holds the AVX-512, AVX2 and SSE2 builds, and the
+  loader picks the CPU's.
 - `native_operator` keeps a knot vector's breakpoints, the span starting at
   each and every span's power basis while the knot tensor lives and is not
   modified in place, instead of forming them at every build: an operator

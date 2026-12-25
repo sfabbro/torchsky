@@ -37,7 +37,17 @@ import torch
 __all__ = ["library", "native_enabled", "parallel_rows"]
 
 _SOURCES = Path(__file__).parent / "cpp_src" / "runtime"
-_FLAGS = ("-O3", "-std=c11", "-fPIC", "-shared", "-ffp-contract=off")
+# The kernels read no floating-point exception flags; without
+# -fno-trapping-math GCC leaves their selects as branches on AVX2 and does not
+# vectorise the loops that hold them. No contraction: every CPU gives one sum.
+_FLAGS = (
+    "-O3",
+    "-std=c11",
+    "-fPIC",
+    "-shared",
+    "-ffp-contract=off",
+    "-fno-trapping-math",
+)
 _state: dict[str, ctypes.CDLL | None] = {}
 _pool: dict[int, ThreadPoolExecutor] = {}
 if hasattr(os, "register_at_fork"):
