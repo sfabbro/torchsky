@@ -21,6 +21,7 @@ namespace `torchsky.experimental` unless the group text says otherwise.
 
 | Module | Stability | Reference |
 |---|---|---|
+| `torchsky.experimental.defects` | experimental | [reference](experimental-defects.md) |
 | `torchsky.experimental.exposure_fit` | experimental | [reference](experimental-exposure-fit.md) |
 | `torchsky.experimental.learned` | experimental | [reference](experimental-learned.md) |
 | `torchsky.experimental.psf` | experimental | [reference](experimental-psf.md) |

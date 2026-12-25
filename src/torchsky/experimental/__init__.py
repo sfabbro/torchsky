@@ -12,6 +12,8 @@ changelog entry and, where it claims parity or speed, evidence in
 
 Modules (imported on first access):
 
+* :mod:`torchsky.experimental.defects`: cosmic rays, satellite trails, bad columns and
+  full wells on a single exposure, as bits, odds and the light that trails add.
 * :mod:`torchsky.experimental.exposure_fit`: experiments on the exposure fit of
   :mod:`torchsky.map.exposure_fit`.
 * :mod:`torchsky.experimental.learned`: a prior for the fits of a record that public
@@ -37,6 +39,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 _MODULES = (
+    "defects",
     "exposure_fit",
     "learned",
     "psf",
@@ -63,6 +66,7 @@ def __dir__() -> list[str]:
 
 if TYPE_CHECKING:
     from . import (
+        defects as defects,
         exposure_fit as exposure_fit,
         learned as learned,
         psf as psf,

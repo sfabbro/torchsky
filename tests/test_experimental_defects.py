@@ -1,0 +1,1316 @@
+"""torchsky.experimental.defects: cosmic rays, trails, bad columns and full wells.
+
+The scenes are made here, star by star and electron by electron, so the truth does not come
+from the code that is tested.
+"""
+
+from __future__ import annotations
+
+import math
+import shutil
+from dataclasses import replace
+
+import pytest
+import torch
+
+from torchsky.experimental.defects import (
+    Defects,
+    DefectNetwork,
+    Detector,
+    Line,
+    find_defects,
+    link_trails,
+    trail_light,
+)
+from torchsky.experimental.defects._background import measure_background
+from torchsky.experimental.defects._detector import (
+    bad_columns,
+    bounded,
+    row_offsets,
+    saturation,
+    sharper_than_stars,
+    star_width,
+)
+from torchsky.experimental.defects._fit import Path, fit_line
+from torchsky.experimental.defects._radon import radon_levels
+from torchsky.experimental.defects._trails import _chosen, _shape_kind, find_lines
+from torchsky.experimental.defects._votes import SCALES, Candidate, chord
+from torchsky.quality import QualityBit, build_weight_product
+
+GAIN, FULL, SKY, READ = 1.5, 60000.0, 500.0, 5.0
+ROWS, COLUMNS = 768, 640
+AMPLIFIERS = ((0, 320), (320, 640))
+DETECTOR = Detector(GAIN, FULL, AMPLIFIERS)
+NOISE = math.sqrt(SKY * GAIN + READ**2) / GAIN  # of the sky, in the unit of the data
+
+
+def draw(seed: int) -> torch.Generator:
+    return torch.Generator().manual_seed(seed)
+
+
+def grid(rows: int = ROWS, columns: int = COLUMNS) -> tuple[torch.Tensor, torch.Tensor]:
+    y, x = torch.meshgrid(torch.arange(rows), torch.arange(columns), indexing="ij")
+    return y.double(), x.double()
+
+
+def stars(
+    count: int, seed: int, fwhm: float = 4.0, rows: int = ROWS, columns: int = COLUMNS
+) -> torch.Tensor:
+    """Moffat stars with peaks of 3 to 3000 times the noise of the sky, mostly faint."""
+    r = draw(seed)
+    light = torch.zeros(rows, columns, dtype=torch.float64)
+    width = fwhm / (2 * math.sqrt(2 ** (1 / 3) - 1))
+    for _ in range(count):
+        x, y, bright = (float(v) for v in torch.rand(3, generator=r))
+        light += star(
+            x * columns, y * rows, NOISE * 3 * 1000 ** (bright**3), width, light
+        )
+    return light
+
+
+def star(x: float, y: float, peak: float, width: float, like: torch.Tensor):
+    down, right = grid(*like.shape)
+    return peak * (1 + ((right - x) ** 2 + (down - y) ** 2) / width**2) ** -3
+
+
+def expose(light: torch.Tensor, seed: int, sky: float = SKY) -> torch.Tensor:
+    """Photon and read noise, and the full well with its bleed along the columns."""
+    r = draw(1000 + seed)
+    electrons = torch.poisson((light + sky) * GAIN, generator=r)
+    electrons += READ * torch.randn(light.shape, generator=r, dtype=torch.float64)
+    return (electrons / GAIN).clamp(max=1.02 * FULL).float()
+
+
+def trail(
+    peak: float, start: tuple, end: tuple, fwhm: float = 6.0, shape=(ROWS, COLUMNS)
+) -> torch.Tensor:
+    """A straight line of light; the peak is in units of the noise of the sky."""
+    y, x = grid(*shape)
+    (xa, ya), (xb, yb) = start, end
+    length = math.dist(start, end)
+    away = ((x - xa) * (yb - ya) - (y - ya) * (xb - xa)) / length
+    return NOISE * peak * torch.exp(-0.5 * (away * 2.35482 / fwhm) ** 2)
+
+
+def with_wings(
+    start: tuple, end: tuple, aside: float = 0.0, shape=(ROWS, COLUMNS)
+) -> torch.Tensor:
+    """A line of light with the wings of a star and a width of 5 pixels. Its peak is one."""
+    y, x = grid(*shape)
+    (xa, ya), (xb, yb) = start, end
+    away = ((x - xa) * (yb - ya) - (y - ya) * (xb - xa)) / math.dist(start, end)
+    core = 5 / (2 * math.sqrt(math.sqrt(2) - 1))
+    return (1 + ((away - aside) / core) ** 2) ** -2
+
+
+def rays(count: int, seed: int) -> torch.Tensor:
+    """Straight tracks up to 12 pixels long. Each pixel gets 60 to 1500 units per pixel of
+    the length that runs through it."""
+    r = draw(2000 + seed)
+    hits = torch.zeros(ROWS, COLUMNS, dtype=torch.float64)
+    for _ in range(count):
+        x, y, a, long, bright = (float(v) for v in torch.rand(5, generator=r))
+        x, y, a = 16 + x * (COLUMNS - 32), 16 + y * (ROWS - 32), a * math.pi
+        for step in torch.arange(0, 1 + 11 * long**2, 0.05).tolist():
+            place = round(y + step * math.sin(a)), round(x + step * math.cos(a))
+            hits[place] += 0.05 * 60 * 25**bright
+    return hits
+
+
+def flagged(defects: Defects, bit: QualityBit) -> torch.Tensor:
+    return (defects.bits & int(bit)) > 0
+
+
+def off_line(line: Line, start: tuple, end: tuple) -> float:
+    """Largest distance of the ends of a line from the true one."""
+    (xa, ya), (xb, yb) = start, end
+    length = math.dist(start, end)
+    return max(
+        abs((x - xa) * (yb - ya) - (y - ya) * (xb - xa)) / length
+        for x, y in (line.start, line.end)
+    )
+
+
+# ------------------------------------------------------------------ everything at once
+START, END = (-40.0, 130.0), (700.0, 610.0)
+
+
+@pytest.fixture(scope="module")
+def scene():
+    """An exposure with one of each: its parts, and what was found."""
+    sky = stars(60, 1)
+    line = trail(1.2, START, END)
+    hits = rays(40, 1)
+    well = star(420.0, 200.0, 5e5, 3.9, sky)
+    image = expose(sky + line + well, 1)
+    image[100:330, 419:422] = 1.02 * FULL  # the bleed of the well
+    image += hits.float()
+    image[:, 77] += 3 * NOISE
+    image[:, 501] += 0.3 * NOISE
+    image[512, 320:] -= 4 * NOISE
+    image[640:643, 200:203] = 0.0
+    image[700:706, 90:96] = 0.0
+    image[50, 60], image[50, 62] = torch.nan, torch.inf
+    before = image.clone()
+    found = find_defects(image, DETECTOR)
+    return dict(image=image, before=before, sky=sky, line=line, hits=hits, found=found)
+
+
+def test_the_image_is_not_changed(scene):
+    assert torch.equal(scene["image"].nan_to_num(-1), scene["before"].nan_to_num(-1))
+
+
+def test_each_defect_gets_its_bit(scene):
+    found = scene["found"]
+    bad = flagged(found, QualityBit.BAD_PIXEL)
+    assert bad[:, 77].all() and not bad[:, 75].any() and not bad[:, 79].any()
+    assert bad[512, 320:].all() and not bad[512, 100:200].any()
+    assert bad[50, 60] and bad[640:643, 200:203].all() and bad[700:706, 90:96].all()
+    full = flagged(found, QualityBit.SATURATED)
+    assert full[100:330, 420].all() and not full[400:, 420].any()
+    # The faint column is not flagged, but known.
+    assert bad[:, 501].sum() < 10
+    (faint,) = [c for c in found.columns if c.x == 501]
+    assert abs(faint.level - 0.3) < 0.1 and faint.last - faint.first > 0.8 * ROWS
+
+
+def test_cosmic_rays_are_found_and_stars_are_not(scene):
+    found = scene["found"].bits & int(QualityBit.COSMIC_RAY)
+    clear = scene["found"].bits & int(QualityBit.SATURATED | QualityBit.BAD_PIXEL) == 0
+    hit = (scene["hits"] > 5 * NOISE) & clear
+    assert (found[hit] > 0).float().mean() > 0.95
+    starlight = (scene["sky"] > 3 * NOISE) & (scene["hits"] == 0) & clear
+    beside = torch.nn.functional.max_pool2d(scene["hits"][None], 3, 1, 1)[0] > 0
+    assert (found[starlight & ~beside] > 0).sum() <= 2
+
+
+def test_the_trail_is_found_with_its_place_and_its_light(scene):
+    found = scene["found"]
+    (line,) = found.trails
+    assert off_line(line, START, END) < 0.5
+    assert abs(line.fwhm - 6) < 1.5
+    assert abs(line.peak / 1.2 - 1) < 0.15
+    streak = flagged(found, QualityBit.STREAK)
+    bright = scene["line"] > 0.6 * NOISE
+    assert streak[bright].float().mean() > 0.97
+    assert not streak[scene["line"] < 1e-3 * NOISE].any()
+    here = scene["line"] > 0.05 * NOISE
+    model = found.mean()[here].double()
+    assert abs(float(model.sum() / scene["line"][here].sum()) - 1) < 0.1
+    assert float((model - scene["line"][here]).std()) < 0.12 * NOISE
+
+
+def test_the_stars_tell_their_width(scene):
+    """The core of a star with these wings is 6 percent narrower than the star."""
+    assert 0.85 < scene["found"].fwhm / 4.0 < 1.05
+
+
+def test_weights_offer_the_three_choices(scene):
+    found, image = scene["found"], scene["image"]
+    hard = found.ivar(image)
+    assert ((hard == 0) == (found.bits != 0)).all()
+    quiet = (found.bits == 0) & (scene["sky"] < 0.1 * NOISE) & (scene["line"] < 1e-3)
+    assert abs(float(hard[quiet].median()) * NOISE**2 - 1) < 0.1
+    soft = found.ivar(image, soft=True)
+    good = found.bits == 0
+    assert (soft[good] <= hard[good]).all() and (soft[good] > 0).all()
+    ray = flagged(found, QualityBit.COSMIC_RAY) & (
+        (found.bits & ~int(QualityBit.COSMIC_RAY)) == 0
+    )
+    assert (soft[ray] < 0.51 * found.ivar(image, ignore=QualityBit(0))[ray]).all()
+    kept = found.ivar(
+        image,
+        ignore=QualityBit.BAD_PIXEL | QualityBit.SATURATED | QualityBit.COSMIC_RAY,
+    )
+    streak = flagged(found, QualityBit.STREAK) & (hard == 0)
+    assert (kept[streak] > 0).float().mean() > 0.9
+    product = build_weight_product(hard, found.bits, producer={"name": "defects"})
+    assert ((product.weight == 0) == (hard == 0)).all()
+
+
+def test_the_noise_of_stars_can_be_left_to_the_fit(scene):
+    found, image = scene["found"], scene["image"]
+    peak = scene["sky"].argmax()
+    with_stars, without = found.variance(image), found.variance()
+    assert torch.isfinite(with_stars).all()
+    assert with_stars.view(-1)[peak] > 1.2 * without.view(-1)[peak]
+    assert abs(float(without.view(-1)[peak]) / NOISE**2 - 1) < 0.2
+
+
+def test_a_restored_image_knows_how_well_it_guesses(scene):
+    found, image = scene["found"], scene["image"]
+    clean, variance = found.restored(image)
+    good = found.bits == 0
+    assert torch.equal(clean[good], (image - found.mean())[good])
+    full = flagged(found, QualityBit.SATURATED)
+    assert torch.equal(clean[full], image[full]) and torch.isinf(variance[full]).all()
+    assert torch.isfinite(clean).all() and (variance > 0).all()
+    guess = torch.isfinite(variance) & flagged(
+        found, QualityBit.COSMIC_RAY | QualityBit.BAD_PIXEL
+    )
+    # The bright column and nearly all hits are guessed, and so is light under the trail.
+    assert guess[:, 77].float().mean() > 0.97
+    assert guess[scene["hits"] > 5 * NOISE].float().mean() > 0.9
+    miss = (clean - SKY - scene["sky"])[guess] / variance[guess].sqrt()
+    assert abs(float(miss.median())) < 0.3
+    assert (miss.abs() < 3).float().mean() > 0.97
+    assert float(variance[guess].median()) < 0.5 * NOISE**2
+
+
+def test_a_star_with_a_hit_on_its_core_is_guessed_well():
+    """Two percent of its light is lost at most, and each guess knows its own error."""
+    place = [(x, y) for y in range(40, ROWS - 40, 48) for x in range(40, COLUMNS, 48)]
+    width = 4.0 / (2 * math.sqrt(2 ** (1 / 3) - 1))
+    sky = torch.zeros(ROWS, COLUMNS, dtype=torch.float64)
+    for k, (x, y) in enumerate(place):
+        peak = NOISE * 30 * 30 ** (k % 7 / 6)
+        sky += star(x + 0.13 * (k % 5), y + 0.21 * (k % 3), peak, width, sky)
+    image = expose(sky, 31)
+    found = find_defects(image, Detector(GAIN, FULL), trails=False)
+    hit = torch.zeros_like(found.bits)
+    for x, y in place[::2]:
+        hit[y - 1 : y + 2, x : x + 2] = int(QualityBit.COSMIC_RAY)
+    found = replace(found, bits=hit)
+    clean, variance = found.restored(image)
+    lost = hit > 0
+    miss = (clean - SKY - sky)[lost]
+    assert (miss.abs() < 3 * variance[lost].sqrt()).float().mean() > 0.97
+    ratios = []
+    for x, y in place[::2]:
+        around = slice(y - 6, y + 7), slice(x - 6, x + 7)
+        ratios.append(float((clean[around] - SKY).sum() / sky[around].sum()))
+    ratios = torch.tensor(ratios)
+    assert abs(float(ratios.median()) - 1) < 0.02
+    # Nothing is known in the middle of a wide hole.
+    hit[300:330, 300:330] = int(QualityBit.BAD_PIXEL)
+    clean, variance = replace(found, bits=hit).restored(image)
+    assert torch.isinf(variance[305:325, 305:325]).all()
+    assert (clean[305:325, 305:325] - SKY).abs().max() < 0.3 * NOISE
+    with pytest.raises(ValueError, match="width"):
+        replace(found, fwhm=None).restored(image)
+
+
+def test_a_guess_has_the_right_gradient():
+    image = expose(stars(12, 33, rows=160, columns=160), 33)
+    found = find_defects(image, Detector(GAIN, FULL), fwhm=4.0, trails=False)
+    y, x = 80, 70
+    bits = torch.zeros_like(found.bits)
+    bits[y : y + 2, x : x + 2] = int(QualityBit.COSMIC_RAY)
+    found = replace(found, bits=bits)
+    known = image.clone().requires_grad_()
+    clean, _ = found.restored(known)
+    (slope,) = torch.autograd.grad(clean[y, x], known)
+    assert (slope[bits > 0] == 0).all() and slope.abs().sum() > 0.1
+    way = torch.randn(image.shape, generator=draw(34)) * NOISE
+    ahead, behind = (found.restored(image + s * way)[0][y, x] for s in (0.1, -0.1))
+    told = float((slope * way).sum())
+    assert abs(float(ahead - behind) / 0.2 / told - 1) < 0.05
+
+
+def test_any_unit_gives_the_same_bits(scene):
+    """A power of two changes no digit."""
+    unit = 2.0**-40
+    detector = Detector(GAIN / unit, FULL * unit, AMPLIFIERS)
+    small = find_defects(scene["image"] * unit, detector)
+    assert torch.equal(small.bits, scene["found"].bits)
+    assert torch.equal(small.mean(), scene["found"].mean() * unit)
+
+
+# ------------------------------------------------------------------ what is no trail
+def test_noise_and_stars_have_no_trails():
+    for seed in range(4):
+        image = expose(stars(80, 10 + seed), 10 + seed)
+        found = find_defects(image, DETECTOR)
+        assert not found.trails
+        assert flagged(found, QualityBit.COSMIC_RAY).sum() <= 3
+        assert not flagged(found, QualityBit.BAD_PIXEL).any()
+
+
+def test_a_galaxy_on_its_edge_and_a_row_of_stars_are_no_trails():
+    y, x = grid()
+    along = (x - 300) * math.cos(0.5) + (y - 400) * math.sin(0.5)
+    away = -(x - 300) * math.sin(0.5) + (y - 400) * math.cos(0.5)
+    galaxy = 30 * NOISE * torch.exp(-along.abs() / 60 - (away / 4) ** 2)
+    row = sum(
+        star(60 + 65 * k, 700 - 71 * k, 40 * NOISE, 3.9, galaxy) for k in range(9)
+    )
+    for light in (galaxy, row):
+        assert not find_defects(expose(light, 5), DETECTOR).trails
+
+
+def test_the_spike_of_a_star_is_no_trail():
+    y, x = grid()
+    well = star(300.0, 380.0, 3e6, 3.9, x)
+    along = ((x - 300) + (y - 380)) / math.sqrt(2)
+    away = ((x - 300) - (y - 380)) / math.sqrt(2)
+    spike = 4e4 * NOISE / (400 + along**2) * torch.exp(-((away / 2.5) ** 2))
+    found = find_defects(expose(well + spike, 6), DETECTOR)
+    assert not found.trails
+    assert any(line.kind == "spike" for line in found.lines)
+
+
+def test_the_spike_of_a_giant_star_is_no_trail():
+    """It is brighter at the border than near the star."""
+    shape = (1536, 1280)
+    y, x = grid(*shape)
+    away = ((x - 700) ** 2 + (y - 800) ** 2).sqrt()
+    light = 1.1 * FULL * (away < 60) + 300 * NOISE * (60 / away.clamp_min(60)) ** 3
+    spike = trail(2.0, (0.0, 675.0), (1279.0, 903.0), 6.0, shape)
+    light += spike * (1 + 1.5 * ((x - 700).abs() > 460))
+    found = find_defects(expose(light, 9), Detector(GAIN, FULL))
+    assert not found.trails
+    assert any(line.kind == "spike" for line in found.lines)
+
+
+def test_the_charge_that_runs_from_a_star_makes_its_spike_no_trail():
+    """It runs along the columns, close to the spike, and fills wells as a trail does."""
+    y, x = grid(1536, 640)
+    well = star(300.0, 700.0, 3e6, 3.9, x)
+    away = x - 300 - 0.05 * (y - 700)
+    spike = 4e4 * NOISE / (400 + (y - 700) ** 2) * torch.exp(-((away / 2.5) ** 2))
+    image = expose(well + spike, 6)
+    image[450:950, 298:302] = 1.02 * FULL
+    found = find_defects(image, Detector(GAIN, FULL))
+    assert not found.trails
+    assert any(line.kind == "spike" for line in found.lines)
+
+
+def test_the_charge_that_runs_along_the_rows_is_no_trail():
+    """That of a very bright star does so once it has reached the register."""
+    image = expose(star(300.0, 380.0, 3e6, 3.9, grid()[0]) + stars(40, 16), 16)
+    image[374:386, 120:] = 1.02 * FULL
+    found = find_defects(image, DETECTOR)
+    assert not found.trails
+    assert flagged(found, QualityBit.SATURATED)[374:386, 120:].all()
+
+
+def test_a_line_that_fades_from_the_border_is_no_trail():
+    """The star that makes it is not on the detector."""
+    shape, start, end = (1536, 1280), (-20.0, 500.0), (1300.0, 900.0)
+    light = trail(8.0, start, end, 5.0, shape) * torch.exp(-grid(*shape)[1] / 300)
+    image = expose(light + stars(60, 26, 4.0, *shape), 26)
+    found = find_defects(image, Detector(GAIN, FULL))
+    assert not found.trails
+    assert any(line.kind == "fading" for line in found.lines)
+
+
+def test_a_line_along_a_column_is_no_trail():
+    y, x = grid()
+    light = 2 * NOISE * torch.exp(-(((x - 250 - 0.002 * y) / 2.5) ** 2))
+    assert not find_defects(expose(light, 7), DETECTOR).trails
+
+
+@pytest.mark.parametrize(
+    "seed, first, last, fwhm, peak, bend, lit",
+    [
+        (20, 1.041, -4.777, 6.434, 1.923, 3.313, (0.099, 0.986)),
+        (944, 3.145, -1.593, 17.223, 7.593, 8.653, (0.404, 0.724)),
+    ],
+)
+def test_light_along_the_border_is_no_trail(seed, first, last, fwhm, peak, bend, lit):
+    """The centre of the line leaves the detector before the light does."""
+    shape = (512, 1024)
+    y, x = grid(*shape)
+    u = x / shape[1]
+    away = y - first - (last - first) * u - bend * u * (1 - u)
+    light = peak * torch.exp(-0.5 * (away * 2.35482 / fwhm) ** 2)
+    image = torch.randn(shape, generator=draw(seed))
+    image += (light * (u >= lit[0]) * (u <= lit[1])).float()
+    lines = find_lines(image, torch.ones(shape), ((0, shape[1]),), stars=4.0)
+    assert all(line.length > 0 and line.kind != "trail" for line in lines)
+
+
+@pytest.mark.parametrize("amplifiers", [((0, 1024),), ((0, 512), (512, 1024))])
+def test_light_along_the_step_between_amplifiers_is_no_trail(amplifiers):
+    shape = (2048, 1024)
+    light = trail(0.6, (484.0, 0.0), (540.0, 2047.0), 40.0, shape) / NOISE
+    image = torch.randn(shape, generator=draw(45)) + light.float()
+    lines = find_lines(image, torch.ones(shape), amplifiers, stars=4.0)
+    expected = "trail" if len(amplifiers) == 1 else "axis"
+    assert [line.kind for line in lines] == [expected]
+
+
+def test_what_runs_along_the_columns_and_is_no_trail():
+    shape = (1536, 320)
+    y, x = grid(*shape)
+    block = 2 * NOISE * ((x > 60) & (x < 66))
+    steps = 2 * NOISE * ((x == 200 + y // 512) | (x == 90) * (y > 700))
+    well = star(150.0, 700.0, 3e6, 3.9, x)
+    away = x - 150 - 0.01 * (y - 700)
+    spike = 4e4 * NOISE / (400 + (y - 700) ** 2) * torch.exp(-((away / 2.5) ** 2))
+    for light in (block, steps, well + spike):
+        image = expose(light + stars(30, 37, 4.0, *shape), 37)
+        assert not find_defects(image, Detector(GAIN, FULL)).trails
+
+
+def test_what_runs_along_the_rows_and_is_no_trail():
+    y, x = grid()
+    ridge = 3 * NOISE * torch.exp(-(((y - 400) / 2.5) ** 2))
+    one = ridge * (x < 320)  # in one amplifier
+    stripe = 0.4 * NOISE * torch.exp(-(((y - 400) / 10) ** 2))  # of the flat field
+    hum = 0.5 * NOISE * torch.sin(y * 2 * math.pi / 11)  # of the electronics
+    well = star(300.0, 400.0, 3e6, 3.9, x)
+    spike = 4e4 * NOISE / (400 + (x - 300) ** 2) * torch.exp(-(((y - 400) / 2.5) ** 2))
+    for light in (one, stripe, hum, well + spike):
+        found = find_defects(expose(light + stars(40, 8), 8), DETECTOR)
+        assert not found.trails
+
+
+@pytest.mark.parametrize("above, below", [(1.0, 0.4), (3.0, 0.0), (0.8, 0.8)])
+def test_two_bright_rows_are_no_trail(above, below):
+    """Two blocks of the detector meet there. No light is sharper than the stars."""
+    image = expose(stars(50, 72), 72)
+    image[400] += above * NOISE
+    image[401] += below * NOISE
+    found = find_defects(image, Detector(GAIN, FULL))
+    assert not found.trails
+    assert flagged(found, QualityBit.BAD_PIXEL)[400].all()
+
+
+# ------------------------------------------------------------------ trails along the axes
+@pytest.mark.parametrize("climb", [0.0, 5.0, 25.0])
+def test_a_trail_along_the_rows_keeps_its_light(climb):
+    """The offset of each row is not told from it by a sum along the row."""
+    start, end = (0.0, 380.3), (COLUMNS - 1.0, 380.3 + climb)
+    light = trail(1.5, start, end, 5.0)
+    hum = 0.2 * NOISE * torch.sin(torch.arange(ROWS) * 2 * math.pi / 7.3)
+    image = expose(light + stars(50, 27), 27)
+    image[:, :320] += hum[:, None].float()
+    found = find_defects(image, DETECTOR)
+    (line,) = found.trails
+    assert off_line(line, start, end) < 0.6
+    assert abs(float(found.mean().sum() / light.sum()) - 1) < 0.08
+    masked = flagged(found, QualityBit.STREAK)
+    assert masked[light > 0.5 * NOISE].float().mean() > 0.98
+    # The offsets of the other rows are known all the same.
+    assert found.rows is not None
+    away = (torch.arange(ROWS) - 390).abs() > 40
+    known = found.rows[0].double()[away] * found.background.typical_noise()
+    agree = torch.corrcoef(torch.stack((known, hum.double()[away])))[0, 1]
+    assert float(agree) > 0.8
+
+
+def test_two_trails_along_the_rows_are_found():
+    ends = [((0.0, y), (COLUMNS - 1.0, y + 3)) for y in (200.0, 236.0)]
+    light = trail(12.0, *ends[0], fwhm=5.0) + trail(3.0, *ends[1], fwhm=5.0)
+    found = find_defects(expose(light + stars(50, 28), 28), DETECTOR)
+    bright, faint = sorted(found.trails, key=lambda line: -line.peak)
+    assert off_line(bright, *ends[0]) < 0.5 and off_line(faint, *ends[1]) < 0.5
+    assert abs(faint.peak / 3 - 1) < 0.15
+
+
+@pytest.mark.parametrize("climb, peak", [(20.0, 3.0), (50.0, 20.0)])
+def test_a_trail_close_to_the_columns_is_no_bad_column(climb, peak):
+    """That of a satellite on a polar orbit. Bad columns beside it are still found."""
+    shape, start, end = (2304, 320), (120.3, 0.0), (120.3 + climb, 2303.0)
+    light = trail(peak, start, end, 5.0, shape)
+    image = expose(light + stars(50, 36, 4.0, *shape), 36)
+    image[:, 250] += 3 * NOISE
+    image[:, 60:63] += 2 * NOISE
+    found = find_defects(image, Detector(GAIN, FULL))
+    (line,) = found.trails
+    assert off_line(line, start, end) < 0.3
+    assert abs(float(found.mean().sum() / light.sum()) - 1) < 0.05
+    assert flagged(found, QualityBit.STREAK)[light > 0.7 * NOISE].float().mean() > 0.98
+    bad = flagged(found, QualityBit.BAD_PIXEL)
+    assert bad[:, 250].all() and bad[:, 60:63].all() and bad.sum() < 4.1 * shape[0]
+
+
+# ------------------------------------------------------------------ many and bright trails
+def test_a_train_of_satellites_is_found():
+    """Parallel trails, closer to one another than a fit reads."""
+    ends = [((-10.0, 100.0 + 40 * k), (650.0, 340.0 + 40 * k)) for k in range(10)]
+    light = sum(trail(2.0, *e, fwhm=5.0) for e in ends)
+    found = find_defects(expose(light + stars(50, 35), 35), DETECTOR)
+    assert len(found.trails) == len(ends)
+    assert all(min(off_line(line, *e) for line in found.trails) < 1 for e in ends)
+    assert flagged(found, QualityBit.STREAK)[light > NOISE].float().mean() > 0.95
+
+
+@pytest.mark.parametrize(
+    ("peak", "wide", "climb"),
+    [(300.0, 0, 300.0), (2500.0, 0, 300.0), (200.0, 24, 300.0), (2000.0, 0, 9.0)],
+)
+def test_a_very_bright_trail_is_masked_as_a_whole(peak, wide, climb):
+    """It has the wings of a star, which are far brighter than the noise. The telescope sees
+    what is near as a disc, so many pixels wide."""
+    start, end = (0.0, 250.0), (COLUMNS - 1.0, 250.0 + climb)
+    light = sum(
+        math.sqrt(1 + wide**2 / 4 - k**2) * with_wings(start, end, k)
+        for k in range(-(wide // 2), wide // 2 + 1)
+    )
+    light *= NOISE * peak / light.max()
+    found = find_defects(expose(light + stars(50, 38), 38), DETECTOR)
+    (line,) = found.trails
+    assert off_line(line, start, end) < 0.5
+    assert abs(line.fwhm / max(5, 0.87 * wide) - 1) < 0.3
+    assert (found.bits[light > NOISE] > 0).float().mean() > 0.99
+    assert abs(float(found.mean().sum() / light.sum()) - 1) < 0.03
+
+
+@pytest.mark.parametrize(
+    "peak, start, end",
+    [
+        (1.0, (0.0, 200.0), (COLUMNS - 1.0, 500.0)),
+        (3.0, (0.0, 200.0), (COLUMNS - 1.0, 500.0)),
+        (30.0, (0.0, 200.0), (COLUMNS - 1.0, 500.0)),
+        (3.0, (0.0, 40.0), (COLUMNS - 1.0, 740.0)),
+        (3.0, (300.0, 0.0), (340.0, ROWS - 1.0)),  # near the columns, as a bleed is
+        (3.0, (0.0, 400.0), (COLUMNS - 1.0, 430.0)),
+    ],
+)
+def test_a_trail_that_fills_the_wells_is_one_trail(peak, start, end):
+    """The full wells are left out of all else, and what is beside them looks like two."""
+    light = FULL * peak * with_wings(start, end)
+    found = find_defects(expose(light + stars(50, 39), 39), DETECTOR)
+    (line,) = found.trails
+    assert off_line(line, start, end) < 0.5
+    masked = flagged(found, QualityBit.STREAK)
+    assert masked[light > NOISE].all() and not masked[light < 0.05 * NOISE].any()
+    wings = (light > NOISE) & (light < FULL / 2)
+    assert abs(float(found.mean()[wings].sum() / light[wings].sum()) - 1) < 0.1
+
+
+@pytest.mark.parametrize("slope", [0.0, 0.4, 1.0])
+@pytest.mark.parametrize("steep", [True, False])
+def test_the_pixels_of_a_line_reach_as_far_in_every_direction(slope, steep):
+    size, across = (ROWS, COLUMNS) if steep else (COLUMNS, ROWS)
+    path = Path(steep, size, (across / 2, slope * size / 2, 0.0), 0, size - 1, 32)
+    rows, columns, away, _ = path.pixels((ROWS, COLUMNS), 40.0, torch.device("cpu"))
+    y, x = grid()
+    along, aside = (y - ROWS / 2, x - COLUMNS / 2)[:: 1 if steep else -1]
+    distance = (aside - slope * along) / math.sqrt(1 + slope**2)
+    found = torch.zeros(ROWS, COLUMNS, dtype=torch.bool)
+    found[rows, columns] = True
+    middle = along.abs() < 200
+    assert torch.equal(found[middle], distance.abs()[middle] <= 40)
+    assert torch.allclose(away.double(), distance[rows, columns], atol=1e-3)
+
+
+@pytest.mark.parametrize("peak", [0.05, 0.97])
+def test_a_trail_at_45_degrees_is_masked_with_its_wings(peak):
+    """The pixels keep their distances from it, half a pixel or none on either side."""
+    start, end = (0.0, 64.5), (COLUMNS - 1.0, 64.5 + COLUMNS - 1)
+    light = FULL * peak * with_wings(start, end)
+    (line,) = (found := find_defects(expose(light, 41), DETECTOR)).trails
+    assert off_line(line, start, end) < 0.5
+    assert flagged(found, QualityBit.STREAK)[light > NOISE].all()
+
+
+@pytest.mark.parametrize(
+    "half, places",
+    [
+        (8, ((280, 190, 140), (330, 590, 140))),
+        (3, ((320, 200, 65), (280, 460, 150))),  # a fit may bend from one to the other
+    ],
+)
+def test_a_line_through_the_charge_of_two_stars_is_no_trail(half, places):
+    """It stays in the full wells of each one for long, because they are close to it."""
+    y, x = grid()
+    light = stars(50, 39)
+    for column, row, reach in places:
+        light += star(column, row, 3 * FULL, 5.0, light)
+        light[(abs(x - column) < half) & (abs(y - row) < reach)] = 1.02 * FULL
+    assert not find_defects(expose(light, 39), DETECTOR).trails
+
+
+@pytest.mark.parametrize("peak, rest", [(3.0 * FULL, 20.0), (1000.0 * NOISE, 0.0)])
+def test_a_flare_is_masked_as_a_whole(peak, rest):
+    """A satellite shines for a moment, and fills the wells or not. It is no star, although
+    its light fades to both sides."""
+    shape, start, end = (1536, 1280), (-20.0, 500.0), (1300.0, 900.0)
+    flare = torch.exp(-0.5 * ((grid(*shape)[1] - 600) / 90) ** 2)
+    light = (peak * flare + rest * NOISE) * with_wings(start, end, shape=shape)
+    image = expose(light + stars(60, 29, 4.0, *shape), 29)
+    found = find_defects(image, Detector(GAIN, FULL))
+    (line,) = found.trails
+    assert off_line(line, start, end) < 0.5
+    assert flagged(found, QualityBit.STREAK)[light > NOISE].float().mean() > 0.99
+
+
+# ------------------------------------------------------------------ faint and wide trails
+@pytest.mark.parametrize(
+    ("peak", "fwhm", "start", "end"),
+    [
+        (0.5, 6.0, (100.0, -10.0), (500.0, 800.0)),
+        (0.45, 25.0, (-10.0, 600.0), (650.0, 90.0)),
+        (30.0, 4.5, (30.0, -10.0), (610.0, 790.0)),
+    ],
+)
+def test_faint_wide_and_bright_trails_are_found(peak, fwhm, start, end):
+    image = expose(stars(50, 20) + trail(peak, start, end, fwhm), 20)
+    (line,) = find_defects(image, DETECTOR).trails
+    assert off_line(line, start, end) < max(0.6, 0.2 * fwhm)
+    assert abs(line.peak / peak - 1) < 0.3
+
+
+@pytest.mark.parametrize("fwhm, peak", [(40.0, 1.5), (50.0, 1.2)])
+def test_a_bright_wide_trail_keeps_its_width_and_its_light(fwhm, peak):
+    """The finest scale sees it first, but is too narrow for it, and it fills so much of the
+    cells of the sky that they take a part of its light."""
+    shape, start, end = (1536, 1280), (-20.0, 300.0), (1300.0, 1180.0)
+    light = trail(peak, start, end, fwhm, shape)
+    image = expose(light + stars(60, 21, 4.0, *shape), 21)
+    defects = find_defects(image, Detector(GAIN, FULL))
+    (line,) = defects.trails
+    assert off_line(line, start, end) < 4
+    assert abs(line.fwhm / fwhm - 1) < 0.15 and abs(line.peak / peak - 1) < 0.07
+    assert abs(float(defects.mean().sum() / light.sum()) - 1) < 0.04
+
+
+@pytest.mark.parametrize("bright", [1.5, 6.0])
+def test_a_satellite_that_turns_is_found(bright):
+    """Its light grows along the way, but there is light everywhere."""
+    shape, start, end = (1536, 1280), (-20.0, 500.0), (1300.0, 900.0)
+    share = (grid(*shape)[1] / shape[1] - 0.8).clamp_min(0) / 0.2
+    light = trail(1.0, start, end, 6.0, shape) * (0.3 + share * (bright - 0.3))
+    image = expose(light + stars(60, 24, 4.0, *shape), 24)
+    (line,) = find_defects(image, Detector(GAIN, FULL)).trails
+    assert off_line(line, start, end) < 1 and line.contrast > 3
+
+
+def test_a_flash_is_found():
+    """A satellite that turns, lit for a half of its way over the detector."""
+    shape, start, end = (1536, 1280), (-20.0, 500.0), (1300.0, 900.0)
+    share = torch.exp(-0.5 * ((grid(*shape)[1] - 400) / 170) ** 2)
+    light = trail(30.0, start, end, 5.0, shape) * share
+    image = expose(light + stars(60, 29, 4.0, *shape), 29)
+    found = find_defects(image, Detector(GAIN, FULL))
+    (line,) = found.trails
+    assert off_line(line, start, end) < 1.5 and line.length < 1000
+    masked = flagged(found, QualityBit.STREAK)
+    assert masked[light > NOISE].float().mean() > 0.95
+
+
+@pytest.mark.parametrize("tilt", [10.0, 30.0])
+@pytest.mark.parametrize("falls", [False, True])
+def test_a_streak_near_the_rows_is_a_trail_if_it_stops_at_once(falls, tilt):
+    """The spikes of stars lie there too, but they fade until they are lost in the noise."""
+    shape, long, place = (1536, 1280), 420, (700.0, 700.0 + tilt)
+    x, detector = grid(*shape)[1], Detector(GAIN, FULL)
+    line = trail(1.0, (0.0, place[0]), (float(long), place[1]), 6.0, shape)
+    share = (long - x if falls else x) / long
+    # The light of this one changes sixfold until the shutter closes.
+    light = line * 8 * 6**share * (x < long)
+    image = expose(light + stars(60, 35, 4.0, *shape), 35)
+    (found,) = find_defects(image, detector).trails
+    assert off_line(found, (0.0, place[0]), (float(long), place[1])) < 1
+    assert found.stops == 1 and abs(found.length / long - 1) < 0.1
+    # Nobody knows how it ends if the pixels there cannot be used.
+    seen = (x < long) | (x > long + 150)
+    assert not find_defects(image, detector, mask=seen).trails
+    # A spike.
+    light = line * 100 * torch.exp(-(long - x if falls else x) / 100)
+    light = light * (x < long) if falls else light
+    image = expose(light + stars(60, 35, 4.0, *shape), 35)
+    found = find_defects(image, detector, mask=seen if falls else None)
+    assert found.lines and not found.trails
+
+
+@pytest.mark.parametrize(
+    "length, row, angle, peak",
+    [
+        # The strips of the search begin at rows 0, 512 and 1024.
+        (400, 512, 55, 40.0),
+        (400, 600, 55, 3.0),
+        (400, 1024, 80, 3.0),
+        (600, 1024, 55, 3.0),
+    ],
+)
+def test_a_streak_is_found_wherever_it_lies(length, row, angle, peak):
+    """It begins and ends on the detector, half on one strip and half on the next."""
+    shape, a = (1536, 1280), math.radians(angle)
+    dx, dy = math.cos(a), math.sin(a)
+    middle = (640 + 0.3 * (row - 768), float(row))
+    start, end = (
+        (middle[0] + s * length / 2 * dx, middle[1] + s * length / 2 * dy)
+        for s in (-1, 1)
+    )
+    y, x = grid(*shape)
+    along = (x - start[0]) * dx + (y - start[1]) * dy
+    light = trail(peak, start, end, 6.0, shape) * ((along > 0) & (along < length))
+    image = expose(light + stars(60, 33, 4.0, *shape), 33)
+    found = find_defects(image, Detector(GAIN, FULL))
+    (line,) = found.trails
+    assert off_line(line, start, end) < 0.5
+    assert abs(line.fwhm / 6 - 1) < 0.15 and abs(line.peak / peak - 1) < 0.1
+    masked = flagged(found, QualityBit.STREAK)
+    assert masked[light > NOISE].float().mean() > 0.98
+
+
+def test_the_noise_beside_a_bright_streak_does_not_pull_it_aside():
+    """The fit begins with a longer strip, and a part of it has no light."""
+    shape, a = (1536, 1280), math.radians(55)
+    dx, dy = math.cos(a), math.sin(a)
+    start, end, begin, stop = (
+        (640 + s * dx, 768 + s * dy) for s in (-175.0, 175.0, -255.0, 255.0)
+    )
+    y, x = grid(*shape)
+    along = (x - start[0]) * dx + (y - start[1]) * dy
+    light = trail(40.0, start, end, 6.0, shape) / NOISE * ((along > 0) & (along < 350))
+    for seed in range(4):
+        noise = torch.randn(shape, generator=draw(seed))
+        line = fit_line(
+            light.float() + noise,
+            torch.ones(shape),
+            begin,
+            stop,
+            fwhm=6.0,
+            reach=40,
+            segment=32,
+            steps=(1.0, 0.5),
+        )
+        assert line is not None and off_line(line, start, end) < 0.3
+
+
+def test_a_bright_streak_does_not_wait_behind_faint_lines():
+    """Faint lines from border to border are fitted first, then the best streaks."""
+    fine, *_, widest = SCALES
+    faint = [
+        Candidate((0.0, 90.0 * k), (1279.0, 90.0 * k), 6.0 + k, 6.0, 1.0, widest)
+        for k in range(8)
+    ]
+    streaks = [
+        Candidate((90.0 * k, 0.0), (90.0 * k, 511.0), 0.0, 20.0 + k, 0.0, fine)
+        for k in range(3)
+    ]
+    chosen = _chosen(faint + streaks, [])
+    assert chosen == [*faint[:2:-1], *streaks[:0:-1]]
+    assert _chosen(faint + streaks, chosen) == [*faint[2::-1], streaks[0]]
+
+
+def test_the_halo_of_a_star_does_not_pull_a_trail_aside():
+    """Its light slopes across the trail, and is brighter."""
+    shape, start, end = (1536, 1280), (-20.0, 500.0), (1300.0, 900.0)
+    light = trail(0.4, start, end, 6.0, shape) + stars(60, 30, 4.0, *shape)
+    y, x = grid(*shape)
+    for px, py in ((330.0, 550.0), (880.0, 850.0)):
+        away = ((x - px) ** 2 + (y - py) ** 2).sqrt()
+        light += 2e4 * NOISE / (3 + away) ** 2.2
+    (line,) = find_defects(expose(light, 30), Detector(GAIN, FULL)).trails
+    assert off_line(line, start, end) < 1.5 and line.steady > 0.7
+
+
+def test_a_wide_trail_across_a_corner_is_found():
+    shape, start, end = (1536, 1280), (560.0, -10.0), (1290.0, 600.0)
+    light = trail(1.3, start, end, 43.0, shape) + stars(60, 22, 4.0, *shape)
+    (line,) = find_defects(expose(light, 22), Detector(GAIN, FULL)).trails
+    assert off_line(line, start, end) < 4 and line.length < 25 * line.fwhm
+
+
+def test_a_wide_trail_is_covered_where_it_leaves_the_detector():
+    """Its centre leaves through the side, but half of its width is still there."""
+    shape, start, end = (1536, 1280), (900.0, -10.0), (1330.0, 1300.0)
+    light = trail(1.5, start, end, 40.0, shape)
+    image = expose(light + stars(60, 25, 4.0, *shape), 25)
+    found = find_defects(image, Detector(GAIN, FULL))
+    (line,) = found.trails
+    assert all(0 <= x <= 1279 and 0 <= y <= 1535 for x, y in (line.start, line.end))
+    assert line.stops == 0
+    leaves = int(
+        start[1] + (1279 - start[0]) / (end[0] - start[0]) * (end[1] - start[1])
+    )
+    beyond = light[leaves + 20 :] > 0.5 * NOISE
+    assert beyond.sum() > 500
+    masked = flagged(found, QualityBit.STREAK)[leaves + 20 :]
+    assert masked[beyond].float().mean() > 0.95
+    left = (light - found.mean())[leaves + 20 :][beyond]
+    assert abs(float(left.mean() / light[leaves + 20 :][beyond].mean())) < 0.15
+
+
+def test_ripples_of_the_sky_are_no_trail():
+    """Stray light and fringes make many parallel ridges, a trail makes one."""
+    y, x = grid(1536, 1280)
+    phase = 2 * math.pi * (y - 0.03 * x) / 24
+    light = 0.35 * NOISE * (1 + phase.sin()) + stars(60, 23, 4.0, 1536, 1280)
+    defects = find_defects(expose(light, 23), Detector(GAIN, FULL))
+    assert defects.lines and not defects.trails
+
+
+def measured(ends, fwhm, snr, support, contrast, chord, steady, stops) -> Line:
+    """A line with these values on a detector of MegaCam."""
+    (xa, ya), (xb, yb) = start, end = ends[:2], ends[2:]
+    slope, flat = (xb - xa) / (yb - ya), torch.ones(9)
+    curve = xa + slope * (2306 - ya), slope * 2306, 0.0
+    first, last = max(min(ya, yb), 0), min(max(ya, yb), 4611)
+    path = Path(True, 4612, curve, first, last, 32)
+    return Line(
+        start=start,
+        end=end,
+        length=math.dist(start, end),
+        fwhm=fwhm,
+        peak=1.0,
+        snr=snr,
+        support=support,
+        contrast=contrast,
+        stops=stops,
+        path=path,
+        brightness=flat,
+        error=flat,
+        places=flat,
+        chord=chord,
+        steady=steady,
+    )
+
+
+@pytest.mark.parametrize(
+    "kind, ends, fwhm, snr, support, contrast, chord, steady, stops",
+    [
+        # Confirmed on the detectors next to them.
+        ("trail", (1314, -8, 2046, 609), 42.8, 44.4, 1.00, 1.15, 10.3, 1.00, 0),
+        ("trail", (2, 570, 2046, 1206), 22.9, 14.5, 0.91, 1.83, 8.3, 1.00, 0),
+        ("trail", (362, 2, 1, 766), 29.0, 12.5, 0.92, 1.36, 6.9, 1.00, 0),
+        ("trail", (-11, 386, 2048, 4190), 28.1, 15.9, 0.80, 2.72, 5.0, 0.78, 0),
+        ("trail", (0, 2214, 1823, 1643), 6.7, 10.3, 0.82, 1.67, 10.3, 0.99, 1),
+        # Wide, with an end that is lost beside a star.
+        ("trail", (33, 3938, 306, 4610), 25.9, 27.4, 1.00, 1.59, 9.7, 1.00, 1),
+        # An arc of light beside a very bright star is wider than any trail.
+        ("band", (683, 2, 2045, 3434), 142.9, 65.8, 0.96, 1.28, 10.7, 0.73, 0),
+        # The ghost of a star, a fringe, the halo of a star, and two bands of the sky.
+        ("peaked", (672, 110, 1727, 493), 6.6, 8.7, 0.81, 3.49, 7.5, 0.61, 2),
+        ("weak", (2, 3688, 2046, 3794), 43.9, 12.9, 0.94, 1.56, 6.5, 0.85, 0),
+        ("blob", (2064, 4258, 1750, 4610), 30.0, 36.5, 0.91, 1.39, 4.4, 0.83, 0),
+        ("blob", (680, 2, 2008, 3326), 147.0, 56.5, 0.94, 1.31, 11.7, 0.80, 0),
+        ("blob", (98, 3303, 2046, 2479), 151.0, 39.6, 0.97, 1.63, 16.2, 1.00, 0),
+        # Stars of a crowded field that happen to lie on a line across a corner.
+        ("partial", (1609, 4611, 2047, 4522), 10.8, 6.3, 0.83, 1.97, 4.7, 0.46, 0),
+    ],
+)
+def test_lines_of_real_detectors_get_their_kind(
+    kind, ends, fwhm, snr, support, contrast, chord, steady, stops
+):
+    """Values measured on MegaCam images."""
+    line = measured(ends, fwhm, snr, support, contrast, chord, steady, stops)
+    assert _shape_kind(line, 4.0, None) == kind
+
+
+def test_a_line_beside_the_charge_of_a_star_is_no_trail():
+    """On a MegaCam image a short one was even and bright, but only as long as the charge."""
+    wells = torch.zeros(4612, 2048, dtype=torch.bool)
+    line = measured((1720, 3680, 1709, 4095), 5.0, 31.0, 1.0, 1.21, 0.0, 0.0, 2)
+    assert _shape_kind(line, 4.0, wells) == "trail"
+    wells[3690:4300, 1720:1724] = True
+    assert _shape_kind(line, 4.0, wells) == "axis"
+    # A line that crosses the charge has little of it beside it.
+    slanted = measured((1560, 3680, 1870, 4095), 5.0, 31.0, 1.0, 1.21, 0.0, 0.0, 2)
+    assert _shape_kind(slanted, 4.0, wells) == "trail"
+
+
+def test_a_star_on_a_trail_keeps_its_light():
+    start, end = (-10.0, 250.0), (650.0, 520.0)
+    light = trail(8.0, start, end)
+    on = star(320.0, 385.0, 60 * NOISE, 3.9, light)
+    image = expose(light + on, 8)
+    left = image - SKY - find_defects(image, DETECTOR).mean()
+    y, x = grid()
+    core = ((x - 320) ** 2 + (y - 385) ** 2) < 36
+    ratio = float(left[core].double().sum() / on[core].sum())
+    assert abs(ratio - 1) < 0.06
+
+
+# ------------------------------------------------------------------ gradients
+def test_the_image_of_a_trail_has_the_right_gradients(scene):
+    line = scene["found"].trails[0]
+    shape = (ROWS, COLUMNS)
+    light = line.light
+    image = trail_light(line, shape)
+    assert torch.allclose(image[light.rows, light.columns], light.mean, atol=1e-4)
+    assert image.count_nonzero() <= len(light.rows)
+    weights = torch.randn(shape, generator=draw(3), dtype=torch.float64)
+    start = dict(
+        curve=torch.tensor(line.path.curve, dtype=torch.float64),
+        along=light.along.double(),
+        profile=light.profile.double(),
+    )
+
+    def total(**parts):
+        return (trail_light(line, shape, **{**start, **parts}) * weights).sum()
+
+    for name, value in start.items():
+        value = value.clone().requires_grad_()
+        (gradient,) = torch.autograd.grad(total(**{name: value}), value)
+        step = torch.randn(value.shape, generator=draw(4), dtype=torch.float64) * 1e-6
+        change = total(**{name: value + step}) - total(**{name: value - step})
+        assert float(change.detach()) == pytest.approx(
+            2 * float((gradient * step).sum()), rel=1e-3
+        )
+
+
+def test_the_network_has_the_right_gradients():
+    network = DefectNetwork.load(dtype=torch.float64)
+    r = draw(5)
+    patch = torch.randn(32, 40, generator=r, dtype=torch.float64)
+    patch[10, 12] = 60.0
+    patch.requires_grad_()
+    odds = network(patch, 30.0, 4.0)
+    assert odds.shape == patch.shape
+    assert odds[10, 12] > 2 and odds.median() < -2
+    weights = torch.randn(odds.shape, generator=r, dtype=odds.dtype)
+    (gradient,) = torch.autograd.grad((odds * weights).sum(), patch)
+    step = 1e-4 * torch.randn(patch.shape, generator=r, dtype=torch.float64)
+    with torch.no_grad():
+        change = network(patch + step, 30.0, 4.0) - network(patch - step, 30.0, 4.0)
+    assert float((change * weights).sum()) == pytest.approx(
+        2 * float((gradient * step).sum()), rel=2e-2
+    )
+
+
+def test_a_compiled_network_gives_the_same_bits(tmp_path, scene):
+    if shutil.which("c++") is None and shutil.which("g++") is None:
+        pytest.skip("no C++ compiler")
+    network = DefectNetwork.load()
+    file = tmp_path / "network.pt2"
+    compiled = network.compiled((128, 128), file)
+    corner = scene["image"][-128:, :128]
+    detector = Detector(GAIN, FULL)
+    one = find_defects(corner, detector, network=network, trails=False)
+    two = find_defects(corner, detector, network=compiled, trails=False)
+    close = (one.packed_log_odds.int() - two.packed_log_odds.int()).abs()
+    assert close.max() <= 1
+    # Another shape is not an error.
+    wide = scene["image"][-128:, :256]
+    again = find_defects(wide, detector, network=compiled, trails=False)
+    assert again.bits.shape == wide.shape
+    assert network.compiled((128, 128), file).shape == (128, 128)  # read, not written
+
+
+# ------------------------------------------------------------------ several detectors
+def headers(count: int, gap: int = 30) -> list[dict]:
+    """Detectors side by side on the sky, with a gap between them."""
+    step = 0.2 / 3600
+    common = dict(
+        NAXIS=2,
+        NAXIS1=COLUMNS,
+        NAXIS2=ROWS,
+        CTYPE1="RA---TAN",
+        CTYPE2="DEC--TAN",
+        CRVAL1=150.0,
+        CRVAL2=60.0,
+        CD1_1=-step,
+        CD1_2=0.0,
+        CD2_1=0.0,
+        CD2_2=step,
+        CRPIX2=300.0,
+    )
+    return [{**common, "CRPIX1": 900.0 - k * (COLUMNS + gap)} for k in range(count)]
+
+
+def across(k: int, share: float = 1.0) -> tuple[tuple, tuple]:
+    """Both ends on detector ``k`` of a trail that rises by 0.3 rows per column. It ends
+    after a share of the columns."""
+    first = 100 + 0.3 * k * (COLUMNS + 30)
+    last = share * (COLUMNS - 1)
+    return (0.0, first), (last, first + 0.3 * last)
+
+
+@pytest.mark.parametrize("fwhm", [2.5, 5.0])
+def test_a_trail_is_followed_where_it_is_too_faint_for_a_search(fwhm):
+    """The third detector sees a quarter of the light of the others."""
+    light = [
+        trail(peak, *across(k), fwhm=fwhm) for k, peak in enumerate((1.2, 1.0, 0.3))
+    ]
+    images = [expose(stars(60, 30 + k) + light[k], 30 + k) for k in range(3)]
+    alone = [find_defects(image, DETECTOR) for image in images]
+    alone[2] = alone[2].with_lines(())  # as if the search had seen nothing
+    linked = link_trails(images, alone, headers(3))
+    (piece,) = linked[2].trails
+    assert piece.linked and off_line(piece, *across(2)) < 1.5
+    # So little light flags few pixels, but it is known.
+    under = (light[2] > 0.1 * NOISE).sum()
+    assert flagged(linked[2], QualityBit.STREAK).sum() < 0.3 * under
+    assert float(linked[2].mean().sum() / light[2].sum()) == pytest.approx(1, abs=0.3)
+    # All three are one trail, and what was given stays as it was.
+    assert len({line.track for one in linked for line in one.trails} - {None}) == 1
+    assert not alone[2].trails and not alone[2].mean().any()
+    assert all(line.track is None for one in alone for line in one.trails)
+    assert all(torch.equal(linked[k].bits, alone[k].bits) for k in range(2))
+
+
+def test_a_trail_may_end_on_a_detector_if_that_is_clear():
+    """The shutter closes while the satellite is on the third detector."""
+    for peak, clear in ((20.0, True), (0.5, False)):
+        light = [trail(peak, *across(k), fwhm=5.0) for k in range(3)]
+        columns = grid()[1]
+        light[2] = light[2] * (columns < 0.35 * COLUMNS)
+        images = [expose(stars(60, 35) + light[k], 35 + k) for k in range(3)]
+        found = [find_defects(image, DETECTOR) for image in images]
+        found[2] = found[2].with_lines(())
+        pieces = link_trails(images, found, headers(3))[2].trails
+        assert len(pieces) == clear
+        if clear:
+            assert abs(pieces[0].end[0] - 0.35 * COLUMNS) < 40
+
+
+def test_flashes_of_a_satellite_are_followed():
+    """It tumbles, and only two short flashes fall on the third detector."""
+    light = [trail(12.0, *across(k), fwhm=5.0) for k in range(3)]
+    one, two = (torch.exp(-0.5 * ((grid()[1] - x) / 30) ** 2) for x in (150.0, 280.0))
+    light[2] = light[2] * (one + 0.4 * two)
+    images = [expose(stars(60, 38 + k) + light[k], 38 + k) for k in range(3)]
+    found = [find_defects(image, DETECTOR) for image in images]
+    found[2] = found[2].with_lines(())
+    linked = link_trails(images, found, headers(3))[2]
+    (piece,) = linked.trails
+    assert 200 < piece.length < 0.5 * COLUMNS
+    assert flagged(linked, QualityBit.STREAK)[light[2] > NOISE].float().mean() > 0.95
+
+
+@pytest.mark.parametrize("kind, trails", [("spike", 0), ("fading", 1), ("partial", 1)])
+def test_a_line_on_the_next_detector_decides(kind, trails):
+    """A trail that leads to the spike of a star is one itself. A line that is no spike, and
+    was refused because it was seen alone, belongs to the trail, however bright it is."""
+    images = [
+        expose(stars(60, 40 + k) + trail(peak, *across(k)), 40 + k)
+        for k, peak in enumerate((3.0, 20.0))
+    ]
+    found = [find_defects(image, DETECTOR) for image in images]
+    (line,) = found[1].trails
+    found[1] = found[1].with_lines((replace(line, kind=kind, light=None),))
+    linked = link_trails(images, found, headers(2))
+    kinds = [line.kind for one in linked for line in one.lines]
+    assert kinds == [("spike", "trail")[trails]] * 2
+    assert all(flagged(one, QualityBit.STREAK).any() == trails for one in linked)
+
+
+def test_a_trail_over_a_star_on_another_detector_stays_one():
+    """The spike of a star is brightest near it. A line that is taken for one, and is
+    fainter there than on the next detectors, is the trail itself."""
+    light = [trail(peak, *across(k)) for k, peak in enumerate((3.0, 1.5, 3.0))]
+    images = [expose(stars(60, 40 + k) + light[k], 40 + k) for k in range(3)]
+    found = [find_defects(image, DETECTOR) for image in images]
+    (line,) = found[1].trails
+    found[1] = found[1].with_lines((replace(line, kind="spike", light=None),))
+    linked = link_trails(images, found, headers(3))
+    assert [line.kind for one in linked for line in one.lines] == ["trail"] * 3
+
+
+# ------------------------------------------------------------------ the parts
+def test_radon_sums_are_those_of_the_lines():
+    image = torch.randn(2, 16, 11, generator=draw(6), dtype=torch.float64)
+    for height, sums in radon_levels(image):
+        strips = 16 // height
+        assert sums.shape == (2, strips, height, 11 + height)
+        for d in (0, height // 3, height - 1):
+            for c in (0, 5, 10 + height):
+                # The line halves its strip again and again, as the transform does.
+                def column(row: int, shift: int, size: int) -> int:
+                    if size == 1:
+                        return 0
+                    half, odd = divmod(shift, 2)
+                    if row < size // 2:
+                        return column(row, half, size // 2)
+                    return half + odd + column(row - size // 2, half, size // 2)
+
+                for s in range(strips):
+                    total = 0.0
+                    for row in range(height):
+                        x = c - height + column(row, d, height)
+                        if 0 <= x < 11:
+                            total += float(image[1, s * height + row, x])
+                    assert float(sums[1, s, d, c]) == pytest.approx(total, abs=1e-12)
+    with pytest.raises(ValueError, match="power of two"):
+        next(radon_levels(image[:, :12]))
+
+
+def test_each_amplifier_has_its_own_sky():
+    data = expose(torch.zeros(ROWS, COLUMNS, dtype=torch.float64), 9)
+    data[:, 320:] += 40.0
+    good = torch.ones_like(data, dtype=torch.bool)
+    background = measure_background(data, good, AMPLIFIERS)
+    level = background.level()
+    assert abs(float(level[:, :320].mean()) - SKY) < 0.1 * NOISE
+    assert abs(float(level[:, 320:].mean()) - SKY - 40) < 0.1 * NOISE
+    assert abs(background.typical_noise() / NOISE - 1) < 0.05
+
+
+@pytest.mark.parametrize("shape", [(128, 257), (129, 258), (387, 130)])
+def test_the_sky_reaches_the_last_row_and_column(shape):
+    """A cell of the sky may hold a single row or column."""
+    image = expose(torch.zeros(shape, dtype=torch.float64), 16)
+    good = torch.ones_like(image, dtype=torch.bool)
+    background = measure_background(image, good, ((0, shape[1]),))
+    assert background.level().shape == background.noise().shape == shape
+    assert (background.level() / SKY - 1).abs().max() < 0.02
+    assert not find_defects(image, Detector(GAIN)).trails
+
+
+def test_values_that_are_masked_do_not_spoil_their_neighbours():
+    image = expose(stars(60, 50), 50)
+    clean = find_defects(image, DETECTOR)
+    mask = torch.ones_like(image, dtype=torch.bool)
+    mask[200:400, 100:300] = False
+    spoiled = torch.where(mask, image, 1e6)
+    found = find_defects(spoiled, DETECTOR, mask=mask)
+    assert flagged(found, QualityBit.BAD_PIXEL)[~mask].all()
+    far = torch.ones_like(mask)
+    far[190:410, 90:310] = False
+    assert (found.bits[far] != clean.bits[far]).float().mean() < 1e-4
+    assert not found.trails
+
+
+def test_an_image_without_any_good_value_is_all_bad():
+    image = torch.zeros(ROWS, COLUMNS)
+    found = find_defects(
+        image, DETECTOR, mask=torch.zeros_like(image, dtype=torch.bool)
+    )
+    assert (found.bits == int(QualityBit.BAD_PIXEL)).all()
+    assert (found.ivar(image) == 0).all()
+
+
+def test_the_offsets_of_rows_are_known_but_not_flagged():
+    r = draw(11)
+    image = expose(stars(60, 60), 60)
+    hum = 0.3 * NOISE * torch.sin(torch.arange(ROWS) * 2 * math.pi / 7.3)
+    image[:, :320] += hum[:, None].float()
+    found = find_defects(image, DETECTOR)
+    assert found.rows is not None
+    known = found.rows[0].double() * found.background.typical_noise()
+    assert float(torch.corrcoef(torch.stack((known, hum.double())))[0, 1]) > 0.9
+    assert not flagged(found, QualityBit.BAD_PIXEL).any()
+    assert float(found.mean().abs().max()) == 0
+    assert float(found.mean(rows=True).abs().max()) > 0.2 * NOISE
+    quiet = torch.randn(ROWS, COLUMNS, generator=r)
+    _, none = row_offsets(quiet, torch.ones_like(quiet), AMPLIFIERS)
+    assert none is None
+
+
+def test_a_bleed_ends_with_the_light():
+    residual = torch.zeros(40, 5)
+    residual[10:20, 2] = 50.0
+    residual[14, 2] = 1000.0
+    residual[24:30, 2] = 50.0  # not connected
+    data = residual * 10
+    core, bleed = saturation(
+        data, torch.ones(40, 5, dtype=torch.bool), 9000.0, residual
+    )
+    assert core.sum() == 1 and bleed[10:20, 2].all() and bleed.sum() == 10
+
+
+def test_a_small_image_shows_its_bad_columns_and_no_others():
+    quiet = torch.randn(40, 160, 400, generator=draw(13))
+    for image in quiet:
+        flagged_, known = bad_columns(image, torch.ones_like(image), 4.0)
+        assert not flagged_.any() and len(known) <= 1
+    quiet[0, :, 33] -= 3.0
+    flagged_, _ = bad_columns(quiet[0], torch.ones_like(quiet[0]), 4.0)
+    assert flagged_[:, 33].all() and flagged_.sum() == 160
+
+
+def test_a_dark_column_and_a_dark_row_are_flagged_as_a_whole():
+    """Nine tenths of their pixels are dead on their own, the others only with them."""
+    image = expose(stars(60, 70), 70)
+    image[:, 150] -= 9.4 * NOISE
+    image[300, 320:] -= 9.4 * NOISE
+    found = find_defects(image, DETECTOR, trails=False)
+    bad = flagged(found, QualityBit.BAD_PIXEL)
+    assert bad[:, 150].all() and bad[300, 320:].all()
+    assert bad.sum() < ROWS + 320 + 10
+    assert [c.x for c in found.columns if abs(c.level) > 1] == [150]
+
+
+@pytest.mark.parametrize("fwhm", [2.0, 4.0, 7.0])
+def test_a_short_column_is_bad_if_it_is_sharper_than_the_stars(fwhm):
+    """A run of 256 rows is, wherever it begins. 192 rows of light are not."""
+    shape = (4608, 1024)
+    image, r = torch.randn(shape, generator=draw(72)), draw(73)
+    light, hot = torch.zeros(shape), torch.zeros(shape, dtype=torch.bool)
+    for k in range(20):
+        first, place = (float(v) for v in torch.rand(2, generator=r))
+        row = int(first * 4300)
+        away = (torch.arange(shape[1]) - 35 - 50 * k - place) / fwhm
+        light[row : row + 192] += 3 * 10 ** (k / 20) * torch.exp(-2.7726 * away**2)
+        hot[row : row + 256, 10 + 50 * k] = True
+    votes = bounded(image + light + 3.0 * hot, 4.0)
+    found, _ = bad_columns(votes, torch.ones(shape), fwhm)
+    share = (found & hot).sum(0)[hot.any(0)] / 256
+    assert share.min() > 0.8 and share.mean() > 0.95
+    assert not found[:, ~hot.any(0)].any() and found.sum() < 1.3 * hot.sum()
+
+
+def test_the_width_of_stars_and_what_is_sharper():
+    y, x = grid()
+    for fwhm in (2.5, 4.0, 7.0):
+        light, r = torch.zeros(ROWS, COLUMNS, dtype=torch.float64), draw(12)
+        for _ in range(60):
+            a, b = (float(v) for v in torch.rand(2, generator=r))
+            away = (x - 20 - a * 600) ** 2 + (y - 20 - b * 728) ** 2
+            light += 80 * torch.exp(-4 * math.log(2) * away / fwhm**2)
+        light += torch.randn(light.shape, generator=r, dtype=torch.float64)
+        width = star_width(light.float())
+        assert width is not None and abs(width / fwhm - 1) < 0.06
+        peaks = light > 10
+        assert not sharper_than_stars(light.float(), peaks, fwhm).any()
+        light[300, 300] += 90.0
+        assert sharper_than_stars(light.float(), light > 10, fwhm)[300, 300]
+    assert star_width(torch.zeros(ROWS, COLUMNS)) is None
+
+
+def test_galaxies_and_hits_do_not_change_the_width_of_the_stars():
+    """Eight stars, five times as many galaxies and four hundred hits."""
+    y, x = grid()
+    light, r = rays(400, 14) / NOISE, draw(14)
+    for k in range(48):
+        a, b, bright, size, tilt = (float(v) for v in torch.rand(5, generator=r))
+        right, down = x - 20 - a * 600, y - 20 - b * 728
+        if k < 8:
+            source = torch.exp(-4 * math.log(2) * (right**2 + down**2) / 3.0**2)
+        else:
+            down = down / (0.6 + 0.4 * tilt)
+            source = torch.exp(-((right**2 + down**2 + 4).sqrt() - 2) / (3 + 3 * size))
+        light += 30 * 10**bright * source
+    light += torch.randn(light.shape, generator=r, dtype=torch.float64)
+    width = star_width(light.float())
+    assert width is not None and abs(width / 3 - 1) < 0.1
+
+
+def test_a_star_is_safe_where_its_width_is_not_known():
+    """Hits do not pass for stars, and one star is too few to tell the width."""
+    alone = star(300.4, 400.3, 60 * NOISE, 1.8, torch.zeros(ROWS, COLUMNS))
+    hits = rays(300, 15)
+    found = find_defects(expose(alone + hits, 15), DETECTOR)
+    assert found.fwhm is None
+    marked = flagged(found, QualityBit.COSMIC_RAY)
+    assert not marked[(alone > 3 * NOISE) & (hits < 0.1 * alone)].any()
+    assert marked[hits > 20 * NOISE].float().mean() > 0.9
+
+
+def test_the_chord_of_a_line():
+    assert chord((5.0, -3.0), (5.0, 2.0), (10, 20)) == ((5.0, 0.0), (5.0, 9.0))
+    assert chord((-5.0, 0.0), (0.0, -5.0), (10, 20)) is None
+    a, b = chord((0.0, 0.0), (1.0, 1.0), (10, 20))
+    assert a == (0.0, 0.0) and b == (9.0, 9.0)
+
+
+def test_wrong_input_is_refused():
+    image = torch.zeros(ROWS, COLUMNS)
+    with pytest.raises(ValueError, match="gain"):
+        Detector(0.0)
+    with pytest.raises(ValueError, match="saturation"):
+        Detector(1.0, math.nan)
+    with pytest.raises(ValueError, match="amplifiers"):
+        Detector(1.0, 1e4, ((0, 100), (120, 200)))
+    with pytest.raises(ValueError, match="at least 32 columns"):
+        Detector(1.0, 1e4, ((0, 100), (100, 120), (120, 200)))
+    with pytest.raises(ValueError, match="columns"):
+        find_defects(image, Detector(1.0, 1e4, ((0, 100),)))
+    with pytest.raises(ValueError, match="at least 128"):
+        find_defects(image[:100], Detector(1.0))
+    with pytest.raises(ValueError, match="shape of image"):
+        find_defects(image, DETECTOR, mask=torch.ones(3, 3, dtype=torch.bool))
+    with pytest.raises(TypeError, match="Boolean"):
+        find_defects(image, DETECTOR, mask=torch.ones(ROWS, COLUMNS))
+    with pytest.raises(ValueError, match="fwhm"):
+        find_defects(image, DETECTOR, fwhm=0.0)
+    with pytest.raises(ValueError, match="threshold"):
+        find_defects(image, DETECTOR, threshold=1.0)
+    with pytest.raises(ValueError, match="same length"):
+        link_trails([image], [], [])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_gives_the_same_bits(scene):
+    there = find_defects(scene["image"].cuda(), DETECTOR)
+    assert there.bits.device.type == "cuda"
+    same = there.bits.cpu() == scene["found"].bits
+    assert same.float().mean() > 0.9995
+    assert len(there.trails) == 1
