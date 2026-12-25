@@ -337,9 +337,9 @@ flux = sky.image("F277W")[0][90:100, 90:100].sum()
 counts = torch.autograd.grad(flux, values)[0]
 ```
 
-A gradient keeps every step of the solves. That takes about 13 kB per cell and band, and
-three times as long, so choose a small target. The gradient for a blur is not complete,
-because a record keeps only the ways in which the blurs of its exposures differ.
+A gradient takes about 4 kB of memory per cell and band, and doubles the time. The gradient
+for a blur is not complete, because a record keeps only the ways in which the blurs of its
+exposures differ.
 
 ## What It Needs
 

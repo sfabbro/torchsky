@@ -265,6 +265,13 @@ with `motion_error=0.01` that single stars may have moved by about 0.01 arcsecon
 pointing then follows what most sources say, and a star that went much further does not
 pull at it.
 
+Sources also change their light, and a blur that is [a little wrong](#state-the-error-of-a-blur)
+moves light around a bright star. If the blur of an exposure states its error, as with
+`open_exposures`, every patch of the sky as wide as the blur has a gain and a level of its
+own in the fit. The exposure gets what most patches agree on. The glow of a star of tenth
+magnitude fills more than a hundred of them in an exposure of Euclid, and still does not set
+the pointing or the gain.
+
 ### Take Out Noise That Stays on the Detector
 
 A part of the noise can stay on the pixels of a detector from one exposure to the next,

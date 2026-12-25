@@ -44,9 +44,9 @@ about zero; and :attr:`Exposure.photon <torchsky.experimental.record.Exposure>`,
 that a unit of light adds.
 
 **Gradients** pass from the sky and the variance of its cells to the values, the variances
-and ``photon`` of the exposures. They keep every step of both solves in memory, about 13 kB
-per cell and band. None is given for a blur: a record keeps only the ways in which the blurs
-differ. None is given for the errors that cells share.
+and ``photon`` of the exposures. They take about 4 kB of memory per cell and band. None is
+given for a blur: a record keeps only the ways in which the blurs differ. None is given for
+the errors that cells share.
 
 **Training.** The weights come from public exposures alone. A record of some of them must
 predict others that it has not seen; no catalogue, simulation or finished image was used.
@@ -226,9 +226,6 @@ NOTHING = 1e4  # variance of the log of a light that nobody measured
 # says how close the sharp image behind the sky has to come, the larger one by how much of
 # its own light the last solve may change a source.
 CLOSE, FAR = 0.03, 0.35
-# Most steps of the last solve. The sums hold bright light to 1%, and more steps would fit
-# their error. Gathered about a sky, they are nearly exact, and very bright stars need more.
-STEPS, STEPS_ABOUT = 40, 160
 
 WIDEST = 512  # cells along the side of the largest squares whose error is known
 
@@ -1108,9 +1105,8 @@ class Solved(NamedTuple):
 def last_solve(seen: Seen, record: Record) -> Solved:
     """The solve with the blur of every exposure, about what the rule has seen."""
     first, whole = complete(seen, record)
-    steps = STEPS if record.about is None else STEPS_ABOUT
     prior = replace(first, variance=stated(first) + FAR**2 * whole)
-    final = infer(record, Around(prior, steps))
+    final = infer(record, Around(prior))
     return Solved(seen, first, final, record._lit(first))
 
 

@@ -61,7 +61,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   times. It reads the exact slopes and second slopes with it, and settles on the parabola
   that they give around every value. An exposure on a sky of 2,000 by 2,000 cells took 6.3
   seconds on four cores and takes 1.7, and on 250 by 250 cells it takes 0.05 instead of 0.08.
-
+- `calibrate` (experimental) gives an exposure the pointing and gain that most patches of its
+  sky agree on, once `Response.error` or `motion_error` says that single sources may be off.
+  A star that has changed does not set the gain then. Neither does the glow of a very bright
+  star, which fills hundreds of patches. In 40 exposures of Euclid beside a star of tenth
+  magnitude that had moved by 0.05 arcseconds, the pointings agree with those of the sources
+  far from it, to their errors.
+- `Learned` and `Around` (experimental) solve until nothing is left that would move a point
+  source by more than 3% of its error, where they made a fixed number of steps. Most skies
+  take 20 to 140 steps instead of 160, also beside a very bright star. On 11 public fields,
+  judged with exposures that made neither sky, the squared error is as before, and 1 to 3%
+  smaller above 200 times the noise. A gradient through a sky takes a third of the memory.
 - `calibrate` with `reject` (experimental) asks the other exposures of the call whether a
   value is wrong, not the sky alone. It finds a cosmic ray that the sky has followed, and
   keeps a source that the sky does not know, such as a supernova: the others show that one

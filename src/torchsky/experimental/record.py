@@ -77,6 +77,7 @@ from typing import Any, NamedTuple
 import torch
 import torch.nn.functional as F
 from torch import Tensor
+from torch.autograd.function import once_differentiable
 
 from ..device import _to
 from ..map.image_plane_common import _convert_world_between_wcs
@@ -122,6 +123,9 @@ _SAME = 1e-3
 # that was fitted to both dates comes much closer. More would cost more of what the dates
 # say of a change where their blurs differ.
 _FREE = 1000
+# A sky is settled where what is left would move no point source by more than this share of
+# its error. The sky then differs from the exact one by less than 1.5% of its error.
+_SETTLED = 0.03
 # Widths of the blur within which the light that a wrong blur moves counts. From further away
 # comes less than 0.2% of what a source of the same flux would lose at the place itself.
 _REACH = 20
@@ -134,6 +138,8 @@ _FINE = (18 / 35) ** 2
 _PRICE = 1e-3
 # Steps in which the pointing of an exposure has to settle.
 _TURNS = 40
+# Rounds in which its patches have to agree on it. What is left then changes in the next step.
+_VOTES = 200
 # Points along each axis of a cell that give the mean of a weight over it.
 _FINER = 4
 # Values of other exposures that tell whether one is wrong, the nearest ones. More of them
@@ -471,26 +477,6 @@ def _curvature(weight: Tensor, kernel: Tensor) -> Tensor:
     return _to(total, weight.device, weight.dtype)
 
 
-def _descend(
-    r: Tensor,
-    times: Callable[[Tensor], Tensor],
-    done: Callable[[Tensor, Tensor], Tensor],
-    most: int,
-) -> Tensor:
-    """The maps ``x`` ``(B, H, W)`` with ``times(x) = r``, by conjugate gradients from zero,
-    until ``done(what is left, its sum of squares)`` in every band."""
-    x, p, size = torch.zeros_like(r), r, (r * r).sum((-1, -2), keepdim=True)
-    for _ in range(most):
-        if bool(done(r, size).all()):
-            break
-        q = times(p)
-        a = size / (p * q).sum((-1, -2), keepdim=True).clamp(min=1e-30)
-        x, r = x + a * p, r - a * q
-        new = (r * r).sum((-1, -2), keepdim=True)
-        p, size = r + new / size.clamp(min=1e-30) * p, new
-    return x
-
-
 class _Solved(torch.autograd.Function):
     """``solve(r)`` for a symmetric system, whose gradient is the same solve."""
 
@@ -500,35 +486,108 @@ class _Solved(torch.autograd.Function):
         return solve(r)
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, gradient):  # type: ignore[override]
-        return ctx.solve(gradient), None
+        # the solve ends at a size of what is left, and a gradient has a unit of its own
+        unit = gradient.abs().amax((-1, -2), keepdim=True) / 1000
+        unit = unit.clamp(min=_tiny(gradient))
+        return ctx.solve(gradient / unit) * unit, None
+
+
+class _System:
+    """The linear system ``own * x + scale * blur.back(curve @ blur(scale * x)) = r`` for maps
+    ``(B, H, W)``, where ``blur`` and ``curve`` are those of a record.
+
+    ``scale`` is taken from the diagonal: ``x`` and ``r`` are in units of the noise of a point
+    source in each place, so that one bright star does not set the pace for the map. ``share``
+    is the part of the diagonal that comes from the data.
+    """
+
+    def __init__(
+        self, kernel: Tensor, curve: Tensor, own: Tensor, scale: Tensor, share: Tensor
+    ) -> None:
+        self.shape = (int(curve.shape[-2]), int(curve.shape[-1]))
+        self.blur = _Blur(kernel, self.shape)
+        self.maps = kernel, curve, own, scale, share
+
+    def times(self, x: Tensor) -> Tensor:
+        _, curve, own, scale, _ = self.maps
+        return own * x + scale * self.blur.back(_times(curve, self.blur(scale * x)))
+
+    def solve(self, r: Tensor, most: int) -> Tensor:
+        """``x`` after ``most`` steps, or as soon as nothing that is left in a cell would move
+        a point source there by more than ``_SETTLED`` of its error."""
+        x = self._solve(r, most)
+        if r.requires_grad:
+            again = partial(self._solve, most=most)
+            x = x + _Solved.apply(r - self.times(x), again)
+        return x
+
+    @torch.no_grad()
+    def _solve(self, r: Tensor, most: int) -> Tensor:
+        """The steps are made in single precision, and what is left is then taken in that of
+        the maps."""
+        kernel, curve, own, scale, share = self.maps
+        unit = scale.amax((-1, -2), keepdim=True).clamp(min=_tiny(scale))
+        maps = kernel, curve * unit[:, None, None] ** 2, own, scale / unit, share
+        rough = _System(*(m.to(torch.float32) for m in maps))
+        x, left = torch.zeros_like(r), r
+        while most > 0 and float(left.abs().max()) > _SETTLED:
+            step, taken = rough._descend(left.to(torch.float32), most)
+            x, most = x + step, most - taken
+            left = r - self.times(x)
+        return x
+
+    def _descend(self, r: Tensor, most: int) -> tuple[Tensor, int]:
+        """Conjugate gradients from zero, and how many steps they took."""
+        near = self._near()
+        x, p = torch.zeros_like(r), near(r)
+        size = (r * p).sum((-1, -2), keepdim=True)
+        for taken in range(1, most + 1):
+            q = self.times(p)
+            a = size / (p * q).sum((-1, -2), keepdim=True).clamp(min=_tiny(r))
+            x, r = x + a * p, r - a * q
+            if float(r.abs().max()) <= _SETTLED:
+                break
+            z = near(r)
+            new = (r * z).sum((-1, -2), keepdim=True)
+            p, size = z + new / size.clamp(min=_tiny(r)) * p, new
+        return x, taken
+
+    def _near(self) -> Callable[[Tensor], Tensor]:
+        """An easy inverse that is close to that of the system, for fewer steps.
+
+        Light that is spread over many blurs weighs far more than that of one cell. A Fourier
+        filter allows for this. It acts as far as the data tell such light at a place, and
+        leaves cells without data alone."""
+        kernel, _, own, _, share = self.maps
+        power = self.blur.spectrum[:, 0].abs() ** 2
+        power = power / (kernel[:, 0] ** 2).sum((-1, -2), keepdim=True)
+        wide = share * power[:, :1, :1]
+        part = (wide / (own + wide)).sqrt()
+        by, size, (h, w) = power / (1 + power), self.blur.size, self.shape
+
+        def near(r: Tensor) -> Tensor:
+            smooth = torch.fft.rfft2(part * r, s=size) * by
+            return r - part * torch.fft.irfft2(smooth, s=size)[..., :h, :w]
+
+        return near
 
 
 def _shared_sky(weight: Tensor, kernel: Tensor) -> Callable[[Tensor], Tensor]:
     """From sums ``(B, Q, H, W)`` with this weight to the sky ``K_q * delta`` that explains
     them best, if its light in the area of one blur may be anything up to about 30 times the
     noise of a point source."""
-    shape = (int(weight.shape[-2]), int(weight.shape[-1]))
-    blur, curve = _Blur(kernel, shape), _curve(weight, kernel)
+    curve = _curve(weight, kernel)
     sharp = _curvature(curve, kernel)
     on = sharp > 1e-6 * sharp.detach().amax((-1, -2), keepdim=True)
     # in units of the noise of a point source in each place
     scale = torch.where(on, 1 / sharp.where(on, 1).sqrt(), 0)
     own = (kernel[:, 0] ** 2).sum((-1, -2), keepdim=True).reciprocal() / _FREE
-
-    def times(x: Tensor) -> Tensor:
-        return own * x + scale * blur.back(_times(curve, blur(scale * x)))
-
-    def solve(r: Tensor) -> Tensor:
-        with torch.no_grad():
-            return _descend(r, times, lambda r, _: r.abs().amax((-1, -2)) <= 0.1, 300)
+    system = _System(kernel, curve, own, scale, on)
 
     def best(data: Tensor) -> Tensor:
-        left = scale * blur.back(data)
-        x = solve(left)
-        if left.requires_grad:
-            x = x + _Solved.apply(left - times(x), solve)
-        return blur(scale * x)
+        return system.blur(scale * system.solve(scale * system.blur.back(data), 300))
 
     return best
 
@@ -2285,11 +2344,12 @@ class Around:
 
     Args:
         sky: the sky in hand, with its variance.
-        iterations: most steps of the solver; it stops at a residual of 1e-5.
+        iterations: most steps of the solver. It stops by itself where what is left would
+            move no point source by more than 3% of its error, mostly after 20 to 140.
     """
 
     sky: Sky
-    iterations: int = 40
+    iterations: int = 300
 
     def __call__(self, record: Record) -> tuple[Tensor, Tensor]:
         variance, modes = self.sky.variance, record.data.shape[1]
@@ -2314,32 +2374,25 @@ class Around:
     ) -> tuple[Tensor, Tensor, Tensor]:
         """The change ``delta`` before the blur, ``(1, H, W)``. Also the variance of its
         cells before the data, and how many times that of the data it is."""
-        k, w, shape = record.kernel, record.weight, record.target.shape
+        k, w = record.kernel, record.weight
         rows = [_index(self.sky.bands, b) for b in record.bands]
         mean = _matching(record, self.sky)
         here = mean if record.about is None else record.about
         # A mode that no value weighs has no part in the solve, only in the blur of its result.
         on = (w[0] != 0).flatten(1).any(1)
         on[0] = True
-        blur, curve = _Blur(k[:, on], shape), _curve(w[:, on][:, :, on], k)
+        k, curve = k[:, on], _curve(w[:, on][:, :, on], k)
         # The slope at ``here`` is exact. The curvature need not be, but it must not be negative.
         slope = (record.data - _times(w, here))[:, on]
         slope = slope + _times(curve, (here - mean)[:, on])
         width = (k[:, 0] ** 2).sum((-1, -2), keepdim=True)
         v = (variance[rows] / width).clamp(min=_tiny(variance))
-        sharp = _curvature(curve, k[:, on]).clamp(min=0)
-        # scaled by the diagonal, so that one bright star does not set the pace for the map
+        sharp = _curvature(curve, k).clamp(min=0)
         own = 1 / (1 + v * sharp)
         scale = (v * own).sqrt()
-        r = scale * blur.back(slope)
-        goal = 1e-10 * (r * r).sum((-1, -2), keepdim=True)
-        x = _descend(
-            r,
-            lambda x: own * x + scale * blur.back(_times(curve, blur(scale * x))),
-            lambda _, size: size <= goal,
-            self.iterations,
-        )
-        return scale * x, v, v * sharp / width
+        system = _System(k, curve, own, scale, 1 - own)
+        change = system.solve(scale * system.blur.back(slope), self.iterations)
+        return scale * change, v, v * sharp / width
 
 
 def _left(kernel: Tensor, ratio: Tensor) -> Tensor:
@@ -2384,6 +2437,11 @@ def calibrate(
     that distance (Huber). The photon noise of the sky, its stated variance and the light
     that a wrong blur moves add to the noise of a value.
 
+    With a blur that may be wrong (:attr:`Response.error`), the exposure is what most patches
+    of the sky agree on. Each patch is as wide as the kernel of the blur, and has a gain and a
+    level of its own beside those of the exposure. So neither a source that has changed nor
+    the glow of a very bright star over hundreds of patches sets the numbers alone.
+
     Args:
         exposures: read one at a time.
         sky: the sky they are compared with.
@@ -2396,9 +2454,8 @@ def calibrate(
         background_error: the same for the background about zero.
         motion_error: how far a star may have moved since the other exposures, as a
             standard deviation in arcsec along each axis. One bright star that moved would
-            otherwise take the pointing with it. Every patch of the sky as wide as the
-            kernel of the blur then has a shift of its own beside that of the exposure. One
-            that goes much further than the others does not pull at them.
+            otherwise take the pointing with it. Every patch then has a shift of its own
+            too, and one that goes much further than the others does not pull at them.
         clip: see above.
         reject: leave out wrong values, such as those that a cosmic ray hit: further than
             this many standard deviations from what the corrected sky and the other
@@ -2515,88 +2572,120 @@ def _calibrate(
         torch.tensor([*first, 1.0, 0.0], dtype=dtype).to(device),
     )
     start = torch.tensor([0.0, 0.0, 1.0, 0.0], dtype=dtype, device=device)
-    patches = _Patches.of(x, y, kernel.shape[-1], motion / pitch)
+    patches = _Patches.of(x, y, kernel.shape[-1], motion / pitch, e.response.error)
 
-    def look(p: Tensor, patches: _Patches) -> _Seen:
-        """The values that the shifted sky covers."""
-        at_x, at_y = patches.places(x + p[0], y + p[1])
+    def look(seen: _Seen, t: Tensor, again: Tensor) -> _Seen:
+        """The same once the patches ``again`` have read the sky with their numbers ``t``."""
+        mine = again[seen.patch].nonzero()[:, 0]
+        shift = t[seen.patch[mine]]
+        at_x, at_y = x[mine] + shift[:, 0], y[mine] + shift[:, 1]
+        share = seen.share.index_put((mine,), _depth(at_x, at_y, target.shape))
         on = _inside(at_x, at_y, target.shape)
-        if not bool(on.any()):
-            raise ValueError(nothing)
-        at_x, at_y, some = at_x[on], at_y[on], c[:, on]
-        read = [
-            _to(m, device, dtype) for m in _read_slopes(layers, modes, at_x, at_y, 2)
-        ]
-        light = [(m[:modes] * some).sum(0) for m in read]
-        more = read[0][modes:]
-        wrong = more[-1] if e.response.error else torch.zeros_like(light[0])
-        known = d[on], noise[on], photon[on], more.sum(0) - wrong, wrong
-        return _Seen(on, *known, light, _depth(at_x, at_y, target.shape), p, patches)
+        mine, at_x, at_y = mine[on], at_x[on], at_y[on]
+        read = _read_slopes(layers, modes, at_x, at_y, 2)
+        light, some = seen.light.clone(), c[:, mine]
+        for i, m in enumerate(read):
+            light[i, mine] = (_to(m[:modes], device, dtype) * some).sum(0)
+        more = _to(read[0][modes:], device, dtype)
+        wrong = more[-1] if e.response.error else more.new_zeros(len(mine))
+        return seen._replace(
+            unsure=seen.unsure.index_put((mine,), more.sum(0) - wrong),
+            wrong=seen.wrong.index_put((mine,), wrong),
+            light=light,
+            share=share,
+            place=torch.where(again[:, None], t, seen.place),
+            hop=torch.where(again[:, None], (t - seen.place)[:, :2], seen.hop),
+        )
 
-    def fit(
-        p: Tensor, patches: _Patches, seen: _Seen, among: Tensor
-    ) -> tuple[Tensor, _Patches, Tensor, _Seen]:
-        """The four numbers from some of the values, the patches with their own shifts, the
-        covariance of the free numbers, and the last look at the sky."""
-        settled = quiet = False
+    def fit(p: Tensor, own: Tensor, seen: _Seen, among: Tensor) -> _Fit:
+        """The numbers from some of the values. Only patches that still move are asked again
+        what theirs say, and only those that went too far for a parabola look again."""
+        t, costs = p + own, None
+        every = torch.zeros(len(own), dtype=torch.bool, device=device)
+        every[seen.patch[among]] = True
+        active, settled, quiet = every, False, False
         for _ in range(_TURNS):
-            z, a, bends, variance, missed = seen.at(p, patches)
-            if missed > (0.02 if quiet else 1.0):
-                seen, quiet = look(p, patches), False
+            some = None
+            if not bool(active.all()):
+                some = active[seen.patch].nonzero()[:, 0]
+            values = seen.at(t, some)
+            far = values.missed > (0.02 if quiet else 1.0)
+            stale = torch.zeros_like(every)
+            stale[values.patch[far]] = True
+            if bool(stale.any()):
+                t = torch.where(stale[:, None], seen.hopped(t), t)
+                seen = look(seen, t, stale)
+                active, quiet = stale if quiet else active, False
                 continue
             if quiet:
                 break
-            weight = among[seen.on] * seen.share / variance
-            soft, own = torch.ones_like(z), patches.at(seen.on)
+            chosen = among if some is None else among[some]
+            soft = _to(chosen, device, dtype)
+            new = _Costs.of(t, values, soft)
+            costs = new if costs is None else costs.renewed(active, new)
+            first = p
             for _ in range(5):
-                normal, right, moves = own.solve(a, z, soft * weight, bends)
-                normal = (normal + torch.diag(prior))[free][:, free]
-                right = (right + prior * (start - p))[free]
-                covariance, bad = torch.linalg.inv_ex(normal)
-                if int(bad) or not bool((covariance.diagonal() > 0).all()):
+                last = p + own
+                found = patches.agree(costs, own, start, prior, free)
+                if found is None:
                     raise ValueError(
                         f"the sky of {e.band} has nothing to calibrate against"
                     )
-                step = torch.zeros_like(p)
-                step[free] = covariance @ right
-                moves = moves.after(step)
-                left = z - a @ step - own.light(a, moves.step)
-                soft = clip / (left.abs() / variance.sqrt()).clamp(min=clip)
-            p, patches = p + step, patches.moved(moves)
-            settled = _small(step[free], covariance)
-            quiet = settled and _small(moves.step, moves.covariance)
-        if not settled:
-            raise RuntimeError(
-                f"the calibration of an exposure of {e.band} did not settle in {_TURNS} steps"
-            )
+                p, own = found.p, found.own
+                if not bool((every & _moves(p + own - last, found.error)).any()):
+                    break
+                more = chosen * values.soft(clip, p + own - t) - soft
+                these = more.nonzero()[:, 0]
+                soft = soft + more
+                costs = costs.plus(_Costs.of(t, values.some(these), more[these]))
+            settled = not bool(_moves(p - first, found.covariance.diagonal().sqrt()))
+            t = p + own
+            active = every & _moves(t - costs.at, found.error)
+            if not bool(active.any()):
+                active, quiet = every, settled
+        else:
+            if not settled:
+                raise RuntimeError(
+                    f"the calibration of an exposure of {e.band} did not settle in {_TURNS} steps"
+                )
+            # single patches may slide along smooth light for longer, without any say
+            seen = look(seen, t, active)
         if not p[2] > 0:
             raise ValueError(f"an exposure of {e.band} does not resemble the sky")
-        return p, patches, covariance, seen
+        return found._replace(seen=seen)
 
-    def beside(p: Tensor, patches: _Patches, covariance: Tensor, seen: _Seen) -> _Left:
-        """What the shifted sky leaves of all values, in the unit of the sky."""
-        z, a, _, variance, _ = seen.at(p, patches)
-        shared = seen.unsure * p[2] ** 2
+    def beside(f: _Fit) -> _Left:
+        """What the shifted sky leaves of all values, in the unit of the sky.
+
+        A patch keeps no gain and level of its own here. The other exposures tell whether a
+        source has changed or is new, which these would only hide."""
+        here = f.own * f.own.new_tensor([1, 1, 0, 0])
+        patch, z, a, variance, *_ = f.seen.at(f.p + here, None)
+        shared = f.seen.unsure * f.p[2] ** 2
         # those in doubt may have had no part in the fit, so its error counts
-        fitted = ((a[:, free] @ covariance) * a[:, free]).sum(-1)
-        fitted = fitted + patches.at(seen.on).variance(a)
-        on = _to(seen.on, v.device)
-        maps = []
+        fitted = ((a @ f.covariance) * a).sum(-1)
+        shift = (f.alone[patch, :2, :2] @ a[:, :2, None])[..., 0]
+        fitted = fitted + (shift * a[:, :2]).sum(-1)
+        on = f.seen.share > 0
+        at, maps = (_to(v[on], v.device), _to(u[on], v.device)), []
         for m, dark in (
             (z, 0.0),
             (variance - shared, math.inf),
             (shared + fitted, 0.0),
         ):
-            m = _to(m / p[2] ** (2 if maps else 1), v.device, e.data.dtype)
-            m = torch.full_like(e.data, dark).index_put((v[on], u[on]), m)
-            maps.append(m)
-        value, own, light = maps
-        return _Left(value, own, light, kernel)
+            m = _to(m[on] / f.p[2] ** (2 if maps else 1), v.device, e.data.dtype)
+            maps.append(torch.full_like(e.data, dark).index_put(at, m))
+        value, single, light = maps
+        return _Left(value, single, light, kernel)
 
-    p, patches, covariance, seen = fit(p, patches, look(p, patches), sure)
-    left = None
+    own = p.new_zeros(patches.count, 4)
+    seen = _Seen.none(patches, d, noise, photon)
+    seen = look(seen, p + own, torch.ones(len(own), dtype=torch.bool, device=device))
+    if not bool((seen.share > 0).any()):
+        raise ValueError(nothing)
+    f, left = fit(p, own, seen, sure), None
     if reject is not None:
-        left = beside(p, patches, covariance, seen)
+        left = beside(f)
         if e.doubt is not None:
             over = left.value / (left.own + left.shared).sqrt()
             hit = (over > reject) | (usable & torch.isinf(left.own))
@@ -2604,11 +2693,10 @@ def _calibrate(
             if bool(back.any()):
                 # some came back, and the middles of stars tell the pointing best
                 among = _to((keep | back)[v, u], device)
-                p, patches, covariance, seen = fit(p, patches, seen, among)
-                left = beside(p, patches, covariance, seen)
+                f = fit(f.p, f.own, f.seen, among)
+                left = beside(f)
+    p, covariance = f.p, f.covariance
     shift_x, shift_y, gain, level = p.tolist()
-    error = torch.zeros_like(p)
-    error[free] = covariance.diagonal().sqrt()
     fixed = replace(
         e,
         data=(e.data - level) / gain,
@@ -2620,166 +2708,253 @@ def _calibrate(
         mask=usable,
     )
     unit = torch.tensor([pitch, pitch, 1.0, 1.0], dtype=dtype, device=device)
-    return fixed, torch.cat([p * unit, error * unit]), left
+    return fixed, torch.cat([p * unit, covariance.diagonal().sqrt() * unit]), left
 
 
-def _small(step: Tensor, covariance: Tensor) -> bool:
-    """Whether a step is nothing beside the errors of what it changes."""
-    return bool((step.abs() <= 0.1 * covariance.diagonal(0, -2, -1).sqrt()).all())
+def _moves(step: Tensor, error: Tensor) -> Tensor:
+    """Which steps ``(..., P)`` are more than nothing beside the errors of what they change."""
+    return (step.abs() > 0.1 * error).any(-1)
+
+
+class _Values(NamedTuple):
+    """Some values of an exposure beside the sky, once every patch moved on."""
+
+    patch: Tensor  # (N,) the patch of every value
+    left: Tensor  # (N,) what the light leaves of it
+    design: Tensor  # (N, 4) what the four numbers do to it
+    variance: Tensor
+    bends: Tensor  # (3, N) second slopes of the light along xx, xy and yy
+    missed: Tensor  # the most that a parabola misses, in standard deviations
+    wrong: Tensor  # variance by a wrong blur
+    share: Tensor
+
+    def some(self, these: Tensor) -> _Values:
+        """Only ``these`` of them."""
+        bends = self.bends[:, these]
+        return _Values(*(m[these] for m in self._replace(bends=self.left)))._replace(
+            bends=bends
+        )
+
+    def soft(self, clip: float, step: Tensor) -> Tensor:
+        """The weight of each beside one that is not far off (Huber), after a ``step``
+        ``(count, 4)`` of the patches."""
+        left = self.left - (self.design * step[self.patch]).sum(1)
+        return clip / (left.abs() / self.variance.sqrt()).clamp(min=clip)
 
 
 class _Seen(NamedTuple):
-    """The values of an exposure that a shifted sky covers, beside a parabola of its light
-    around the place where each of them saw it."""
+    """The values of an exposure, and a parabola of the light that the sky has there, around
+    the place where each patch looked last."""
 
-    on: Tensor  # which ones of all values
-    data: Tensor  # (N,) of these, as everything that follows
+    patch: Tensor  # (N,) the patch of every value
+    data: Tensor  # (N,), as everything that follows
     noise: Tensor
     photon: Tensor
     unsure: Tensor  # variance of the light that the sky states
     wrong: Tensor  # and the one that a wrong blur adds
-    # the light, its slopes along x and y, and the second ones along xx, xy and yy
-    light: list[Tensor]
+    # (6, N) the light, its slopes along x and y, and the second ones along xx, xy and yy
+    light: Tensor
     # their share in a fit. It falls to zero at the border of the sky. If it did not, a star
     # there could swing without end between shifts with and without one value
     share: Tensor
-    p: Tensor  # the four numbers and the patches as they were at the look
-    patches: _Patches
+    place: Tensor  # (count, 4) the numbers of the patches at their last looks
+    hop: Tensor  # (count, 2) how far those lay from the looks before, in cells
 
-    def at(
-        self, p: Tensor, patches: _Patches
-    ) -> tuple[Tensor, Tensor, list[Tensor], Tensor, float]:
-        """What the light leaves of the values once it moved on, its design matrix
-        ``(N, 4)`` and second slopes, the variances, and the most that a parabola misses of
-        any value, in standard deviations.
+    @classmethod
+    def none(
+        cls, patches: _Patches, data: Tensor, noise: Tensor, photon: Tensor
+    ) -> _Seen:
+        """Before any look, from infinitely far away, so the first hop may be of any length."""
+        zero, light = torch.zeros_like(data), data.new_zeros(6, len(data))
+        far = data.new_full((patches.count, 4), math.inf)
+        known = patches.index, data, noise, photon, zero, zero
+        return cls(*known, light, zero, far, far[:, :2])
 
-        That is the third order. The light is blurred over a few cells, so its slopes of the
-        third order are not above those of the second in units of cells."""
-        light, along, across, *bends = self.light
-        dx, dy = (p - self.p)[:2]
-        if patches.error:
-            own = (patches.shift - self.patches.shift)[self.patches.index[self.on]]
-            dx, dy = dx + own[:, 0], dy + own[:, 1]
-        xx, xy, yy = bends
+    def hopped(self, t: Tensor) -> Tensor:
+        """The numbers ``t`` for the next look of every patch, but on the way there no further
+        than the last look went, and half as far for one that turns back.
+
+        Where a parabola about each of two places points at the other, a patch would go to and
+        fro between them without end."""
+        way = t - self.place
+        most, far = self.hop.norm(dim=1), way[:, :2].norm(dim=1)
+        back = (way[:, :2] * self.hop).sum(1) < 0
+        part = torch.where(back, 0.5 * most, most) / far.clamp(min=_tiny(far))
+        return self.place + part.clamp(max=1)[:, None] * way
+
+    def at(self, t: Tensor, some: Tensor | None) -> _Values:
+        """All values, or ``some``, beside the sky with the numbers ``t`` ``(count, 4)`` of
+        the patches.
+
+        What the parabola misses is the third order. The light is blurred over a few cells,
+        so its slopes of the third order are not above those of the second in units of
+        cells."""
+        patch, data, noise, photon, unsure, wrong, light, share = (
+            m if some is None else m[..., some] for m in self[:8]
+        )
+        light, along, across, xx, xy, yy = light
+        dx, dy = (t - self.place)[patch, :2].unbind(1)
+        gain, level = t[patch, 2:].unbind(1)
         lean_x, lean_y = along + xx * dx + xy * dy, across + xy * dx + yy * dy
         light = light + ((along + lean_x) * dx + (across + lean_y) * dy) / 2
-        gain, level = p[2], p[3]
-        value = gain * light
-        variance = self.noise + self.photon * value.clamp(min=0)
-        variance = variance + (self.unsure + self.wrong) * gain**2
-        design = [gain * lean_x, gain * lean_y, light, torch.ones_like(light)]
+        value, wrong = gain * light, gain**2 * wrong
+        variance = noise + photon * value.clamp(min=0) + gain**2 * unsure + wrong
         bent = (xx**2 + 2 * xy**2 + yy**2).sqrt() * torch.hypot(dx, dy) ** 3 / 6
-        missed = float((gain.abs() * bent / variance.sqrt()).max())
-        left = self.data - level - value
-        return (
-            left,
-            torch.stack(design, -1),
-            [gain * m for m in bends],
+        ways = [gain * lean_x, gain * lean_y, light, torch.ones_like(light)]
+        return _Values(
+            patch,
+            data - level - value,
+            torch.stack(ways, 1),
             variance,
-            missed,
+            gain * torch.stack([xx, xy, yy]),
+            gain.abs() * bent / variance.sqrt(),
+            wrong,
+            share,
         )
 
 
-class _Moves(NamedTuple):
-    """One step of the shifts of all patches."""
+class _Costs(NamedTuple):
+    """What the values of every patch say about its four numbers: a parabola of their cost."""
 
-    step: Tensor  # (count, 2) in cells
-    share: Tensor  # (count, 2, P) that a step of the other unknowns takes back
-    covariance: Tensor  # (count, 2, 2)
+    at: Tensor  # (count, 4) the numbers when they were asked
+    normal: Tensor  # (count, 4, 4) the information in the values
+    right: Tensor  # (count, 4) the way to less cost, times this
+    # (count, 3) how what is left of the values bends the cost of a shift, along xx, xy and yy
+    bend: Tensor
+    stray: Tensor  # (count,) the variance of the light that a wrong blur moves there
 
-    def after(self, step: Tensor) -> _Moves:
-        """The same once the other unknowns have made a step."""
-        return self._replace(step=self.step - self.share @ step)
+    @classmethod
+    def of(cls, at: Tensor, v: _Values, soft: Tensor) -> _Costs:
+        """The sums over the values ``v``, times their weights ``soft``."""
+        weight = soft * v.share / v.variance
+
+        def total(values: Tensor) -> Tensor:
+            out = values.new_zeros(len(at), *values.shape[1:])
+            return out.index_add_(0, v.patch, values)
+
+        normal, right = at.new_empty(len(at), 4, 4), torch.empty_like(at)
+        for i in range(4):
+            both = torch.cat([v.design[:, : i + 1], v.left[:, None]], 1)
+            sums = total((v.design[:, i] * weight)[:, None] * both)
+            normal[:, i, : i + 1] = normal[:, : i + 1, i] = sums[:, :-1]
+            right[:, i] = sums[:, -1]
+        bend = total((-weight * v.left * v.bends).T)
+        return cls(at, normal, right, bend, total(weight * v.wrong))
+
+    def plus(self, more: _Costs) -> _Costs:
+        """The same with ``more`` values."""
+        return _Costs(
+            self.at, *(a + b for a, b in zip(self[1:], more[1:], strict=True))
+        )
+
+    def renewed(self, active: Tensor, new: _Costs) -> _Costs:
+        """The same, but ``new`` for the patches ``active``."""
+        one = [active.view(-1, *[1] * (m.dim() - 1)) for m in self]
+        return _Costs(*map(torch.where, one, new, self))
+
+    def curve(self) -> Tensor:
+        """How the cost bends ``(count, 4, 4)``.
+
+        A star that is ``f`` times as bright as the sky has it would go ``f`` times too far
+        by the information alone, and from ``f = 2`` on it would swing from side to side
+        without end. No step is longer than by the information alone."""
+        low, ways = torch.linalg.eigh(self.bend[:, [0, 1, 1, 2]].view(-1, 2, 2))
+        curve = self.normal.clone()
+        curve[:, :2, :2] += (ways * low.clamp(min=0)[:, None]) @ ways.mT
+        return curve
+
+
+class _Fit(NamedTuple):
+    """The numbers of an exposure and of its patches."""
+
+    p: Tensor  # (4,) shift along both axes in cells, gain and level
+    own: Tensor  # (count, 4) what those of the patches add to them
+    covariance: Tensor  # (4, 4) of the first
+    alone: Tensor  # (count, 4, 4) of the others, if the first are known
+    seen: _Seen | None = None
+
+    @property
+    def error(self) -> Tensor:
+        """Standard deviations ``(count, 4)`` of the numbers of the patches."""
+        return (self.covariance + self.alone).diagonal(0, -2, -1).sqrt()
 
 
 class _Patches(NamedTuple):
-    """Patches of the sky that may each have moved a little by themselves.
+    """Patches of the sky, as wide as the kernel of the blur, that vote on an exposure.
 
-    The shift of a patch along both axes stands beside the unknowns of a whole exposure. It
-    is solved for and taken out patch by patch. Before the fit it follows Student's law with
-    three degrees of freedom, by which the patches that go further than a distance fall with
-    its cube. So do the stars above a proper motion if they fill the space around us evenly.
-    One of them that goes far does not pull at the rest."""
+    Each of them has a shift, a gain and a level of its own beside those of the exposure. A
+    star may have moved, or changed its light. A blur that is wrong makes a source brighter
+    or fainter, and moves its light into other patches, where it is a level. These own
+    numbers follow Student's law with three degrees of freedom before the fit, by which the
+    patches that go further than a distance fall with its cube. So do the stars above a
+    proper motion if they fill the space around us evenly. The exposure is then what most
+    patches agree on. One of them that goes far does not pull at the rest, and neither do
+    hundreds in the glow of one bright star."""
 
     index: Tensor  # (N,) the patch of every value
-    error: float  # standard deviation of a shift, in cells; zero for no shifts at all
-    shift: Tensor  # (count, 2) in cells
-    covariance: Tensor  # (count, 2, 2) of the shifts, once they are fitted
+    count: int
+    motion: float  # standard deviation of an own shift, in cells; zero for none
+    change: float  # and that of an own gain
 
     @classmethod
-    def of(cls, x: Tensor, y: Tensor, side: int, error: float) -> _Patches:
+    def of(
+        cls, x: Tensor, y: Tensor, side: int, motion: float, change: float
+    ) -> _Patches:
         """The patches of these positions, ``side`` cells wide."""
-        index, count = x.new_zeros(len(x), dtype=torch.long), 1
-        if error:
-            row, column = ((at / side).floor().long() for at in (y, x))
-            row, column = row - row.min(), column - column.min()
-            width = int(column.max()) + 1
-            index, count = row * width + column, (int(row.max()) + 1) * width
-        return cls(index, error, x.new_zeros(count, 2), x.new_zeros(count, 2, 2))
+        row, column = ((at / side).floor().long() for at in (y, x))
+        row, column = row - row.min(), column - column.min()
+        width = int(column.max()) + 1
+        count = (int(row.max()) + 1) * width
+        return cls(row * width + column, count, motion, change)
 
-    def at(self, some: Tensor) -> _Patches:
-        """The same patches for some of the values."""
-        return self._replace(index=self.index[some])
+    def spread(self, own: Tensor, stray: Tensor, steps: bool) -> Tensor:
+        """Variances ``(count, 4)`` that stand for Student's law about zero where the own
+        numbers are: for the steps of a fit, or of what is not known."""
+        shift = self.motion**2 + (own[:, :2] ** 2).sum(-1)
+        gain, level = self.change**2 + own[:, 2] ** 2, stray + own[:, 3] ** 2
+        shift = shift * (self.motion > 0) / (5 if steps else 1)
+        gain = gain * (self.change > 0) / (4 if steps else 1)
+        level = level * (stray > 0) / (4 if steps else 1)
+        return torch.stack([shift, shift, gain, level], 1)
 
-    def moved(self, moves: _Moves) -> _Patches:
-        """The patches after a step."""
-        return self._replace(shift=self.shift + moves.step, covariance=moves.covariance)
+    def alone(self, curve: Tensor, spread: Tensor) -> tuple[Tensor, Tensor]:
+        """Covariance of the own numbers if those of the exposure are known, and what every
+        patch tells of these, ``(count, 4, 4)`` each."""
+        s = spread.sqrt()[:, :, None]
+        one = torch.eye(4, dtype=curve.dtype, device=curve.device)
+        c = s * torch.linalg.inv(s * curve * s.mT + one) * s.mT
+        return c, curve - curve @ c @ curve
 
-    def places(self, x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
-        """Where the sky has what lies at ``x`` and ``y``."""
-        if not self.error:
-            return x, y
-        dx, dy = self.shift[self.index].unbind(1)
-        return x + dx, y + dy
+    def agree(
+        self, costs: _Costs, own: Tensor, start: Tensor, prior: Tensor, free: Tensor
+    ) -> _Fit | None:
+        """The numbers of the least cost, with those of the exposure that are not ``free`` at
+        ``start``. ``prior`` is one over the variances of these about it. ``None`` if the
+        values do not tell them."""
+        curve, p, some = costs.curve(), None, free.nonzero()[:, 0]
+        about = costs.right + (curve @ costs.at[..., None])[..., 0]
+        stray = costs.stray / costs.normal[:, 3, 3].clamp(min=_tiny(curve))
 
-    def solve(
-        self, a: Tensor, z: Tensor, weight: Tensor, bends: list[Tensor]
-    ) -> tuple[Tensor, Tensor, _Moves]:
-        """Normal matrix and right side of the unknowns with the design ``a`` ``(N, P)``,
-        whose first two are the shift of all, and the step of every patch without them.
+        def known(tells: Tensor) -> Tensor:
+            """Covariance of the numbers of the exposure."""
+            normal = (tells.sum(0) + torch.diag(prior))[some][:, some]
+            out = torch.zeros_like(tells[0])
+            out[some[:, None], some] = torch.linalg.inv_ex(normal).inverse
+            return out
 
-        The light that is left, ``z``, bends the cost of a shift as well. A star that is
-        ``f`` times as bright as the sky has it would go ``f`` times too far without the
-        ``bends``, and from ``f = 2`` on it would swing from side to side without end."""
-        aw = a * weight[:, None]
-        normal, right = aw.T @ a, aw.T @ z
-        count = len(self.shift)
-        if not self.error:
-            none = a.new_zeros(count, 2, a.shape[1])
-            return normal, right, _Moves(self.shift, none, self.covariance)
-
-        def total(values: Tensor) -> Tensor:
-            return values.new_zeros(count).index_add_(0, self.index, values)
-
-        sums = [[total(aw[:, i] * c) for c in (*a.T, z)] for i in (0, 1)]
-        each = torch.stack([torch.stack(row, 1) for row in sums], 1)
-        # the steps of a fit with Student's law of three degrees of freedom
-        tie = 1 / (self.error**2 + (self.shift**2).sum(-1, keepdim=True))
-        each[..., -1] -= 5 * tie * self.shift
-        known = tie[..., None] * torch.eye(2, dtype=a.dtype, device=a.device)
-        covariance = torch.linalg.inv(each[..., :2] + known)
-        bend = torch.stack([total(-weight * z * m) for m in bends], 1)
-        low, ways = torch.linalg.eigh(bend[:, [0, 1, 1, 2]].view(-1, 2, 2))
-        bend = (
-            ways * low.clamp(min=0)[:, None]
-        ) @ ways.mT  # no step longer than without
-        each[..., :2] += bend
-        normal[:2, :2] += bend.sum(0)
-        share = torch.linalg.solve(each[..., :2] + 5 * known, each)
-        lost = torch.einsum("tij,tik->jk", each[..., :-1], share)
-        moves = _Moves(share[..., -1], share[..., :-1], covariance)
-        return normal - lost[:, :-1], right - lost[:, -1], moves
-
-    def light(self, a: Tensor, step: Tensor) -> Tensor | float:
-        """What a step of the patches adds to every value."""
-        return (a[:, :2] * step[self.index]).sum(-1) if self.error else 0.0
-
-    def variance(self, a: Tensor) -> Tensor | float:
-        """What the errors of the shifts add to the variance of every value."""
-        if not self.error:
-            return 0.0
-        a = a[:, :2]
-        return ((self.covariance[self.index] @ a[..., None])[..., 0] * a).sum(-1)
+        for _ in range(_VOTES):
+            c, tells = self.alone(curve, self.spread(own, stray, True))
+            covariance = known(tells)
+            error = covariance.diagonal().sqrt()
+            if not bool((error[some] > 0).all()):  # nor for NaN
+                return None
+            right = (about - (curve @ (c @ about[..., None]))[..., 0]).sum(0)
+            last, p = p, start + covariance @ (right - tells.sum(0) @ start)
+            own = (c @ (about - curve @ p)[..., None])[..., 0]
+            if last is not None and not bool(_moves((p - last) * 100, error)):
+                break
+        c, tells = self.alone(costs.normal, self.spread(own, stray, False))
+        return _Fit(p, own, known(tells), c)
 
 
 class _Groups:
