@@ -6,32 +6,89 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from .polynomial import DifferenceTileFactory, _validate_row_major_tiling
+from .polynomial import (
+    DifferenceTileFactory,
+    _chebyshev_basis_1d,
+    _coefficient_matrix,
+    _degree_pairs,
+    _render_chebyshev,
+    _validate_row_major_tiling,
+)
 from .stats import huber_location, tukey_location
+from ..._robust import nan_median, nan_median_and_sigma
 
 
 _STATISTIC_REGISTRY = {
-    "median": lambda x, dim: torch.select(
-        torch.sort(x, dim=dim).values, dim, x.shape[dim] // 2
-    ),
+    "median": nan_median,
     "huber": lambda x, dim: huber_location(x, dim=dim),
     "tukey": lambda x, dim: tukey_location(x, dim=dim),
 }
 
+#: Pixels reduced at a time, which bounds the memory of the cell statistics.
+_CELL_PIXELS_PER_CHUNK = 1 << 24
 
-def _gaussian_kernel_2d(
-    kernel_size: int,
-    device: torch.device,
-    sigma: float | None = None,
-    dtype: torch.dtype = torch.float32,
-) -> Tensor:
-    if sigma is None:
-        sigma = kernel_size / 3.0
-    k = kernel_size // 2
-    x = torch.arange(-k, k + 1, dtype=dtype, device=device)
-    g = torch.exp(-0.5 * (x / sigma) ** 2)
-    g = g / g.sum()
-    return (g[:, None] * g[None, :])[None, None, :, :]
+
+@dataclass(frozen=True)
+class _MeshAxis:
+    """Mesh cells along one image axis: equal *size*, evenly spread *starts*."""
+
+    length: int
+    size: int
+    starts: tuple[int, ...]
+
+    @classmethod
+    def divide(cls, length: int, size: int, stride: int) -> _MeshAxis:
+        """Cells that all lie inside the axis and cover it completely.
+
+        The number of cells is the nearest to ``size`` pixels every ``stride``
+        pixels; when the axis is not a whole number of strides, size and stride
+        stretch or shrink together instead of leaving a partial last cell.
+        """
+        count = max(1, (2 * (length - size) + stride) // (2 * stride) + 1)
+        if count == 1:
+            return cls(length, length, (0,))
+        nominal = (count - 1) * stride + size
+        size = min(length, -(-size * length // nominal))
+        starts = tuple((length - size) * i // (count - 1) for i in range(count))
+        return cls(length, size, starts)
+
+    def centers(self, device: torch.device | None = None) -> Tensor:
+        """Pixel coordinates of the cell centres, in float64."""
+        starts = torch.tensor(self.starts, dtype=torch.float64, device=device)
+        return starts + 0.5 * (self.size - 1)
+
+    def interpolation_weights(self, start: int, stop: int, mode: str) -> Tensor:
+        """Weights ``[stop - start, cells]`` that map cell values to pixels.
+
+        ``"bicubic"`` is the C1 cubic Hermite interpolant through the cell centres
+        with three-point slopes, which reproduces straight lines exactly on any
+        spacing. Both modes continue linearly from the outer centres to the image
+        edge.
+        """
+        count = len(self.starts)
+        pixels = torch.arange(start, stop, dtype=torch.float64)
+        if count == 1:
+            return torch.ones((stop - start, 1), dtype=torch.float64)
+        centers = self.centers()
+        step = centers.diff()
+        left = (torch.searchsorted(centers, pixels, right=True) - 1).clamp(0, count - 2)
+        identity = torch.eye(count, dtype=torch.float64)
+        t = ((pixels - centers[left]) / step[left])[:, None]
+        linear = (1.0 - t) * identity[left] + t * identity[left + 1]
+        if mode == "bilinear":
+            return linear
+        secant = (identity[1:] - identity[:-1]) / step[:, None]
+        slope = torch.empty((count, count), dtype=torch.float64)
+        slope[0], slope[-1] = secant[0], secant[-1]
+        before, after = step[:-1, None], step[1:, None]
+        slope[1:-1] = (after * secant[:-1] + before * secant[1:]) / (before + after)
+        # Cubic Hermite correction to the chord; it vanishes at both ends.
+        width = step[left][:, None]
+        cubic = linear + width * t * (1.0 - t) * (
+            (1.0 - t) * (slope[left] - secant[left])
+            - t * (slope[left + 1] - secant[left])
+        )
+        return torch.where((t >= 0.0) & (t <= 1.0), cubic, linear)
 
 
 @dataclass(frozen=True)
@@ -39,58 +96,69 @@ class CompactMeshSkyModel:
     """Filtered background mesh that renders bounded output windows."""
 
     mesh: Tensor
-    image_shape: tuple[int, int]
+    rows: _MeshAxis
+    columns: _MeshAxis
     interpolate: str
+
+    @property
+    def image_shape(self) -> tuple[int, int]:
+        return (self.rows.length, self.columns.length)
 
     def render_window(self, y0: int, y1: int, x0: int, x1: int) -> Tensor:
         height, width = self.image_shape
         y0, y1, x0, x1 = int(y0), int(y1), int(x0), int(x1)
         if not (0 <= y0 < y1 <= height and 0 <= x0 < x1 <= width):
             raise ValueError("mesh render window is out of bounds")
-        y = (
-            2.0
-            * (
-                torch.arange(y0, y1, device=self.mesh.device, dtype=self.mesh.dtype)
-                + 0.5
-            )
-            / height
-            - 1.0
-        )
-        x = (
-            2.0
-            * (
-                torch.arange(x0, x1, device=self.mesh.device, dtype=self.mesh.dtype)
-                + 0.5
-            )
-            / width
-            - 1.0
-        )
-        yy, xx = torch.meshgrid(y, x, indexing="ij")
-        grid = torch.stack((xx, yy), dim=-1).unsqueeze(0)
-        return F.grid_sample(
-            self.mesh[None, None],
-            grid,
-            mode=self.interpolate,
-            padding_mode="border",
-            align_corners=False,
-        )[0, 0]
+        down = self.rows.interpolation_weights(y0, y1, self.interpolate)
+        across = self.columns.interpolation_weights(x0, x1, self.interpolate)
+        return down.to(self.mesh) @ self.mesh @ across.to(self.mesh).T
+
+
+def _pad_mesh_linearly(mesh: Tensor, pad: int) -> Tensor:
+    """Pad both axes by odd reflection, ``2 * edge - mirrored``.
+
+    A mesh filter then leaves a linear gradient unchanged up to the edge, where
+    even reflection would pull the outer cells inwards. An axis with a single
+    cell repeats it.
+    """
+    for axis in (0, 1):
+        remaining = pad
+        while remaining > 0:
+            count = mesh.shape[axis]
+            step = min(remaining, max(count - 1, 1))
+            if count == 1:
+                before = after = mesh
+            else:
+                first = mesh.narrow(axis, 0, 1)
+                last = mesh.narrow(axis, count - 1, 1)
+                before = 2.0 * first - mesh.narrow(axis, 1, step).flip(axis)
+                after = 2.0 * last - mesh.narrow(axis, count - 1 - step, step).flip(
+                    axis
+                )
+            mesh = torch.cat((before, mesh, after), dim=axis)
+            remaining -= step
+    return mesh
 
 
 class MeshSkyEstimator:
     """Differentiable mesh-based 2D sky background estimator.
 
-    Replaces SWarp's ``BACK_SIZE`` + ``BACK_FILTERSIZE`` + sigma-clip
-    heuristic with a single-shot robust estimator on GPU.
+    Takes a robust statistic in every cell of a coarse mesh, filters the mesh
+    against cells dominated by bright sources, and interpolates it from the cell
+    centres back to the pixels. A linear sky gradient comes back unchanged up to
+    the image edge. Masked and non-finite pixels are ignored,
+    and cells without a usable pixel are filled from their neighbours.
 
     Parameters
     ----------
     block_size
         Side length in pixels of each mesh cell (equivalent to SWarp
-        ``BACK_SIZE``).
+        ``BACK_SIZE``). When an image side is not a whole number of cells, the
+        cells of that side share it equally, so the actual size is the nearest
+        one that divides the image and no cell is cut or padded.
     block_stride
         Stride between mesh blocks. ``None`` means ``block_size`` (no
-        overlap). Use ``block_size // 2`` for 50% overlap (SWarp
-        default).
+        overlap). Use ``block_size // 2`` for 50% overlap.
     statistic
         Per-cell robust statistic: ``"median"``, ``"huber"``, or
         ``"tukey"``.  ``"median"`` is not differentiable; ``"huber"``
@@ -103,8 +171,8 @@ class MeshSkyEstimator:
         Kernel size for the post-filter (default 3).  Ignored when
         *mesh_filter* is ``None``.
     interpolate
-        Interpolation mode for upsampling the mesh to full image
-        resolution: ``"bilinear"`` or ``"bicubic"``.
+        Interpolation from the cell centres to the pixels: ``"bilinear"`` or
+        ``"bicubic"`` (C1). Both continue linearly beyond the outer centres.
     self_mask_sigma
         If set (e.g. ``3.0``), a single-pass self-masking step is
         applied: pixels with ``|residual| > self_mask_sigma * sigma``
@@ -113,7 +181,7 @@ class MeshSkyEstimator:
     mesh_polynomial_order
         If set (e.g. ``4``), replaces interpolation with a polynomial
         surface of the given total degree fitted to the mesh cell
-        values.
+        values. Along an axis with ``n`` cells the degree is at most ``n - 1``.
     """
 
     def __init__(
@@ -138,18 +206,7 @@ class MeshSkyEstimator:
         ):
             raise ValueError("mesh_filter_size must be a positive odd integer")
 
-        self._filter_type: str | None
-        self._filter_kernel: int | None
-        if mesh_filter == "median":
-            self._filter_type = "median"
-            self._filter_kernel = mesh_filter_size
-        elif mesh_filter == "gaussian":
-            self._filter_type = "gaussian"
-            self._filter_kernel = mesh_filter_size
-        elif mesh_filter is None:
-            self._filter_type = None
-            self._filter_kernel = None
-        else:
+        if mesh_filter not in ("median", "gaussian", None):
             raise ValueError(
                 f"unknown mesh_filter '{mesh_filter}'; "
                 f"choose from 'median', 'gaussian', None"
@@ -161,6 +218,8 @@ class MeshSkyEstimator:
                 f"choose from 'bilinear', 'bicubic'"
             )
 
+        if block_size < 1 or (block_stride is not None and block_stride < 1):
+            raise ValueError("block_size and block_stride must be positive")
         if block_stride is not None and block_stride > block_size:
             raise ValueError(
                 f"block_stride ({block_stride}) must be <= block_size ({block_size})"
@@ -241,140 +300,88 @@ class MeshSkyEstimator:
             )
             layout.append(window)
         _validate_row_major_tiling(layout, (height, width))
-        mesh = self._reduce_mesh_compact(scratch)
-        if self._filter_type is not None:
-            mesh = self._filter_mesh(mesh)
+        rows, columns = self._mesh_axes((height, width))
         return CompactMeshSkyModel(
-            mesh=mesh,
-            image_shape=(height, width),
+            mesh=self._fit_mesh(scratch, None, rows, columns),
+            rows=rows,
+            columns=columns,
             interpolate=self.interpolate,
         )
 
-    def _reduce_mesh_compact(self, image: Tensor) -> Tensor:
-        """Reduce one mesh cell at a time without a padded image-sized tensor."""
-
-        height, width = image.shape
-        block_size = self.block_size
-        stride = self.block_stride
-        n_height = (height + stride - 1) // stride
-        n_width = (width + stride - 1) // stride
-        pad_height = max(0, (n_height - 1) * stride + block_size - height)
-        pad_width = max(0, (n_width - 1) * stride + block_size - width)
-        reflect = pad_height < height and pad_width < width
-        statistic = _STATISTIC_REGISTRY[self.statistic]
-        mesh = torch.empty((n_height, n_width), dtype=image.dtype, device=image.device)
-        for row in range(n_height):
-            y_index = torch.arange(
-                row * stride,
-                row * stride + block_size,
-                device=image.device,
-            )
-            y_index = (
-                torch.where(y_index < height, y_index, 2 * height - y_index - 2)
-                if reflect
-                else y_index.clamp(max=height - 1)
-            )
-            for column in range(n_width):
-                x_index = torch.arange(
-                    column * stride,
-                    column * stride + block_size,
-                    device=image.device,
-                )
-                x_index = (
-                    torch.where(x_index < width, x_index, 2 * width - x_index - 2)
-                    if reflect
-                    else x_index.clamp(max=width - 1)
-                )
-                values = image[y_index[:, None], x_index].reshape(-1)
-                if bool(values.isnan().any()):
-                    valid_vals = values[~values.isnan()]
-                    if valid_vals.numel() == 0:
-                        mesh[row, column] = float("nan")
-                        continue
-                    values = valid_vals
-                mesh[row, column] = statistic(values, dim=-1)
-        return self._fill_empty_mesh_cells(mesh)
+    def _mesh_axes(self, image_shape: tuple[int, int]) -> tuple[_MeshAxis, _MeshAxis]:
+        height, width = image_shape
+        return (
+            _MeshAxis.divide(height, self.block_size, self.block_stride),
+            _MeshAxis.divide(width, self.block_size, self.block_stride),
+        )
 
     def __call__(
         self,
         image: Tensor,
         mask: Tensor | None = None,
     ) -> Tensor:
-        dtype = image.dtype
+        if mask is not None:
+            mask = mask.to(dtype=torch.bool)
         sky = self._estimate(image, mask)
 
         if self.self_mask_sigma is not None:
-            residual = image - sky
-            mad = (residual - residual.median()).abs().median() * 1.4826
-            source_mask = residual.abs() > self.self_mask_sigma * mad.clamp(min=1e-10)
-            if mask is not None:
-                source_mask = source_mask | mask
-            sky = self._estimate(image, source_mask)
-
-        return sky.to(dtype=dtype)
-
-    def _estimate(self, image: Tensor, mask: Tensor | None) -> Tensor:
-        H, W = image.shape[-2:]
-        blocks = self._extract_blocks(image)
-        flat = blocks.reshape(*blocks.shape[:2], -1)
-
-        if mask is not None:
-            mask_blocks = self._extract_blocks(mask.to(image.dtype))
-            flat_mask = mask_blocks.reshape(*mask_blocks.shape[:2], -1) > 0.5
-            flat = flat.clone()
-            flat[flat_mask] = torch.nan
-
-        mesh = self._reduce_mesh(flat)
-
-        if self._filter_type is not None:
-            mesh = self._filter_mesh(mesh)
-
-        if self.mesh_polynomial_order is not None:
-            sky = self._polynomial_to_image(mesh, (H, W))
-        else:
-            sky = self._interpolate_to_image(mesh, (H, W))
+            with torch.no_grad():
+                unusable = ~torch.isfinite(image)
+                if mask is not None:
+                    unusable = unusable | mask
+                residual = torch.where(unusable, torch.nan, image - sky)
+                center, sigma = nan_median_and_sigma(residual.reshape(-1))
+                # Differences at the rounding level of the sky are not sources.
+                rounding = 8.0 * torch.finfo(sky.dtype).eps * sky.abs()
+                threshold = self.self_mask_sigma * sigma + rounding
+                sources = (residual - center).abs() > threshold
+            sky = self._estimate(image, unusable | sources)
 
         return sky
 
-    def _extract_blocks(self, x: Tensor) -> Tensor:
-        bh = bw = self.block_size
-        stride = self.block_stride
-        H, W = x.shape[-2:]
+    def _estimate(self, image: Tensor, mask: Tensor | None) -> Tensor:
+        height, width = int(image.shape[-2]), int(image.shape[-1])
+        rows, columns = self._mesh_axes((height, width))
+        mesh = self._fit_mesh(image, mask, rows, columns)
+        if self.mesh_polynomial_order is not None:
+            return self._polynomial_to_image(mesh, rows, columns)
+        return CompactMeshSkyModel(
+            mesh=mesh, rows=rows, columns=columns, interpolate=self.interpolate
+        ).render_window(0, height, 0, width)
 
-        nH = (H + stride - 1) // stride
-        nW = (W + stride - 1) // stride
+    def _fit_mesh(
+        self, image: Tensor, mask: Tensor | None, rows: _MeshAxis, columns: _MeshAxis
+    ) -> Tensor:
+        """Filtered cell statistics ``[row cells, column cells]``."""
+        statistic = _STATISTIC_REGISTRY[self.statistic]
+        n_columns, cell_pixels = len(columns.starts), rows.size * columns.size
+        device = image.device
+        column_index = (
+            torch.tensor(columns.starts, device=device)[:, None]
+            + torch.arange(columns.size, device=device)
+        ).reshape(-1)
+        row_offsets = torch.arange(rows.size, device=device)
+        chunk = max(1, _CELL_PIXELS_PER_CHUNK // (n_columns * cell_pixels))
+        reduced = []
+        for first in range(0, len(rows.starts), chunk):
+            starts = torch.tensor(rows.starts[first : first + chunk], device=device)
+            row_index = (starts[:, None] + row_offsets).reshape(-1)
 
-        last_end_h = (nH - 1) * stride + bh
-        last_end_w = (nW - 1) * stride + bw
-        pad_h = max(0, last_end_h - H)
-        pad_w = max(0, last_end_w - W)
+            def cells(plane: Tensor) -> Tensor:
+                taken = plane.index_select(0, row_index).index_select(1, column_index)
+                return (
+                    taken.reshape(len(starts), rows.size, n_columns, columns.size)
+                    .transpose(1, 2)
+                    .reshape(len(starts), n_columns, cell_pixels)
+                )
 
-        if pad_h > 0 or pad_w > 0:
-            mode = "reflect" if (pad_h < H and pad_w < W) else "replicate"
-            xp = F.pad(x[None, None], (0, pad_w, 0, pad_h), mode=mode)[0, 0]
-        else:
-            xp = x
-
-        return xp.unfold(0, bh, stride).unfold(1, bw, stride)
-
-    def _reduce_mesh(self, flat: Tensor) -> Tensor:
-        stat_fn = _STATISTIC_REGISTRY[self.statistic]
-        nan_mask = flat.isnan()
-        if not bool(nan_mask.any()):
-            return stat_fn(flat, dim=-1)
-        cell_has_nan = nan_mask.any(dim=-1)
-        mesh = torch.full(
-            flat.shape[:-1], float("nan"), dtype=flat.dtype, device=flat.device
-        )
-        clean_cells = ~cell_has_nan
-        if bool(clean_cells.any()):
-            mesh[clean_cells] = stat_fn(flat[clean_cells], dim=-1)
-        for idx in torch.nonzero(cell_has_nan, as_tuple=False):
-            r, c = int(idx[0].item()), int(idx[1].item())
-            valid_vals = flat[r, c][~nan_mask[r, c]]
-            if valid_vals.numel() > 0:
-                mesh[r, c] = stat_fn(valid_vals, dim=-1)
-        return self._fill_empty_mesh_cells(mesh)
+            values = cells(image)
+            usable = torch.isfinite(values)
+            if mask is not None:
+                usable = usable & ~cells(mask)
+            reduced.append(statistic(torch.where(usable, values, torch.nan), -1))
+        mesh = self._fill_empty_mesh_cells(torch.cat(reduced))
+        return self._filter_mesh(mesh)
 
     @staticmethod
     def _fill_empty_mesh_cells(mesh: Tensor) -> Tensor:
@@ -401,102 +408,41 @@ class MeshSkyEstimator:
         raise RuntimeError("failed to fill disconnected sky mesh cells")
 
     def _filter_mesh(self, mesh: Tensor) -> Tensor:
-        ft = self._filter_type
-        fk = self._filter_kernel
-        if ft == "median":
-            assert fk is not None
-            k = fk
-            pad = k // 2
-            # Reflect padding needs pad < mesh size; a mesh as small as one cell
-            # (image no larger than a block) replicates its edge instead.
-            pad_mode = (
-                "reflect"
-                if (pad < mesh.shape[-2] and pad < mesh.shape[-1])
-                else "replicate"
-            )
-            mp = F.pad(mesh[None, None], (pad, pad, pad, pad), mode=pad_mode)
-            patches = mp.unfold(2, k, 1).unfold(3, k, 1)
-            nH, nW = mesh.shape
-            flat = patches.reshape(1, 1, nH, nW, -1)
-            sorted_vals = torch.sort(flat, dim=-1).values
-            return sorted_vals[0, 0, ..., flat.shape[-1] // 2]
-
-        if ft == "gaussian":
-            assert fk is not None
-            k = fk
-            sigma = k / 3.0
-            kernel = _gaussian_kernel_2d(
-                k, device=mesh.device, sigma=sigma, dtype=mesh.dtype
-            )
-            pad = k // 2
-            pad_mode = (
-                "reflect"
-                if (pad < mesh.shape[-2] and pad < mesh.shape[-1])
-                else "replicate"
-            )
-            mp = F.pad(mesh[None, None], (pad, pad, pad, pad), mode=pad_mode)
-            return F.conv2d(mp, kernel)[0, 0]
-
-        return mesh
-
-    def _interpolate_to_image(
-        self, mesh: Tensor, image_shape: tuple[int, int]
-    ) -> Tensor:
-        H, W = image_shape
-        mesh_2d = mesh[None, None, :, :]
-        up = F.interpolate(
-            mesh_2d,
-            size=(H, W),
-            mode=self.interpolate,
-            align_corners=False,
-        )
-        return up[0, 0]
+        if self.mesh_filter is None:
+            return mesh
+        k = self.mesh_filter_size
+        padded = _pad_mesh_linearly(mesh, k // 2)
+        if self.mesh_filter == "median":
+            patches = padded.unfold(0, k, 1).unfold(1, k, 1)
+            return patches.flatten(-2).median(dim=-1).values
+        offsets = torch.arange(k, dtype=mesh.dtype, device=mesh.device) - k // 2
+        taper = torch.exp(-0.5 * (offsets / (k / 3.0)).square())
+        taper = taper / taper.sum()
+        kernel = taper[:, None] * taper
+        return F.conv2d(padded[None, None], kernel[None, None])[0, 0]
 
     def _polynomial_to_image(
-        self, mesh: Tensor, image_shape: tuple[int, int]
+        self, mesh: Tensor, rows: _MeshAxis, columns: _MeshAxis
     ) -> Tensor:
-        H, W = image_shape
-        nH, nW = mesh.shape
+        """Least-squares polynomial surface through the cell centres."""
         order = self.mesh_polynomial_order
         assert order is not None
-        device = mesh.device
-        dtype = mesh.dtype
-
-        n_terms = (order + 1) * (order + 2) // 2
-        if nH * nW < n_terms:
-            return self._interpolate_to_image(mesh, (H, W))
-
-        yn = torch.linspace(-1, 1, nH, device=device, dtype=dtype)
-        xn = torch.linspace(-1, 1, nW, device=device, dtype=dtype)
-        ynv, xnv = torch.meshgrid(yn, xn, indexing="ij")
-
-        terms = []
-        for i in range(order + 1):
-            for j in range(order + 1 - i):
-                terms.append(xnv**i * ynv**j)
-        A = torch.stack(terms, dim=-1).reshape(-1, n_terms)
-
-        mesh_flat = mesh.ravel()
-        ATA = A.T @ A
-        ATb = A.T @ mesh_flat
-        coeffs = torch.linalg.solve(ATA, ATb)
-
-        yi = torch.linspace(-1, 1, H, device=device, dtype=dtype)
-        xi = torch.linspace(-1, 1, W, device=device, dtype=dtype)
-        yv, xv = torch.meshgrid(yi, xi, indexing="ij")
-
-        sky = torch.zeros(H, W, device=device, dtype=dtype)
-        x_pow = torch.ones_like(xv)
-        y_pow = torch.ones_like(yv)
-        idx = 0
-        for i in range(order + 1):
-            if i > 0:
-                x_pow = x_pow * xv
-            y_pow = torch.ones_like(yv)
-            for j in range(order + 1 - i):
-                if j > 0:
-                    y_pow = y_pow * yv
-                sky.add_(coeffs[idx] * x_pow * y_pow)
-                idx += 1
-
-        return sky
+        down = _chebyshev_basis_1d(rows.centers(), rows.length, order)
+        across = _chebyshev_basis_1d(columns.centers(), columns.length, order)
+        i, j = _degree_pairs(order, down.device)
+        # ``n`` cells determine at most ``n`` powers of one coordinate.
+        used = (i < mesh.shape[0]) & (j < mesh.shape[1])
+        design = (down[:, None, i[used]] * across[None, :, j[used]]).flatten(0, 1)
+        values = mesh.reshape(-1).to(device="cpu").to(dtype=torch.float64)
+        coefficients = torch.zeros(len(i), dtype=torch.float64).index_put(
+            (used.nonzero()[:, 0],), torch.linalg.pinv(design) @ values
+        )
+        work = torch.float32 if mesh.device.type == "mps" else torch.float64
+        matrix = _coefficient_matrix(coefficients, order).to(dtype=work)
+        height, width = rows.length, columns.length
+        return _render_chebyshev(
+            matrix.to(device=mesh.device),
+            (height, width),
+            (0, height, 0, width),
+            dtype=mesh.dtype,
+        )

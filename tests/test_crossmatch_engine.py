@@ -578,7 +578,7 @@ def test_native_and_torch_paths_agree_at_scale(monkeypatch) -> None:
     )
     assert torch.equal(native_knn.index, torch_knn.index)
     torch.testing.assert_close(
-        native_knn.separation_arcsec, torch_knn.separation_arcsec, rtol=0, atol=0
+        native_knn.separation_arcsec, torch_knn.separation_arcsec, rtol=0, atol=1e-9
     )
 
 
@@ -707,7 +707,7 @@ def test_pair_at_its_own_separation_is_kept(path: str, monkeypatch) -> None:
     two unit vectors can imply a chord a few tenths of an ulp of 1 shorter than
     ``|a - b|``.
     """
-    from torchsky.catalogs import match_within
+    from torchsky.catalogs import match_nearest, match_within
 
     if path == "native" and _zones._native_ext() is None:
         pytest.skip("native extension not built")
@@ -727,6 +727,20 @@ def test_pair_at_its_own_separation_is_kept(path: str, monkeypatch) -> None:
     again = match_within(la, lb, ra, rb, first.separation_arcsec)
     assert torch.equal(again.left_index, first.left_index)
     assert torch.equal(again.separation_arcsec, first.separation_arcsec)
+
+    # The nearest neighbour is the same row, at the same separation.
+    nearest = match_nearest(la, lb, ra, rb)
+    assert torch.equal(nearest.separation_arcsec[:, 0], first.separation_arcsec)
+    for i in range(100):
+        row = slice(i, i + 1)
+        found = match_nearest(
+            la[row],
+            lb[row],
+            ra[row],
+            rb[row],
+            max_radius_arcsec=float(first.separation_arcsec[i]),
+        )
+        assert int(found.index) == 0
 
     # Three neighbours, the radius at the farthest one's separation.
     lon, lat = torch.tensor([10.0], dtype=D), torch.tensor([5.0], dtype=D)

@@ -164,7 +164,7 @@ def test_a_fit_with_everything_on_runs_improves_and_reloads(tmp_path):
     loss = [r[2] for r in fit.report["loss_log"]]
     assert all(torch.isfinite(torch.tensor(loss))) and min(loss[1:]) < loss[0]
     assert any(
-        float(h.weight.abs().max()) > 0 for h in op.state.heads()
+        float(h.weight.detach().abs().max()) > 0 for h in op.state.heads()
     )  # the state was stepped
     assert "mjd_ref" in op.meta
     fit.save(tmp_path / "fit")

@@ -798,8 +798,14 @@ def fit(
         with torch.no_grad():
             model.hs.clamp_(-hs_max, hs_max)
     while True:
-        prog = max(
-            step / max(cfg.steps, 1), (time.perf_counter() - t0) / max(budget, 1e-9)
+        # Before the first step there is no progress: the time since t0 would otherwise set that step's learning rate, and two fits with the
+        # same seed would differ by it.
+        prog = (
+            max(
+                step / max(cfg.steps, 1), (time.perf_counter() - t0) / max(budget, 1e-9)
+            )
+            if step
+            else 0.0
         )
         if prog >= 1.0:
             break
@@ -822,7 +828,7 @@ def fit(
         if (
             P.get("dil") is not None
         ):  # blur dilation guard (build C): observation, and with --dilation-stop a clean end of the fit; the rule itself is unchanged
-            dn = float(P["dil"])
+            dn = float(P["dil"].detach())
             dil_max = max(dil_max, dn)
             if dn > DILATION_WARN and "dilation_first_above" not in rec:
                 rec["dilation_first_above"] = step
@@ -925,21 +931,21 @@ def fit(
                     )
             el = time.perf_counter() - t0
             tt = {kk: round(v["value"], 5) for kk, v in model.tau.table().items()}
-            npx, chi = float(npx), float(chi)
+            npx, chi, loss_now = float(npx), float(chi), float(loss.detach())
             rec["steps"].append(
-                [step, el, float(loss), chi / max(npx, 1)] + ([k] if ts.multi else [])
+                [step, el, loss_now, chi / max(npx, 1)] + ([k] if ts.multi else [])
             )
             rec["tau"].append([step, tt])
             with torch.no_grad():
                 gsh = model.shift_gauge(P)
             dl = P.get("dil")
             dil_now = (
-                1.0 if dl is None else float(dl)
+                1.0 if dl is None else float(dl.detach())
             )  # blur dilation guard (build C): observation only, nothing is changed
             dil_max = max(dil_max, dil_now)
             mem = (
-                (f" dil {float(dl):.3f}" if dl is not None else " dil 1")
-                + f" Mref {float(model.blur_moment(1.0 if dl is None else float(dl))) * 1e6:.0f}e-6 floor {model.blur_floor * 1e6:.0f}e-6"
+                (f" dil {dil_now:.3f}" if dl is not None else " dil 1")
+                + f" Mref {float(model.blur_moment(dil_now).detach()) * 1e6:.0f}e-6 floor {model.blur_floor * 1e6:.0f}e-6"
             )
             mem += (
                 f" cuda peak {torch.cuda.max_memory_allocated() / 2**30:.2f} GB"
@@ -956,7 +962,7 @@ def fit(
                 )
             chi_in = float(model._chi_in) / max(npx, 1)
             log(
-                f"step {step:6d} t {el:7.1f}s prog {prog:.3f} loss {float(loss):.4f} chi2/px(batch) {chi / max(npx, 1):.3f} "
+                f"step {step:6d} t {el:7.1f}s prog {prog:.3f} loss {loss_now:.4f} chi2/px(batch) {chi / max(npx, 1):.3f} "
                 f"chi2/px(input noise) {chi_in:.3f} noise-floor {noise_floor_values(model)} "
                 f"gauge-shift [{float(gsh[0]) * 1e3:.2f}, {float(gsh[1]) * 1e3:.2f}] mas{mem} tau {tt}"
             )

@@ -66,7 +66,7 @@ def test_chromatic_psf_learns_diffraction_scaling() -> None:
     ]
     assert ee[0] > ee[1] > ee[2]
     assert (
-        float(psf.centring_penalty(lam, torch.zeros(3))) < 0.05
+        float(psf.centring_penalty(lam, torch.zeros(3)).detach()) < 0.05
     )  # centroids within ~0.1 px
 
 
@@ -95,7 +95,7 @@ def test_spectral_sky_reproduces_band_images_and_is_differentiable() -> None:
     sky = SpectralSkyField(Grid(a0), basis, nodes_um, node_w, spectral_smoothness=1e-3)
     sn, s = sky.at_nodes()
     assert sn.shape == (6, 6, 16, 16)
-    assert float(((s - bands) / bands).abs().max()) < 5e-3
+    assert float(((s - bands) / bands).abs().max().detach()) < 5e-3
     (s.sum() + sky.penalty()).backward()
     assert sky.coefficients.a.grad is not None
     assert sky.spectral_cube(torch.tensor([1.0, 3.0])).shape == (2, 16, 16)

@@ -372,3 +372,39 @@ def test_response_fit_rejects_flux_gauge_and_invalid_inputs():
         fit_shared_response(y, a, d, inverse_variance=-w)
     with pytest.raises(ValueError, match="nonfinite"):
         fit_shared_response(y, a, d * torch.nan, inverse_variance=w)
+
+
+@pytest.mark.parametrize("level", [0.0, 1e4])
+def test_bright_sky_does_not_cost_precision_in_float32(level):
+    generator = torch.Generator().manual_seed(8)
+    y, x = torch.meshgrid(
+        torch.arange(31) - 15.0, torch.arange(31) - 15.0, indexing="ij"
+    )
+    star = torch.exp(-(x.square() + y.square()) / 8) / (8 * torch.pi)
+    noise = torch.randn(6, 31, 31, generator=generator)
+    image = level + 0.3 * x + 100 * star + noise
+    joint, single = [], []
+    for dtype in (torch.float32, torch.float64):
+        data, profile = image.to(dtype), star.expand(6, -1, -1).to(dtype)
+        planes = torch.stack((torch.ones_like(x), x, y), dim=-1).to(dtype)
+        joint.append(
+            profile_scene_background(
+                data.flatten(1),
+                profile.flatten(1)[..., None],
+                planes.reshape(1, -1, 3).expand(6, -1, -1),
+                inverse_variance=torch.ones_like(data).flatten(1),
+            )
+        )
+        single.append(
+            fit_stellar_fluxes(
+                data,
+                profile,
+                inverse_variance=torch.ones_like(data),
+                sky_covariance=(1e8 * torch.eye(3, dtype=dtype)).expand(6, -1, -1),
+            )
+        )
+    sigma = joint[1].scene_covariance.diagonal(dim1=-2, dim2=-1).sqrt()
+    assert float(((joint[0].scene - joint[1].scene) / sigma).abs().max()) < 1e-2
+    torch.testing.assert_close(joint[0].chi2.double(), joint[1].chi2, rtol=1e-3, atol=0)
+    error = (single[0].flux - single[1].flux) / single[1].flux_variance.sqrt()
+    assert float(error.abs().max()) < 1e-2

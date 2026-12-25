@@ -1782,3 +1782,71 @@ def test_solve_linear_band_grid_cg_detector_irls_rejects_cosmic_ray_outlier() ->
     assert abs(float(tukey_sol[5, 5].item()) - 20.0) < 0.25
     assert tukey_diag["data_weight_fn"] == "tukey"
     assert float(tukey_diag["detector_outlier_fraction"]) > 0.0
+
+
+@pytest.mark.parametrize("unit", [1.0e-18, 1.0e9])
+@pytest.mark.parametrize("known_noise", [True, False])
+def test_grid_solvers_give_the_same_map_in_any_unit(
+    unit: float, known_noise: bool
+) -> None:
+    kernel = torch.tensor(
+        [[0.0, 0.125, 0.0], [0.125, 0.5, 0.125], [0.0, 0.125, 0.0]],
+        dtype=torch.float64,
+    )
+    weight = torch.linspace(0.5, 1.5, 16, dtype=torch.float64).reshape(4, 4)
+    truth = torch.linspace(-0.3, 1.4, 16, dtype=torch.float64).reshape(4, 4)
+
+    def solve(scale: float) -> tuple[torch.Tensor, torch.Tensor]:
+        observation, domain, bounds = _observation(
+            weight=weight / scale**2 if known_noise else weight,
+            psf_spec=PSFSpec(
+                mode="kernel2d", kernel2d=kernel * scale, pixel_response_included=True
+            ),
+        )
+        operators = bind_linear_band_grid_observations_to_operator_set(
+            (observation,),
+            domain,
+            spatial_resolution=4,
+            spatial_bounds_local_deg=bounds,
+        )
+        data = (scale * operators.operators[0].apply(truth),)
+        diagnostics: dict[str, object] = {}
+        grid = solve_linear_band_grid_cg(
+            operators,
+            data,
+            iterations=64,
+            damping=0.0,
+            tolerance=1.0e-10,
+            preconditioner="diagonal_majorizer",
+            diagnostics=diagnostics,
+        )
+        assert diagnostics["converged"]
+        lsqr = solve_linear_band_grid_lsqr(operators, data, iterations=64)
+        return grid.solution, lsqr.solution
+
+    for solution in solve(unit):
+        torch.testing.assert_close(solution / unit, truth, rtol=1e-7, atol=1e-7)
+
+
+def test_lsqr_stops_when_no_change_can_reduce_the_residual() -> None:
+    observation, domain, bounds = _observation(
+        weight=torch.ones(4, 4, dtype=torch.float64), psf_spec=None
+    )
+    operators = bind_linear_band_grid_observations_to_operator_set(
+        (observation, observation),
+        domain,
+        spatial_resolution=4,
+        spatial_bounds_local_deg=bounds,
+    )
+    generator = torch.Generator().manual_seed(2)
+    data = [
+        torch.randn(4, 4, dtype=torch.float64, generator=generator) for _ in range(2)
+    ]
+    diagnostics: dict[str, object] = {}
+    result = solve_linear_band_grid_lsqr(
+        operators, data, iterations=200, tolerance=1e-10, diagnostics=diagnostics
+    )
+    assert diagnostics["converged"] and int(str(diagnostics["iterations"])) < 60
+    left = operators.adjoint(tuple(data))
+    right = operators.adjoint(operators.apply(result.solution))
+    torch.testing.assert_close(right, left, rtol=1e-8, atol=1e-8)

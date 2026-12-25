@@ -211,6 +211,25 @@ radial-velocity reduction are not included. Converting UTC to TT, and site
 coordinates, are covered on the [Observed place](../coordinates/observed-place.md)
 and [Frames and time](../coordinates/frames.md) pages.
 
+### Redshifts in the Frame of the CMB
+
+A distance-redshift relation holds in the rest frame of the cosmic microwave
+background, through which the Sun moves at 370 km/s. Catalogs of galaxies list
+heliocentric redshifts.
+[`cmb_redshift_from_heliocentric`](../reference/redshift.md#torchsky.redshift.cmb_redshift_from_heliocentric)
+converts them. The change is up to 0.0012 (1 + z): 0.03 mag of distance modulus at
+z = 0.1, with opposite signs on opposite sides of the sky.
+
+<!-- docs: run -->
+```python
+from torchsky.redshift import cmb_redshift_from_heliocentric
+
+z = cmb_redshift_from_heliocentric(0.1, ra_deg=150.1, dec_deg=2.2)  # COSMOS
+assert abs(float(z) - 0.10128) < 1e-5
+```
+
+The peculiar velocity of the source itself stays in the redshift.
+
 ### Scan Redshift With a Profile Likelihood
 
 [`profile_scan`](../reference/redshift-scan.md#torchsky.redshift_scan.profile_scan)

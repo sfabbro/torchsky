@@ -883,3 +883,24 @@ def test_render_field_fit_quality_uses_fit_operator_bundles() -> None:
         torch.zeros((4, 4)),
     )
     assert overridden["aggregate"]["weighted_rmse"] == 3.0
+
+
+def test_quality_metrics_do_not_depend_on_the_unit() -> None:
+    from torchsky.map.field import field_image_quality_metrics
+
+    generator = torch.Generator().manual_seed(8)
+    target = 5.0 + torch.randn(16, 16, dtype=torch.float64, generator=generator)
+    prediction = target + 0.3 * torch.randn(
+        16, 16, dtype=torch.float64, generator=generator
+    )
+    weight = 1.0 + torch.rand(16, 16, dtype=torch.float64, generator=generator)
+    unit = 1.0e-17
+    reference = field_image_quality_metrics(prediction, target, weight=weight)
+    for scale, w_scale in ((unit, unit**-2), (1.0 / unit, unit**2)):
+        scaled = field_image_quality_metrics(
+            prediction * scale, target * scale, weight=weight * w_scale
+        )
+        for name in ("residual_snr", "residual_snr_db", "sharpness_ratio"):
+            assert scaled[name] == pytest.approx(reference[name], rel=1e-9)
+        for name in ("weighted_rmse", "residual_bias", "residual_rmse_scale_4"):
+            assert scaled[name] == pytest.approx(reference[name] * scale, rel=1e-9)

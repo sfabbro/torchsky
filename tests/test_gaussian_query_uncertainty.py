@@ -68,3 +68,16 @@ def test_weak_direction_and_empty_data():
         local_gaussian_query_uncertainty(jac, q, rcond=float("nan"))
     with pytest.raises(ValueError, match="finite"):
         local_gaussian_query_uncertainty(jac * torch.inf, q)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_parameter_units_do_not_change_what_is_estimable(dtype):
+    generator = torch.Generator().manual_seed(4)
+    jac = torch.randn(30, 3, dtype=dtype, generator=generator)
+    grad = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, -2.0, 0.5]]).to(dtype)
+    units = torch.tensor([1e-18, 1.0, 1e12], dtype=dtype)
+    reference = local_gaussian_query_uncertainty(jac, grad)
+    scaled = local_gaussian_query_uncertainty(jac * units, grad * units)
+    assert reference.rank == scaled.rank == 3
+    assert scaled.estimable.all()
+    torch.testing.assert_close(scaled.standard_error, reference.standard_error)

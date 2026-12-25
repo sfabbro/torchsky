@@ -17,7 +17,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from ...device import _as_tensor, resolve_device, _to
-from ...wcs import WCS
+from ...wcs.core import _sky_wcs
 
 if TYPE_CHECKING:
     pass
@@ -387,7 +387,7 @@ def _resolve_centroid_target_pixel_coordinates(
             "provide target_x_pix and target_y_pix for forward-only native astrometry"
         )
     assert term.target_ra_deg is not None and term.target_dec_deg is not None
-    x_pix, y_pix = WCS(term.observation.header).world_to_pixel(
+    x_pix, y_pix = _sky_wcs(term.observation.header).world_to_pixel(
         torch.tensor(float(term.target_ra_deg), dtype=torch.float64),
         torch.tensor(float(term.target_dec_deg), dtype=torch.float64),
     )

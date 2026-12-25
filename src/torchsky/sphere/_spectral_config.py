@@ -293,8 +293,3 @@ _RING_FOURIER_MODES_CPP_MAX_M = int(
 _RING_FOURIER_SYNTH_CPP_MAX_M = int(
     os.environ.get("TORCHSKY_RING_FOURIER_SYNTH_CPP_MAX_M", "1024")
 )
-
-
-_LEGENDRE_REC_CACHE: SpectralCacheNamespace[
-    tuple[tuple[float, ...], tuple[float, ...]]
-] = _SPECTRAL_CACHE.namespace("legendre_recurrence", device="cpu", dtype=torch.float64)

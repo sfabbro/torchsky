@@ -21,7 +21,7 @@ def _exact_conservative_polygon_project(
     *,
     value_semantics: str,
     drizzle_pixfrac: float = 1.0,
-    pixel_area_sr_map_fn,
+    pixel_area_map_fn,
     chunk_pixels: int,
     return_variance_weight: bool = False,
 ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
@@ -29,13 +29,13 @@ def _exact_conservative_polygon_project(
     image = image.to(dtype=torch.float32)
     source_weight = source_weight.to(dtype=torch.float32)
     if value_semantics == "flux":
-        source_area_sr = pixel_area_sr_map_fn(
+        source_area = pixel_area_map_fn(
             source_wcs,
             tuple(image.shape),
             device=image.device,
         )
-        weighted_image = image * source_weight * source_area_sr
-        weighted_weight = source_weight * torch.square(source_area_sr)
+        weighted_image = image * source_weight * source_area
+        weighted_weight = source_weight * torch.square(source_area)
     else:
         weighted_image = image * source_weight
         weighted_weight = source_weight
@@ -127,7 +127,7 @@ def conservative_polygon_project(
     *,
     value_semantics: str,
     drizzle_pixfrac: float = 1.0,
-    pixel_area_sr_map_fn,
+    pixel_area_map_fn,
     chunk_pixels: int,
     return_variance_weight: bool = False,
 ):
@@ -144,7 +144,7 @@ def conservative_polygon_project(
         target,
         value_semantics=value_semantics,
         drizzle_pixfrac=drizzle_pixfrac,
-        pixel_area_sr_map_fn=pixel_area_sr_map_fn,
+        pixel_area_map_fn=pixel_area_map_fn,
         chunk_pixels=chunk_pixels,
         return_variance_weight=return_variance_weight,
     )

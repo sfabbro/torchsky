@@ -105,10 +105,20 @@ inline int64_t ra_key_of_piece(double ra_piece) {
     return static_cast<int64_t>(v);
 }
 
+// Great-circle separation of two unit vectors, atan2 form (same as torch separation_arcsec).
+inline double separation(const double* q, const double* r) {
+    const double cx = q[1] * r[2] - q[2] * r[1];
+    const double cy = q[2] * r[0] - q[0] * r[2];
+    const double cz = q[0] * r[1] - q[1] * r[0];
+    const double dot = std::clamp(q[0] * r[0] + q[1] * r[1] + q[2] * r[2], -1.0, 1.0);
+    return std::atan2(std::sqrt(cx * cx + cy * cy + cz * cz), dot) * kArcsecPerRad;
+}
+
 // Calls fn(j_sorted, sep_arcsec) for every right row within
 // combine(rl, rr[j]) of the query, scanning only zone/RA candidates. With
-// kChord the test is on the chord alone and fn receives chord^2 (monotone in
-// the angle, used to rank nearest neighbours without a trig call per candidate).
+// kChord fn receives chord^2 alone (monotone in the angle, used to rank nearest
+// neighbours): the rows are the same, and only those within rounding of the
+// radius cost a trig call.
 template <bool kChord = false, typename Fn>
 inline void for_each_pair(const Index& z, double ra_in, double dec, const double* q, double rl,
                           double window_arcsec, int how, Fn&& fn) {
@@ -151,19 +161,16 @@ inline void for_each_pair(const Index& z, double ra_in, double dec, const double
                 const double s = 2.0 * std::sin(half);
                 const double dx = q[0] - r[0], dy = q[1] - r[1], dz = q[2] - r[2];
                 const double chord2 = dx * dx + dy * dy + dz * dz;
+                // Padded by a few ulp of 1 as well as relatively, as in the torch
+                // path: the atan2 separation can imply a chord a few tenths of an
+                // ulp of 1 shorter than |q - r|, more than a relative pad covers.
+                const double pad = 32.0 * kEps * s + 16.0 * kEps;
+                if (!(chord2 <= (s + pad) * (s + pad))) continue;
                 if constexpr (kChord) {
-                    if (chord2 <= s * s) fn(j, chord2);
+                    const double inside = std::max(s - pad, 0.0);
+                    if (chord2 < inside * inside || separation(q, r) <= thr) fn(j, chord2);
                 } else {
-                    // Padded by a few ulp of 1 as well as relatively, as in the torch
-                    // path: the atan2 separation can imply a chord a few tenths of an
-                    // ulp of 1 shorter than |q - r|, more than a relative pad covers.
-                    const double sp = s * (1.0 + 32.0 * kEps) + 16.0 * kEps;
-                    if (!(chord2 <= sp * sp)) continue;
-                    const double cx = q[1] * r[2] - q[2] * r[1];
-                    const double cy = q[2] * r[0] - q[0] * r[2];
-                    const double cz = q[0] * r[1] - q[1] * r[0];
-                    const double dot = std::clamp(q[0] * r[0] + q[1] * r[1] + q[2] * r[2], -1.0, 1.0);
-                    const double sep = std::atan2(std::sqrt(cx * cx + cy * cy + cz * cz), dot) * kArcsecPerRad;
+                    const double sep = separation(q, r);
                     if (sep <= thr) fn(j, sep, chord2);
                 }
             }
@@ -376,12 +383,14 @@ void knn_pairs(In1<int64_t> key, In2<double> rxyz, In1<int64_t> order, double h,
                 r = std::min(2.0 * r, cap);
             }
             // Rank by (chord^2, original index); atan2 only for the k kept.
-            for (auto& item : buf) item.second = z.order[item.second];
             const int64_t take = std::min<int64_t>(k, buf.size());
-            std::partial_sort(buf.begin(), buf.begin() + take, buf.end());
+            std::partial_sort(buf.begin(), buf.begin() + take, buf.end(), [&](const auto& a, const auto& b) {
+                return a.first < b.first || (a.first == b.first && z.order[a.second] < z.order[b.second]);
+            });
             for (int64_t c = 0; c < k; ++c) {
-                oj[i * k + c] = c < take ? buf[c].second : -1;
-                os[i * k + c] = std::numeric_limits<double>::infinity();
+                oj[i * k + c] = c < take ? z.order[buf[c].second] : -1;
+                os[i * k + c] = c < take ? separation(qv, z.xyz + 3 * buf[c].second)
+                                         : std::numeric_limits<double>::infinity();
             }
         }
     });

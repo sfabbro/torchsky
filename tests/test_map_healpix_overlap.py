@@ -124,7 +124,8 @@ def test_overlap_path_is_differentiable_in_data() -> None:
     (result.data * result.weight).sum().backward()
     assert data.grad is not None and bool(torch.isfinite(data.grad).all())
     # sum_p w_p M_p = sum_i A_i: the gradient is each pixel's area in cells.
-    assert float(data.grad.sum()) == pytest.approx(float(result.weight.sum()), rel=1e-5)
+    area = float(result.weight.detach().sum())
+    assert float(data.grad.sum()) == pytest.approx(area, rel=1e-5)
 
 
 def test_fine_cells_keep_centre_sampling() -> None:

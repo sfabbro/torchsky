@@ -18,7 +18,7 @@ from torch import Tensor
 
 from ..._hash import file_sha256 as _file_sha256
 from ...calibration_evidence import load_operator_calibration_split
-from ...wcs import WCS
+from ...wcs.core import _sky_wcs
 from ...device import _as_tensor, _to
 
 if TYPE_CHECKING:
@@ -29,7 +29,7 @@ from ..operators.bundle import (
     ObservationOperatorBundle,
     field_observation_operator_bundle,
 )
-from ..operators.psf import LearnedPSFOp, apply_psf_spec
+from ..operators.psf import LearnedPSFOp, _normalized_kernel2d, apply_psf_spec
 from ..scenes import DiscreteTargetImage, SceneRepresentation
 from ..solvers import (
     BoundObservationOperator,
@@ -236,7 +236,7 @@ def bind_linear_band_grid_observation_operator(
         if cached is not None:
             return cached
         raw = _to(psf_spec.kernel2d, device=device, dtype=dtype)
-        normed = raw / torch.clamp(raw.sum(), min=1.0e-8)
+        normed = _normalized_kernel2d(raw, raw)
         ky, kx = int(normed.shape[0]), int(normed.shape[1])
         # PSF payloads are source stamps; conv2d weights are correlations.
         cached = normed.flip(-2, -1).view(1, 1, ky, kx)
@@ -600,7 +600,7 @@ class LinearBandGridField(_BaseFieldModel):
         else:
             raise ValueError("product.data must be 2D or 3D")
 
-        target_wcs = WCS(product.header)
+        target_wcs = _sky_wcs(product.header)
         ra_grid, dec_grid = self._grid_world_coords()
         px, py = target_wcs.world_to_pixel(ra_grid, dec_grid)
         target_width = max(int(product.header["NAXIS1"]) - 1, 1)
@@ -727,6 +727,15 @@ def linear_band_grid_diagonal_majorizer(
     if smoothness_weight > 0.0:
         diagonal = diagonal + 8.0 * float(smoothness_weight)
     return diagonal
+
+
+def _data_solution(
+    rhs: Tensor, sensitivity: Tensor, *, least: float, elsewhere: Tensor
+) -> Tensor:
+    """``rhs / sensitivity`` where the sensitivity is at least ``least``."""
+    sensitivity = sensitivity.detach()
+    safe = torch.where(sensitivity > 0.0, sensitivity, torch.ones_like(sensitivity))
+    return torch.where(sensitivity >= least, rhs.detach() / safe, elsewhere)
 
 
 def solve_linear_band_grid_cg(
@@ -884,7 +893,7 @@ def solve_linear_band_grid_cg(
     else:
         median_sens = 1.0
 
-    sky_sigma = 1.0 / math.sqrt(max(median_sens, 1.0e-30))
+    sky_sigma = 1.0 / math.sqrt(median_sens)
     effective_damping = float(damping) * sens_scale
     effective_smoothness_weight = float(smoothness_weight) * sens_scale
     effective_non_negative_weight = float(non_negative_weight) * sens_scale
@@ -1030,12 +1039,12 @@ def solve_linear_band_grid_cg(
                         )
                         rhs_applications += 1
 
-            prior_sol = (
-                torch.where(
-                    stage_sens_diag >= (well_covered_fraction * median_sens),
-                    stage_rhs_base.detach()
-                    / torch.clamp(stage_sens_diag.detach(), min=1.0e-12),
-                    sol_det,
+            prior_sol: Tensor = (
+                _data_solution(
+                    stage_rhs_base,
+                    stage_sens_diag,
+                    least=well_covered_fraction * median_sens,
+                    elsewhere=sol_det,
                 )
                 if (use_data_irls and stage_sens_diag is not None)
                 else sol_det
@@ -1128,7 +1137,7 @@ def solve_linear_band_grid_cg(
                     total_diag = total_diag + 8.0 * effective_smoothness_weight
             positive = total_diag[total_diag > 0.0]
             floor = (
-                max(1.0e-12, 1.0e-3 * float(torch.median(positive).item()))
+                1.0e-3 * float(torch.median(positive).item())
                 if positive.numel() > 0
                 else 1.0
             )
@@ -1161,7 +1170,7 @@ def solve_linear_band_grid_cg(
                 )
             inv_diag = torch.where(
                 diag_t > 0.0,
-                1.0 / torch.clamp(diag_t, min=1.0e-12),
+                1.0 / torch.where(diag_t > 0.0, diag_t, 1.0),
                 torch.zeros_like(diag_t),
             )
 
@@ -1217,7 +1226,9 @@ def solve_linear_band_grid_cg(
             return image
 
         stage_has_nonzero = has_nonzero_init or stage_idx > 0
-        residual = rhs - _normal_action(solution) if stage_has_nonzero else rhs.clone()
+        residual: Tensor = (
+            rhs - _normal_action(solution) if stage_has_nonzero else rhs.clone()
+        )
         r0_norm = float(
             torch.linalg.vector_norm(residual.detach().to(dtype=torch.float64)).item()
         )
@@ -1236,11 +1247,11 @@ def solve_linear_band_grid_cg(
             residual.to(dtype=torch.float64) * z.to(dtype=torch.float64)
         )
         rz_old = float(rz_old_t.detach().item())
-        ref_norm = max(rhs_norm, r0_norm, 1.0e-30)
+        ref_norm = max(rhs_norm, r0_norm)
         stage_tol = (
             float(tolerance) if stage_idx == num_stages - 1 else float(tolerance) * 10.0
         )
-        converged = r0_norm <= stage_tol * (ref_norm if stage_idx > 0 else 1.0)
+        converged = r0_norm <= stage_tol * ref_norm
         if num_stages == 1:
             stage_max_iters = int(iterations)
         else:
@@ -1276,7 +1287,7 @@ def solve_linear_band_grid_cg(
                 ).item()
             )
             history.append(r_norm)
-            if r_norm <= stage_tol * max(r0_norm, ref_norm, 1.0e-30):
+            if r_norm <= stage_tol * ref_norm:
                 converged = True
                 break
             z = _apply_prec(residual).to(dtype=residual.dtype)
@@ -1298,9 +1309,7 @@ def solve_linear_band_grid_cg(
     solve_seconds = time.perf_counter() - t_solve0
     assert initial_r0_norm is not None
     final_r_norm = history[-1]
-    rel_residual = (
-        final_r_norm / max(initial_r0_norm, 1.0e-30) if initial_r0_norm > 0.0 else 0.0
-    )
+    rel_residual = final_r_norm / initial_r0_norm if initial_r0_norm > 0.0 else 0.0
     if diagnostics is not None:
         effective_fn_name = (
             getattr(data_weight_fn, "__name__", "callable")
@@ -1352,7 +1361,7 @@ def solve_linear_band_grid_cg(
                 p50 = float(torch.quantile(pos_sens.double(), 0.50).item())
                 p90 = float(torch.quantile(pos_sens.double(), 0.90).item())
                 diagnostics["grid_sensitivity_median"] = p50
-                diagnostics["grid_sensitivity_p10_p90_ratio"] = p10 / max(p90, 1.0e-30)
+                diagnostics["grid_sensitivity_p10_p90_ratio"] = p10 / p90
             else:
                 diagnostics["grid_sensitivity_median"] = 0.0
                 diagnostics["grid_sensitivity_p10_p90_ratio"] = 0.0
@@ -1473,7 +1482,7 @@ def solve_joint_multiband_grid_cg(
             u_list: list[Tensor] = []
             for band in band_keys:
                 sol_b = current_solutions[band].detach()
-                sigma_b = max(sky_sigmas.get(band, 1.0), 1.0e-30)
+                sigma_b = sky_sigmas.get(band, 1.0)
                 bg_b = sky_bgs.get(band, 0.0)
                 u_b = (sol_b - bg_b) / sigma_b
                 u_b_dead = torch.sign(u_b) * torch.clamp(
@@ -1574,7 +1583,7 @@ def solve_joint_multiband_grid_cg(
         hist = tuple(history_by_band[band])
         r0_b = init_r0_by_band.get(band, hist[0] if hist else 0.0)
         final_r_b = hist[-1] if hist else 0.0
-        rel_r_b = final_r_b / max(r0_b, 1.0e-30) if r0_b > 0.0 else 0.0
+        rel_r_b = final_r_b / r0_b if r0_b > 0.0 else 0.0
         diag_b = per_band_diags[band]
         diag_b.update(
             {
@@ -1738,6 +1747,7 @@ def solve_linear_band_grid_lsqr(
     phi_bar = beta
     rho_bar = alpha
     x = x0.clone()
+    norm_sq = alpha * alpha
     history: list[float] = []
     steps_done = 0
     converged = beta == 0.0 or alpha == 0.0
@@ -1774,7 +1784,11 @@ def solve_linear_band_grid_lsqr(
         w_vec = v - (theta / rho) * w_vec
         steps_done += 1
 
-        if phi_bar <= btol * b_norm + atol * alpha:
+        # Paige & Saunders (1982): stop on a residual that is small, or on one that no
+        # change of the solution can reduce (noisy data).
+        norm_sq += beta * beta + alpha * alpha
+        gradient = phi_bar * alpha * abs(cs)
+        if phi_bar <= btol * b_norm or gradient <= atol * math.sqrt(norm_sq) * phi_bar:
             history.append(float(phi_bar))
             converged = True
             break
@@ -1798,7 +1812,7 @@ def solve_linear_band_grid_lsqr(
                 "rhs_adjoint_applications": 0,
                 "initial_normal_residual_norm": r0,
                 "final_normal_residual_norm": rf,
-                "relative_normal_residual": rf / max(r0, 1.0e-30) if r0 > 0.0 else 0.0,
+                "relative_normal_residual": rf / r0 if r0 > 0.0 else 0.0,
                 "rhs_and_preconditioner_seconds": float(rhs_seconds),
                 "solve_seconds": float(solve_seconds),
             }

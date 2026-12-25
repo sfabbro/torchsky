@@ -41,7 +41,7 @@ reference pages carry the contracts.
 | `torchsky.log_lambda` | core | 3 | [reference](log-lambda.md) |
 | `torchsky.map` | core | 41 | [reference](map.md) |
 | `torchsky.quality` | core | 10 | [reference](quality.md) |
-| `torchsky.redshift` | core | 28 | [reference](redshift.md) |
+| `torchsky.redshift` | core | 29 | [reference](redshift.md) |
 | `torchsky.redshift_scan` | core | 7 | [reference](redshift-scan.md) |
 | `torchsky.spectral` | core | 14 | [reference](spectral.md) |
 | `torchsky.spectral_batch` | core | 3 | [reference](spectral-batch.md) |
@@ -56,7 +56,7 @@ reference pages carry the contracts.
 | `torchsky.transforms` | core | 20 | [reference](transforms.md) |
 | `torchsky.wcs` | core | 147 | [reference](wcs.md) |
 | `torchsky.encoders` | experimental | 8 | [reference](encoders.md) |
-| `torchsky.experimental` | experimental | 4 | [reference](experimental.md) |
+| `torchsky.experimental` | experimental | 7 | [reference](experimental.md) |
 | `torchsky.field` | experimental | 53 | [reference](field.md) |
 | `torchsky.filter_profiles` | experimental | 6 | [reference](filter-profiles.md) |
 | `torchsky.instrument` | experimental | 11 | [reference](instrument.md) |
@@ -95,7 +95,10 @@ reference pages carry the contracts.
 | `torchsky.map.operators.background` | experimental | [reference](map-operators-background.md) |
 | `torchsky.map.operators.stellar_photometry` | experimental | [reference](map-operators-stellar-photometry.md) |
 | `torchsky.map.operators.noise` | experimental | [reference](map-operators-noise.md) |
+| `torchsky.experimental.defects` | experimental | [reference](experimental-defects.md) |
 | `torchsky.experimental.exposure_fit` | experimental | [reference](experimental-exposure-fit.md) |
+| `torchsky.experimental.learned` | experimental | [reference](experimental-learned.md) |
+| `torchsky.experimental.psf` | experimental | [reference](experimental-psf.md) |
 | `torchsky.experimental.record` | experimental | [reference](experimental-record.md) |
 | `torchsky.experimental.render` | experimental | [reference](experimental-render.md) |
 | `torchsky.experimental.scene_fit` | experimental | [reference](experimental-scene-fit.md) |

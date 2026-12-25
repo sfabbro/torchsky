@@ -158,6 +158,15 @@ def test_sanitize_inverse_variance_zeros_invalid_values() -> None:
     )
 
 
+def test_pipeline_calibration_adds_no_variance_unless_asked() -> None:
+    err = torch.full((4, 5), 1.0e-19, dtype=torch.float64)
+    model = PipelineVarianceCalibration()
+    torch.testing.assert_close(model(err=err), err.square(), rtol=1e-6, atol=0.0)
+    assert float(model.variance_floor) == 0.0
+    model = PipelineVarianceCalibration(variance_floor=torch.tensor(1e-38).double())
+    torch.testing.assert_close(model(err=err), 2.0 * err.square(), rtol=1e-6, atol=0.0)
+
+
 def test_pipeline_calibration_stays_positive_and_differentiable() -> None:
     model = PipelineVarianceCalibration(
         poisson_scale=1.2,

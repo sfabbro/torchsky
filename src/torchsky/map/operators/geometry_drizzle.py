@@ -9,8 +9,8 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from ...device import require_float64
+from ..box_overlap import nearest_pixel
 
-_DRIZZLE_BOUNDARY_EPS = 1.0e-4
 # Candidate (quad, box) pairs evaluated per tensor batch.  The CPU limit keeps the working
 # set of the ~100 elementwise passes inside the cache; accelerators amortise launches with
 # larger batches.
@@ -46,24 +46,6 @@ def _iter_valid_source_pixel_chunks(valid: Tensor, chunk_pixels: int):
         source_y = torch.div(flat_index, width, rounding_mode="floor")
         source_x = torch.remainder(flat_index, width)
         yield flat_index, source_x, source_y
-
-
-def _source_row_vertical_bounds(
-    source_y: Tensor,
-    *,
-    source_height: int,
-    target_height: int,
-) -> tuple[Tensor, Tensor]:
-    """Point-drizzle y-centre bounds, the same ``[-0.5, n - 0.5]`` edges as x.
-
-    ``source_height`` is kept for call compatibility; no source row is special.
-    """
-    lower = torch.full_like(source_y, -0.5 - _DRIZZLE_BOUNDARY_EPS)
-    upper = torch.full_like(
-        source_y,
-        float(target_height - 1) + 0.5 + _DRIZZLE_BOUNDARY_EPS,
-    )
-    return lower, upper
 
 
 def _relu_split(x: Tensor) -> Tensor:
@@ -636,7 +618,7 @@ def exact_square_drizzle_project(
     *,
     value_semantics: str,
     drizzle_pixfrac: float,
-    pixel_area_sr_map_fn,
+    pixel_area_map_fn,
     chunk_pixels: int,
     return_variance_weight: bool = False,
 ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
@@ -652,13 +634,13 @@ def exact_square_drizzle_project(
     image = image.to(dtype=torch.float32)
     source_weight = source_weight.to(dtype=torch.float32)
     if value_semantics == "flux":
-        source_area_sr = pixel_area_sr_map_fn(
+        source_area = pixel_area_map_fn(
             source_wcs,
             tuple(image.shape),
             device=image.device,
         )
-        weighted_image = image * source_weight * source_area_sr
-        weighted_weight = source_weight * torch.square(source_area_sr)
+        weighted_image = image * source_weight * source_area
+        weighted_weight = source_weight * torch.square(source_area)
     else:
         weighted_image = image * source_weight
         weighted_weight = source_weight
@@ -739,29 +721,27 @@ def exact_point_drizzle_project(
     target,
     *,
     value_semantics: str,
-    pixel_area_sr_map_fn,
+    pixel_area_map_fn,
     chunk_pixels: int,
 ) -> tuple[Tensor, Tensor]:
     """Point drizzle: each source pixel centre drops its whole value on one target pixel.
 
-    Edge semantics (deliberately differs from STScI ``drizzle`` 3.0): a drop is kept when
-    its target-pixel centre lies in ``[-0.5, n - 0.5]`` along each axis (the whole target
-    grid including the outer half-pixel rim, x and y treated identically, with a
-    1e-4 pixel tolerance), and lands on pixel ``floor(centre + 0.5)``.  STScI drizzle 3.0
-    drops centres in the outer half-pixel rim, i.e. outside ``[0, n - 1]``.  torchsky keeps
-    them so that no flux whose pixel footprint overlaps the target grid is discarded.
+    Edge semantics (deliberately differs from STScI ``drizzle`` 3.0): a drop lands on the
+    pixel that holds its centre (:func:`nearest_pixel`) and is kept when the target has
+    that pixel, so targets or tiles that touch share no drop and lose none.  STScI drizzle
+    3.0 drops centres in the outer half-pixel rim, i.e. outside ``[0, n - 1]``.
     """
     require_float64(image.device, what="exact point drizzle")
     image = image.to(dtype=torch.float32)
     source_weight = source_weight.to(dtype=torch.float32)
     if value_semantics == "flux":
-        source_area_sr = pixel_area_sr_map_fn(
+        source_area = pixel_area_map_fn(
             source_wcs,
             tuple(image.shape),
             device=image.device,
         )
-        weighted_image = image * source_weight * source_area_sr
-        weighted_weight = source_weight * torch.square(source_area_sr)
+        weighted_image = image * source_weight * source_area
+        weighted_weight = source_weight * torch.square(source_area)
     else:
         weighted_image = image * source_weight
         weighted_weight = source_weight
@@ -792,31 +772,15 @@ def exact_point_drizzle_project(
         weight_chunk = flat_weighted_weight[flat_index]
         ra_deg, dec_deg = source_wcs.pixel_to_world(x_chunk, y_chunk)
         x_tgt, y_tgt = target.wcs.world_to_pixel(ra_deg, dec_deg)
-        x_tgt = x_tgt.to(dtype=torch.float32)
-        y_tgt = y_tgt.to(dtype=torch.float32)
-        y_lower, y_upper = _source_row_vertical_bounds(
-            y_chunk,
-            source_height=int(image.shape[0]),
-            target_height=height,
-        )
         finite = torch.isfinite(x_tgt) & torch.isfinite(y_tgt)
-        inside = (
-            finite
-            & (x_tgt >= -0.5 - _DRIZZLE_BOUNDARY_EPS)
-            & (x_tgt <= float(width - 1) + 0.5 + _DRIZZLE_BOUNDARY_EPS)
-            & (y_tgt >= y_lower.to(dtype=torch.float32))
-            & (y_tgt <= y_upper.to(dtype=torch.float32))
-        )
+        ix = nearest_pixel(torch.where(finite, x_tgt, -1.0)).to(dtype=torch.int64)
+        iy = nearest_pixel(torch.where(finite, y_tgt, -1.0)).to(dtype=torch.int64)
+        inside = (ix >= 0) & (ix < width) & (iy >= 0) & (iy < height)
         if not bool(inside.any()):
             continue
-        x_tgt = x_tgt[inside]
-        y_tgt = y_tgt[inside]
+        ix, iy = ix[inside], iy[inside]
         numer_chunk = numer_chunk[inside]
         weight_chunk = weight_chunk[inside]
-        ix = torch.floor(x_tgt + 0.5).to(dtype=torch.int64)
-        iy = torch.floor(y_tgt + 0.5).to(dtype=torch.int64)
-        ix = torch.clamp(ix, min=0, max=width - 1)
-        iy = torch.clamp(iy, min=0, max=height - 1)
         idx = iy * width + ix
         flat_numer.scatter_add_(0, idx, numer_chunk)
         flat_weight.scatter_add_(0, idx, weight_chunk)

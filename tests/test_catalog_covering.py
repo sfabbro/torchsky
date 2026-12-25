@@ -37,6 +37,21 @@ def test_cap_covering_matches_pixel_centers() -> None:
     assert torch.equal(got.sort().values, expect.sort().values)
 
 
+@pytest.mark.parametrize("pixel_radii", [0.5, 4.0, 9.0, 13.9])
+def test_cap_covering_is_complete_at_every_latitude(pixel_radii: float) -> None:
+    """Hops of the largest pixel radius fell short where the pixels are narrower."""
+    nside = 64
+    pix = torch.arange(_healpix.nside2npix(nside), dtype=torch.int64)
+    clon, clat = _healpix.pix2ang(nside, pix, nest=True, lonlat=True)
+    radius = pixel_radii * _healpix.max_pixel_radius(nside, degrees=False)
+    for step in range(24):
+        lon = torch.tensor([15.0 * step + 3.7], dtype=torch.float64)
+        lat = torch.tensor([7.5 * step - 88.0], dtype=torch.float64)
+        got = cap_covering_pixels(nside, lon, lat, radius, nest=True)
+        sep = great_circle_distance(lon, lat, clon, clat, degrees=False)
+        assert torch.equal(got, pix[sep <= radius])
+
+
 def test_cap_covering_sound_for_random_pairs() -> None:
     rng = torch.Generator().manual_seed(20260821)
     n_left = 48

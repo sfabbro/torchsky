@@ -16,6 +16,7 @@ from typing import (
     Union,
 )
 import math
+import re
 import warnings
 
 from ._geometry import _GeometryMixin, _HeaderIOMixin
@@ -348,6 +349,7 @@ class WCS(
 
         # Move parameters to appropriate buffers/tensors
         self._setup_tensors()
+        self._fold_fiducial_offset()
 
         coupled_fits: tuple[_CoupledFitsLookup, ...] = ()
         if header is not None and tabular_axes is None and tables is not None:
@@ -757,12 +759,45 @@ class WCS(
                     header[cd_key] = float(header[cd_key]) / factor
         return header
 
+    def _float64_view(self) -> "WCS":
+        """This WCS, or a copy on the CPU if it is on MPS, which has no float64.
+
+        ``to`` moves a WCS in place, so the original must not be moved.
+        """
+        if self.device.type != "mps":
+            return self
+        return self._clone_preserving_wcs_state().to(torch.device("cpu"))
+
+    def _longitude_first(self) -> "WCS":
+        """The same mapping with world axes ``(longitude, latitude)``.
+
+        A header may list latitude first (``CTYPE1 = 'DEC--TAN'``). The pixel axes stay.
+        """
+        if self.naxis != 2 or not self._is_spatial or self._celestial_lon_axis == 0:
+            return self
+        key = self.wcs_key
+        row = re.compile(
+            rf"(CTYPE|CRVAL|CUNIT|CNAME|CDELT|(?:CD|PC|PV|PS)(?=[12]_))([12])((?:_\d+)?{key})"
+        )
+        header = {}
+        for name, value in self.to_header(relax=True, include_naxis=True).items():
+            match = row.fullmatch(name)
+            if match:
+                name = f"{match[1]}{3 - int(match[2])}{match[3]}"
+            header[name] = value
+        return self._clone_preserving_wcs_state(header=header)
+
     def _clone_preserving_wcs_state(
-        self, cards: Mapping[str, Any] | None = None
+        self,
+        cards: Mapping[str, Any] | None = None,
+        *,
+        header: Mapping[str, Any] | None = None,
     ) -> "WCS":
         """A copy with lookup tables and affine state, and ``cards`` in its header."""
+        if header is None:
+            header = self.to_header(relax=True, include_naxis=True)
         clone = WCS(
-            {**self.to_header(relax=True, include_naxis=True), **(cards or {})},
+            {**header, **(cards or {})},
             key=self.wcs_key,
             cpdis1=self.cpdis1,
             cpdis2=self.cpdis2,
@@ -1792,3 +1827,14 @@ class WCS(
         if len(args) > 1:
             return tuple(pix[..., i] for i in range(self.pixel_n_dim))
         return pix
+
+
+def _sky_wcs(source: Any) -> WCS:
+    """``source``, a :class:`WCS` or a header, as a WCS whose world is ``(lon, lat)``.
+
+    Code that reads ``lon, lat = wcs.pixel_to_world(x, y)`` needs this for headers that list
+    latitude first. Other WCS-like objects are returned as they are.
+    """
+    if hasattr(source, "keys"):
+        source = WCS(source)
+    return source._longitude_first() if isinstance(source, WCS) else cast(WCS, source)

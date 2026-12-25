@@ -462,3 +462,152 @@ def test_separated_catalog_scales_as_single_source_blocks() -> None:
         result.coefficients, torch.arange(1, 9, dtype=torch.float64)
     )
     assert result.provenance["selection"] == "caller-supplied-known-sources"
+
+
+def _noisy(
+    scene: SourceCatalogScene, blank: FieldObservation, sigma: float, seed: int
+) -> FieldObservation:
+    noise = torch.randn(
+        blank.image.shape,
+        dtype=torch.float64,
+        generator=torch.Generator().manual_seed(seed),
+    )
+    return replace(
+        blank,
+        image=scene.render_observation(blank) + sigma * noise,
+        weight=torch.full_like(blank.image, 1.0 / sigma**2),
+    )
+
+
+@pytest.mark.parametrize("solver", ["signed", "nnls"])
+@pytest.mark.parametrize("unit", [1.0e-20, 1.0e12])
+def test_photometry_does_not_depend_on_the_flux_unit(solver: str, unit: float) -> None:
+    header = _header(size=41)
+    lon, lat = _positions(header, [(12.0, 12.3), (14.4, 12.9), (30.0, 28.0)])
+    scene = SourceCatalogScene(
+        lon, lat, coefficients=torch.tensor([[5.0], [3.0], [0.02]], dtype=torch.float64)
+    )
+    observation = _noisy(scene, _blank_observation(header), 0.05, 1)
+    scaled = replace(
+        observation, image=observation.image * unit, weight=observation.weight / unit**2
+    )
+    reference = fit_forced_photometry([observation], scene, solver=solver)
+    result = fit_forced_photometry([scaled], scene, solver=solver)
+    torch.testing.assert_close(result.flux / unit, reference.flux, rtol=1e-9, atol=0)
+    torch.testing.assert_close(
+        result.flux_variance / unit**2,
+        reference.flux_variance,
+        rtol=1e-9,
+        atol=0,
+        equal_nan=True,
+    )
+    assert result.diagnostics[0].data_rank == reference.diagnostics[0].data_rank
+
+
+def test_nonnegative_solution_matches_scipy_on_ill_conditioned_blends() -> None:
+    from scipy.optimize import nnls
+
+    from torchsky.catalogs._stamp_fit import ScaledSystem, solve_nonnegative
+
+    generator = torch.Generator().manual_seed(5)
+    for trial in range(20):
+        count = 3 + trial
+        centres = 12.0 * torch.rand(count, dtype=torch.float64, generator=generator)
+        grid = torch.arange(-3.0, 15.0, 0.2, dtype=torch.float64)
+        design = torch.exp(-0.5 * (grid[:, None] - centres) ** 2)
+        data = design @ torch.randn(count, dtype=torch.float64, generator=generator)
+        data = data + 0.1 * torch.randn(90, dtype=torch.float64, generator=generator)
+        expected, residual = nnls(design.numpy(), data.numpy())
+        system = ScaledSystem.build(design.T @ design, design.T @ data)
+        solution, *_, converged, _ = solve_nonnegative(
+            system, torch.ones(count, dtype=torch.bool), max_iterations=200
+        )
+        assert converged
+        assert bool((solution >= 0).all())
+        # Fluxes of nearly coincident sources are uncertain; the fit is not.
+        assert float(
+            torch.linalg.vector_norm(data - design @ solution)
+        ) == pytest.approx(residual, rel=1e-9)
+
+
+def test_blends_do_not_bias_each_other() -> None:
+    # Two blends whose stamps share pixels, and a bright star inside the bounding
+    # box of a pair: noise-free fluxes and backgrounds come back exactly.
+    header = _header(size=61)
+    pixels = [
+        (10.0, 10.0),
+        (15.5, 15.5),
+        (21.0, 21.0),
+        (21.0, 9.0),
+        (40.0, 40.0),
+        (48.5, 40.0),
+    ]
+    lon, lat = _positions(header, pixels)
+    fluxes = torch.tensor(
+        [[1.0], [2.0], [1.0], [500.0], [300.0], [1.0]], dtype=torch.float64
+    )
+    scene = SourceCatalogScene(lon, lat, coefficients=fluxes)
+    blank = _blank_observation(header, psf_sigma=0.8)
+    observation = replace(blank, image=scene.render_observation(blank) + 7.0)
+    result = fit_forced_photometry([observation], scene, background="constant")
+    assert len(result.grouping.blend_groups) > 2
+    assert all(item.converged for item in result.diagnostics)
+    torch.testing.assert_close(result.flux, fluxes, rtol=0, atol=2e-3)
+    modelled = result.modelled_pixels[0]
+    torch.testing.assert_close(
+        result.predictions[0][modelled], observation.image[modelled], rtol=0, atol=2e-3
+    )
+    assert not bool(modelled.all())
+
+
+def test_large_blend_is_summed_in_tiles_without_changing_the_solution() -> None:
+    header = _header(size=151)
+    generator = torch.Generator().manual_seed(2)
+    # A chain long enough to be split into tiles, with sources on tile edges.
+    x = torch.linspace(5.0, 145.0, 70, dtype=torch.float64)
+    y = 75.0 + 60.0 * torch.sin(x / 25.0)
+    lon, lat = _positions(header, torch.stack((x, y), 1).tolist())
+    fluxes = 1.0 + 9.0 * torch.rand(70, 1, dtype=torch.float64, generator=generator)
+    scene = SourceCatalogScene(lon, lat, coefficients=fluxes)
+    blank = _blank_observation(header, psf_sigma=1.6)
+    blank.weight = 0.5 + torch.rand(151, 151, dtype=torch.float64, generator=generator)
+    observation = replace(blank, image=scene.render_observation(blank))
+    result = fit_forced_photometry([observation], scene, background="none")
+    assert len(result.grouping.blend_groups) == 1
+    torch.testing.assert_close(result.flux, fluxes, rtol=1e-9, atol=1e-9)
+    design = _dense_design(scene, [blank])
+    expected = torch.linalg.inv(design.T @ (design * blank.weight.reshape(-1, 1)))
+    torch.testing.assert_close(
+        result.covariance.to_dense(), expected, rtol=1e-8, atol=1e-10
+    )
+
+
+def test_overlapping_pairs_match_brute_force() -> None:
+    from torchsky.catalogs.photometry import _overlapping_pairs
+
+    generator = torch.Generator().manual_seed(4)
+    centre = 200.0 * torch.rand(300, 2, dtype=torch.float64, generator=generator) - 20.0
+    extent = 2.0 + 3.0 * torch.rand(300, 2, dtype=torch.float64, generator=generator)
+    extent[7] = 60.0  # one very large galaxy
+    left, right = _overlapping_pairs(centre, extent)
+    found = {(min(p), max(p)) for p in zip(left.tolist(), right.tolist(), strict=True)}
+    ratio = ((centre[:, None] - centre) / (extent[:, None] + extent)).square().sum(-1)
+    i, j = torch.nonzero(torch.triu(ratio <= 1.0, diagonal=1), as_tuple=True)
+    assert found == set(zip(i.tolist(), j.tolist(), strict=True))
+
+
+def test_shared_coefficients_join_blends() -> None:
+    header = _header(size=61)
+    lon, lat = _positions(header, [(10.0, 10.0), (50.0, 50.0), (10.0, 50.0)])
+    scene = SourceCatalogScene(
+        lon,
+        lat,
+        coefficients=torch.tensor([[2.0], [2.0], [3.0]], dtype=torch.float64),
+        parameter_slices=torch.tensor([[0, 1], [0, 1], [1, 2]]),
+    )
+    observation = _render_observations(scene, [_blank_observation(header)])
+    result = fit_forced_photometry(observation, scene, background="none")
+    assert [group.tolist() for group in result.grouping.blend_groups] == [[0, 1], [2]]
+    torch.testing.assert_close(
+        result.coefficients, torch.tensor([2.0, 3.0], dtype=torch.float64)
+    )

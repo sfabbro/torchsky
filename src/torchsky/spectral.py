@@ -84,138 +84,34 @@ def _validate_spectral_edges(
     _validate_monotone_edges(edges, name)
 
 
-def _broadcast_spectral_inputs(
-    flux: torch.Tensor,
-    query_edges: torch.Tensor,
-    ivar: Optional[torch.Tensor],
-    mask: Optional[torch.Tensor],
-) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
-    leading_shape = torch.broadcast_shapes(flux.shape[:-1], query_edges.shape[:-1])
-    flux = flux.expand(leading_shape + (flux.shape[-1],))
-    query_edges = query_edges.expand(leading_shape + (query_edges.shape[-1],))
-
-    if ivar is not None:
-        if ivar.shape[-1:] != flux.shape[-1:]:
-            raise ValueError("ivar must have the same spectral length as flux")
-        try:
-            ivar = ivar.expand(leading_shape + (flux.shape[-1],))
-        except RuntimeError as exc:
-            raise ValueError("ivar is not broadcastable to flux") from exc
-    if mask is not None:
-        if mask.shape[-1:] != flux.shape[-1:]:
-            raise ValueError("mask must have the same spectral length as flux")
-        try:
-            mask = mask.expand(leading_shape + (flux.shape[-1],))
-        except RuntimeError as exc:
-            raise ValueError("mask is not broadcastable to flux") from exc
-    return flux, query_edges, ivar, mask
-
-
-def _piecewise_constant_integral(
-    values: torch.Tensor,
-    input_edges: torch.Tensor,
-    points: torch.Tensor,
-) -> torch.Tensor:
-    """Integral from the first input edge to each query point."""
-    widths = (input_edges[1:] - input_edges[:-1]).to(dtype=values.dtype)
-    prefix = torch.cat(
-        [torch.zeros_like(values[..., :1]), torch.cumsum(values * widths, dim=-1)],
-        dim=-1,
-    )
-    clipped = points.clamp(min=input_edges[0], max=input_edges[-1])
-    indices = torch.searchsorted(input_edges, clipped, right=True).sub(1)
-    indices = indices.clamp(0, values.shape[-1] - 1)
-    prefix_at = torch.gather(prefix, -1, indices)
-    value_at = torch.gather(values, -1, indices)
-    left_edge = input_edges[indices]
-    return prefix_at + value_at * (clipped - left_edge).to(dtype=values.dtype)
-
-
-def _piecewise_constant_variance(
-    variance: torch.Tensor,
-    input_edges: torch.Tensor,
-    query_edges: torch.Tensor,
-) -> torch.Tensor:
-    """Variance of integrated independent piecewise-constant samples."""
-    a = query_edges[..., :-1].clamp(min=input_edges[0], max=input_edges[-1])
-    b = query_edges[..., 1:].clamp(min=input_edges[0], max=input_edges[-1])
-    n_bins = variance.shape[-1]
-    start = torch.searchsorted(input_edges, a, right=True).sub(1).clamp(0, n_bins - 1)
-    stop = torch.searchsorted(input_edges, b, right=False).sub(1).clamp(0, n_bins - 1)
-
-    widths = (input_edges[1:] - input_edges[:-1]).to(dtype=variance.dtype)
-    prefix = torch.cat(
-        [
-            torch.zeros_like(variance[..., :1]),
-            torch.cumsum(variance * widths.square(), dim=-1),
-        ],
-        dim=-1,
-    )
-    start_var = torch.gather(variance, -1, start)
-    stop_var = torch.gather(variance, -1, stop)
-    left_width = (input_edges[start + 1] - a).to(dtype=variance.dtype)
-    right_width = (b - input_edges[stop]).to(dtype=variance.dtype)
-    middle = torch.gather(prefix, -1, stop) - torch.gather(prefix, -1, start + 1)
-    split = start_var * left_width.square() + middle + stop_var * right_width.square()
-    same = start_var * (b - a).to(dtype=variance.dtype).square()
-    return torch.where(start == stop, same, split).clamp_min(0)
-
-
-def _rebin_piecewise_constant(
+def _rebin_density(
     flux: torch.Tensor,
     input_edges: torch.Tensor,
     query_edges: torch.Tensor,
-    normalization_widths: torch.Tensor,
+    output_edges: torch.Tensor,
     *,
     ivar: Optional[torch.Tensor],
     mask: Optional[torch.Tensor],
-) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
-    flux, query_edges, ivar, mask = _broadcast_spectral_inputs(
-        flux, query_edges, ivar, mask
+) -> SpectralRebinResult:
+    """Rebin a density onto ``output_edges``, found at ``query_edges`` in the input."""
+    leading = torch.broadcast_shapes(flux.shape[:-1], query_edges.shape[:-1])
+    shape = (*leading, flux.shape[-1])
+    for name, value in (("ivar", ivar), ("mask", mask)):
+        if value is None:
+            continue
+        if value.shape[-1:] != flux.shape[-1:]:
+            raise ValueError(f"{name} must have the same spectral length as flux")
+        try:
+            value.expand(shape)
+        except RuntimeError as exc:
+            raise ValueError(f"{name} is not broadcastable to flux") from exc
+    plan = plan_spectral_rebin(
+        input_edges, output_edges, output_edges_in_input=query_edges, max_entries=None
     )
-    valid = torch.isfinite(flux)
-    if mask is not None:
-        valid = valid & mask.to(dtype=torch.bool)
-    if ivar is not None:
-        valid = valid & torch.isfinite(ivar) & (ivar > 0)
-
-    safe_flux = torch.where(valid, flux, torch.zeros_like(flux))
-    integral = _piecewise_constant_integral(safe_flux, input_edges, query_edges)
-    widths = _to(normalization_widths, device=flux.device, dtype=flux.dtype)
-    output_flux = (integral[..., 1:] - integral[..., :-1]) / widths
-
-    inside = (query_edges[..., :-1] >= input_edges[0]) & (
-        query_edges[..., 1:] <= input_edges[-1]
+    product = plan.project(
+        flux.expand(shape), ivar=ivar, mask=None if mask is None else mask.bool()
     )
-    if bool(valid.all()):
-        output_mask = inside
-    else:
-        coord_dtype = input_edges.dtype
-        invalid = (~valid).to(dtype=coord_dtype)
-        invalid_integral = _piecewise_constant_integral(
-            invalid, input_edges, query_edges
-        )
-        overlap = invalid_integral[..., 1:] - invalid_integral[..., :-1]
-        scale = torch.maximum(
-            _to(normalization_widths, device=flux.device, dtype=coord_dtype).abs(),
-            torch.ones((), device=flux.device, dtype=coord_dtype),
-        )
-        tolerance = 8 * torch.finfo(coord_dtype).eps * scale
-        output_mask = inside & (overlap.abs() <= tolerance)
-
-    output_ivar = None
-    if ivar is not None:
-        safe_variance = torch.where(valid, ivar.reciprocal(), torch.zeros_like(ivar))
-        integrated_variance = _piecewise_constant_variance(
-            safe_variance, input_edges, query_edges
-        )
-        output_variance = integrated_variance / widths.square()
-        output_ivar = torch.where(
-            output_mask & torch.isfinite(output_variance) & (output_variance > 0),
-            output_variance.reciprocal(),
-            torch.zeros_like(output_variance),
-        )
-    return output_flux, output_ivar, output_mask
+    return SpectralRebinResult(product.values, output_edges, product.ivar, product.mask)
 
 
 def flux_conserving_rebin(
@@ -259,16 +155,9 @@ def flux_conserving_rebin(
     if input_edges.dtype != output_edges.dtype:
         output_edges = output_edges.to(dtype=input_edges.dtype)
 
-    widths = output_edges[1:] - output_edges[:-1]
-    rebinned, rebinned_ivar, rebinned_mask = _rebin_piecewise_constant(
-        flux,
-        input_edges,
-        output_edges,
-        widths,
-        ivar=ivar,
-        mask=mask,
+    return _rebin_density(
+        flux, input_edges, output_edges, output_edges, ivar=ivar, mask=mask
     )
-    return SpectralRebinResult(rebinned, output_edges, rebinned_ivar, rebinned_mask)
 
 
 def relativistic_doppler_shift(
@@ -335,16 +224,9 @@ def relativistic_doppler_shift(
     _validate_monotone_edges(output_edges, "output_edges")
     output_edges = output_edges.to(dtype=input_edges.dtype)
     query_edges = output_edges / factor.unsqueeze(-1)
-    widths = output_edges[1:] - output_edges[:-1]
-    shifted_flux, shifted_ivar, shifted_mask = _rebin_piecewise_constant(
-        flux,
-        input_edges,
-        query_edges,
-        widths,
-        ivar=ivar,
-        mask=mask,
+    return _rebin_density(
+        flux, input_edges, query_edges, output_edges, ivar=ivar, mask=mask
     )
-    return SpectralRebinResult(shifted_flux, output_edges, shifted_ivar, shifted_mask)
 
 
 _SPECTRAL_AXIS_KEYS = ("CTYPE", "CUNIT", "CRVAL", "CRPIX", "CDELT", "CNAME")
@@ -1277,10 +1159,11 @@ class Spectrum1D:
 
     @property
     def error(self) -> Optional[torch.Tensor]:
-        """Get error from inverse variance."""
-        if self.ivar is not None:
-            return torch.sqrt(1.0 / torch.clamp(self.ivar, min=1e-30))
-        return None
+        """Get error from inverse variance; infinite where that is zero."""
+        if self.ivar is None:
+            return None
+        known = self.ivar > 0
+        return torch.where(known, torch.where(known, self.ivar, 1.0).rsqrt(), torch.inf)
 
     def apply_mask(self) -> "Spectrum1D":
         """Return spectrum with mask applied."""

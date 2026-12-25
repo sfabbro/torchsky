@@ -12,10 +12,18 @@ import torch
 from torch import Tensor
 
 from . import spectral as _spectral
+from ._modes import alm_from_modes, modes_from_alm
 from ..device import _to
 
 
 class SpinConvention(StrEnum):
+    """The axes of the two components of a spin field, such as Q and U.
+
+    ``COSMO`` is that of HEALPix and healpy: the axes point south and east. Those of
+    ``IAU`` point north and east, so U has the opposite sign. FITS headers name the
+    convention in ``POLCCONV``.
+    """
+
     IAU = "iau"
     COSMO = "cosmo"
 
@@ -502,7 +510,16 @@ def _storage_scalar_map(values: Tensor, geometry: CARGeometry) -> Tensor:
     return out.transpose(-2, -1) if geometry.latitude_axis == 1 else out
 
 
-def _canonical_spin_map(values: Tensor, geometry: CARGeometry) -> Tensor:
+def _south_east(values: Tensor, geometry: SHTGeometry, spin: int) -> Tensor:
+    """Spin maps ``(..., 2, *shape)`` on the axes of HEALPix, or back from them."""
+    if geometry.spin_convention is SpinConvention.COSMO:
+        return values
+    first, second = values.unbind(-1 - len(geometry.shape))
+    pair = (-first, second) if spin % 2 else (first, -second)
+    return torch.stack(pair, -1 - len(geometry.shape))
+
+
+def _canonical_spin_map(values: Tensor, geometry: CARGeometry, spin: int) -> Tensor:
     if values.ndim < 3 or int(values.shape[-3]) != 2:
         raise ValueError("spin maps must have shape (..., 2, axis2, axis1)")
     if tuple(values.shape[-2:]) != geometry.array_shape:
@@ -512,15 +529,11 @@ def _canonical_spin_map(values: Tensor, geometry: CARGeometry) -> Tensor:
         out = torch.flip(out, (-2,))
     if geometry.longitude_reversed:
         out = torch.flip(out, (-1,))
-    if geometry.spin_convention is SpinConvention.COSMO:
-        out = torch.stack((out[..., 0, :, :], -out[..., 1, :, :]), dim=-3)
-    return out
+    return _south_east(out, geometry, spin)
 
 
-def _storage_spin_map(values: Tensor, geometry: CARGeometry) -> Tensor:
-    out = values
-    if geometry.spin_convention is SpinConvention.COSMO:
-        out = torch.stack((out[..., 0, :, :], -out[..., 1, :, :]), dim=-3)
+def _storage_spin_map(values: Tensor, geometry: CARGeometry, spin: int) -> Tensor:
+    out = _south_east(values, geometry, spin)
     if geometry.longitude_reversed:
         out = torch.flip(out, (-1,))
     if geometry.latitude_reversed:
@@ -544,283 +557,67 @@ def _packed_phase(
     return torch.index_select(_phase(request, dtype, device), 0, m)
 
 
-def _latitude_blocks(geometry: CARGeometry, size: int) -> tuple[tuple[int, int], ...]:
-    return tuple(
-        (start, min(start + size, geometry.nlat))
-        for start in range(0, geometry.nlat, size)
-    )
-
-
-def _legendre_sequence(m: int, x: Tensor, lmax: int) -> Tensor:
-    sin2theta = torch.clamp(1.0 - x * x, min=1.0e-30)
-    log_pmm = 0.5 * (
-        math.log(2 * m + 1)
-        - math.log(4.0 * math.pi)
-        + math.lgamma(2 * m + 1)
-        - 2.0 * (m * math.log(2.0) + math.lgamma(m + 1))
-    )
-    pmm = torch.exp(log_pmm + 0.5 * m * torch.log(sin2theta))
-    if m % 2:
-        pmm = -pmm
-    if lmax == m:
-        return pmm.unsqueeze(0)
-    pm1 = x * math.sqrt(2 * m + 3) * pmm
-    sequence = [pmm, pm1]
-    previous2 = pmm
-    previous1 = pm1
-    for ell in range(m + 2, lmax + 1):
-        coefficient_a = math.sqrt((4.0 * ell * ell - 1.0) / (ell * ell - m * m))
-        coefficient_b = math.sqrt(
-            (2.0 * ell + 1.0)
-            / (2.0 * ell - 3.0)
-            * (((ell - 1.0) * (ell - 1.0)) - m * m)
-            / (ell * ell - m * m)
-        )
-        current = coefficient_a * x * previous1 - coefficient_b * previous2
-        sequence.append(current)
-        previous2 = previous1
-        previous1 = current
-    return torch.stack(sequence, dim=0)
-
-
-def _wigner_element(ell: int, m: int, mp: int, theta: Tensor) -> Tensor:
-    if abs(m) > ell or abs(mp) > ell:
-        return torch.zeros_like(theta)
-    cosine = torch.cos(theta * 0.5)
-    sine = torch.sin(theta * 0.5)
-    output = torch.zeros_like(theta)
-    log_prefactor = 0.5 * (
-        math.lgamma(ell + m + 1)
-        + math.lgamma(ell - m + 1)
-        + math.lgamma(ell + mp + 1)
-        + math.lgamma(ell - mp + 1)
-    )
-    for k in range(max(0, m - mp), min(ell + m, ell - mp) + 1):
-        a = ell + m - k
-        b = k
-        c = mp - m + k
-        d = ell - mp - k
-        sign = -1.0 if (k + mp - m) & 1 else 1.0
-        log_denominator = (
-            math.lgamma(a + 1)
-            + math.lgamma(b + 1)
-            + math.lgamma(c + 1)
-            + math.lgamma(d + 1)
-        )
-        output = output + sign * math.exp(log_prefactor - log_denominator) * (
-            cosine ** (2 * ell + m - mp - 2 * k)
-        ) * (sine ** (mp - m + 2 * k))
-    return output
-
-
-def _wigner_sequence(
-    ell_min: int, ell_max: int, m: int, mp: int, theta: Tensor
-) -> Tensor:
-    first = _wigner_element(ell_min, m, mp, theta)
-    if ell_max == ell_min:
-        return first.unsqueeze(0)
-    second = _wigner_element(ell_min + 1, m, mp, theta)
-    sequence = [first, second]
-    previous2 = first
-    previous1 = second
-    cosine = torch.cos(theta)
-    for ell in range(ell_min + 2, ell_max + 1):
-        current_scale = math.sqrt((ell * ell - m * m) * (ell * ell - mp * mp))
-        previous_scale = math.sqrt(
-            (((ell - 1) * (ell - 1)) - m * m) * (((ell - 1) * (ell - 1)) - mp * mp)
-        )
-        current = (ell / current_scale) * (
-            (2 * ell - 1) * (cosine - (m * mp) / (ell * (ell - 1))) * previous1
-            - (previous_scale / (ell - 1)) * previous2
-        )
-        sequence.append(current)
-        previous2 = previous1
-        previous1 = current
-    return torch.stack(sequence, dim=0)
-
-
-def _scalar_modes_from_alm(alm: Tensor, request: SHTRequest) -> Tensor:
-    geometry = request.geometry
-    if not isinstance(geometry, CARGeometry):
+def _car_geometry(request: SHTRequest) -> CARGeometry:
+    if not isinstance(request.geometry, CARGeometry):
         raise TypeError("CAR geometry required")
-    ll = int(request.lmax)
-    mm = _resolved_mmax(request)
-    expected = _spectral.alm_size(ll, mm)
-    if alm.ndim < 1 or int(alm.shape[-1]) != expected:
-        raise ValueError(f"alm trailing dimension must be {expected}")
-    complex_dtype = _complex_dtype(alm.dtype)
-    real_dtype = _real_dtype(alm.dtype)
-    coeff = alm.to(complex_dtype)
-    modes = torch.zeros(
-        (*coeff.shape[:-1], geometry.nlat, mm + 1),
-        dtype=complex_dtype,
-        device=alm.device,
+    return request.geometry
+
+
+def _car_colatitudes(geometry: CARGeometry) -> Tensor:
+    return math.pi / 2 - geometry.latitudes(dtype=torch.float64, device="cpu")
+
+
+def _modes_from_alm(alm: Tensor, request: SHTRequest) -> Tensor:
+    """Sum the degrees at every latitude, ``(..., latitudes, mmax + 1)``.
+
+    With spin, ``alm`` is ``(..., 2, nalm)``, the coefficients of spin ``+spin`` and
+    ``-spin``, and the result has the same axis before its last two.
+    """
+    modes = modes_from_alm(
+        alm,
+        _car_colatitudes(_car_geometry(request)),
+        int(request.lmax),
+        _resolved_mmax(request),
+        int(request.spin),
+        block=int(request.latitude_block_size),
     )
-    latitudes = geometry.latitudes(dtype=real_dtype, device=alm.device)
-    x = torch.sin(latitudes)
-    for m in range(mm + 1):
-        start = _spectral.alm_index(m, m, ll, mm)
-        count = ll - m + 1
-        coeff_m = coeff[..., start : start + count]
-        for ring_start, ring_end in _latitude_blocks(
-            geometry, int(request.latitude_block_size)
-        ):
-            basis = _legendre_sequence(m, x[ring_start:ring_end], ll)
-            modes[..., ring_start:ring_end, m] = torch.einsum(
-                "...l,lr->...r", coeff_m, basis.to(complex_dtype)
-            )
+    modes = modes.transpose(-2, -1).to(_complex_dtype(alm.dtype))
     return modes * _phase(request, alm.dtype, alm.device)
 
 
-def _scalar_alm_from_modes(modes: Tensor, request: SHTRequest) -> Tensor:
-    geometry = request.geometry
-    if not isinstance(geometry, CARGeometry):
-        raise TypeError("CAR geometry required")
-    ll = int(request.lmax)
-    mm = _resolved_mmax(request)
-    complex_dtype = _complex_dtype(modes.dtype)
-    real_dtype = _real_dtype(modes.dtype)
-    modes = modes.to(complex_dtype) * torch.conj(
-        _phase(request, modes.dtype, modes.device)
+def _alm_from_modes(modes: Tensor, request: SHTRequest) -> Tensor:
+    """The adjoint of :func:`_modes_from_alm`."""
+    held = modes * torch.conj(_phase(request, modes.dtype, modes.device))
+    alm = alm_from_modes(
+        held.transpose(-2, -1),
+        _car_colatitudes(_car_geometry(request)),
+        int(request.lmax),
+        _resolved_mmax(request),
+        int(request.spin),
+        block=int(request.latitude_block_size),
     )
-    out = torch.zeros(
-        (*modes.shape[:-2], _spectral.alm_size(ll, mm)),
-        dtype=complex_dtype,
-        device=modes.device,
-    )
-    x = torch.sin(geometry.latitudes(dtype=real_dtype, device=modes.device))
-    for m in range(mm + 1):
-        start = _spectral.alm_index(m, m, ll, mm)
-        count = ll - m + 1
-        projected = torch.zeros(
-            (*modes.shape[:-2], count), dtype=complex_dtype, device=modes.device
-        )
-        for ring_start, ring_end in _latitude_blocks(
-            geometry, int(request.latitude_block_size)
-        ):
-            basis = _legendre_sequence(m, x[ring_start:ring_end], ll)
-            projected = projected + torch.einsum(
-                "...r,lr->...l",
-                modes[..., ring_start:ring_end, m],
-                basis.to(complex_dtype),
-            )
-        out[..., start : start + count] = projected
-    return out
-
-
-def _spin_bases(
-    m: int,
-    spin: int,
-    theta: Tensor,
-    lmax: int,
-) -> tuple[Tensor, Tensor, int]:
-    ell_start = max(m, abs(spin))
-    if ell_start > lmax:
-        empty = torch.empty((0, theta.numel()), dtype=theta.dtype, device=theta.device)
-        return empty, empty, ell_start
-    d_plus = _wigner_sequence(ell_start, lmax, m, -spin, theta)
-    d_minus = _wigner_sequence(ell_start, lmax, m, spin, theta)
-    ell = torch.arange(ell_start, lmax + 1, dtype=theta.dtype, device=theta.device)
-    norms = torch.sqrt((2.0 * ell + 1.0) / (4.0 * math.pi))
-    sign = (-1.0 if spin & 1 else 1.0) * (-1.0 if m & 1 else 1.0)
-    scale = sign * norms.unsqueeze(1)
-    return scale * d_plus, scale * d_minus, ell_start
+    return alm.to(_complex_dtype(modes.dtype))
 
 
 def _spin_modes_from_alm(alm: Tensor, request: SHTRequest) -> tuple[Tensor, Tensor]:
-    geometry = request.geometry
-    if not isinstance(geometry, CARGeometry):
-        raise TypeError("CAR geometry required")
-    ll = int(request.lmax)
-    mm = _resolved_mmax(request)
-    expected = _spectral.alm_size(ll, mm)
+    expected = _spectral.alm_size(int(request.lmax), _resolved_mmax(request))
     if alm.ndim < 2 or int(alm.shape[-2]) != 2 or int(alm.shape[-1]) != expected:
         raise ValueError(f"spin alm must have shape (..., 2, {expected})")
-    complex_dtype = _complex_dtype(alm.dtype)
-    real_dtype = _real_dtype(alm.dtype)
-    coeff = alm.to(complex_dtype)
-    coeff_plus = coeff[..., 0, :] + 1j * coeff[..., 1, :]
-    coeff_minus = coeff[..., 0, :] - 1j * coeff[..., 1, :]
-    plus = torch.zeros(
-        (*coeff.shape[:-2], geometry.nlat, mm + 1),
-        dtype=complex_dtype,
-        device=alm.device,
-    )
-    minus = torch.zeros_like(plus)
-    theta = (math.pi * 0.5) - geometry.latitudes(dtype=real_dtype, device=alm.device)
-    for m in range(mm + 1):
-        for ring_start, ring_end in _latitude_blocks(
-            geometry, int(request.latitude_block_size)
-        ):
-            basis_plus, basis_minus, ell_start = _spin_bases(
-                m, int(request.spin), theta[ring_start:ring_end], ll
-            )
-            if ell_start > ll:
-                continue
-            start = _spectral.alm_index(ell_start, m, ll, mm)
-            count = ll - ell_start + 1
-            plus[..., ring_start:ring_end, m] = torch.einsum(
-                "...l,lr->...r",
-                coeff_plus[..., start : start + count],
-                basis_plus.to(complex_dtype),
-            )
-            minus[..., ring_start:ring_end, m] = torch.einsum(
-                "...l,lr->...r",
-                coeff_minus[..., start : start + count],
-                basis_minus.to(complex_dtype),
-            )
-    phase = _phase(request, alm.dtype, alm.device)
-    return plus * phase, minus * phase
+    e, b = alm.to(_complex_dtype(alm.dtype)).unbind(-2)
+    sign = (-1) ** request.spin
+    pair = torch.stack([sign * (e + 1j * b), e - 1j * b], -2)
+    modes = _modes_from_alm(pair, request)
+    return modes[..., 0, :, :], modes[..., 1, :, :]
 
 
 def _spin_alm_from_mode_gradients(
     plus: Tensor, minus: Tensor, request: SHTRequest
 ) -> Tensor:
-    geometry = request.geometry
-    if not isinstance(geometry, CARGeometry):
-        raise TypeError("CAR geometry required")
-    ll = int(request.lmax)
-    mm = _resolved_mmax(request)
-    complex_dtype = _complex_dtype(plus.dtype)
-    real_dtype = _real_dtype(plus.dtype)
-    phase_conj = torch.conj(_phase(request, plus.dtype, plus.device))
-    plus = plus.to(complex_dtype) * phase_conj
-    minus = minus.to(complex_dtype) * phase_conj
-    nalm = _spectral.alm_size(ll, mm)
-    grad_plus = torch.zeros(
-        (*plus.shape[:-2], nalm), dtype=complex_dtype, device=plus.device
-    )
-    grad_minus = torch.zeros_like(grad_plus)
-    theta = (math.pi * 0.5) - geometry.latitudes(dtype=real_dtype, device=plus.device)
-    for m in range(mm + 1):
-        ell_start = max(m, int(request.spin))
-        if ell_start > ll:
-            continue
-        start = _spectral.alm_index(ell_start, m, ll, mm)
-        count = ll - ell_start + 1
-        projected_plus = torch.zeros(
-            (*plus.shape[:-2], count), dtype=complex_dtype, device=plus.device
-        )
-        projected_minus = torch.zeros_like(projected_plus)
-        for ring_start, ring_end in _latitude_blocks(
-            geometry, int(request.latitude_block_size)
-        ):
-            basis_plus, basis_minus, _ = _spin_bases(
-                m, int(request.spin), theta[ring_start:ring_end], ll
-            )
-            projected_plus = projected_plus + torch.einsum(
-                "...r,lr->...l",
-                plus[..., ring_start:ring_end, m],
-                basis_plus.to(complex_dtype),
-            )
-            projected_minus = projected_minus + torch.einsum(
-                "...r,lr->...l",
-                minus[..., ring_start:ring_end, m],
-                basis_minus.to(complex_dtype),
-            )
-        gain = 1.0 if m == 0 else 2.0
-        grad_plus[..., start : start + count] = projected_plus / gain
-        grad_minus[..., start : start + count] = projected_minus / gain
+    ll, mm = int(request.lmax), _resolved_mmax(request)
+    pair = _alm_from_modes(torch.stack([plus, minus], -3), request)
+    twice = _to(_spectral._alm_m_array(ll, mm), device=pair.device) > 0
+    grad_plus, grad_minus = torch.where(twice, pair / 2, pair).unbind(-2)
+    grad_plus = (-1) ** request.spin * grad_plus
     grad_e = grad_plus + grad_minus
     grad_b = 1j * (grad_minus - grad_plus)
     return torch.stack((grad_e, grad_b), dim=-2)
@@ -833,7 +630,10 @@ def car_synthesize(alm: Tensor, request: SHTRequest) -> Tensor:
     if not isinstance(geometry, CARGeometry):
         raise TypeError("car_synthesize requires CARGeometry")
     if request.spin == 0:
-        modes = _scalar_modes_from_alm(alm, request)
+        expected = _spectral.alm_size(int(request.lmax), _resolved_mmax(request))
+        if alm.ndim < 1 or int(alm.shape[-1]) != expected:
+            raise ValueError(f"alm trailing dimension must be {expected}")
+        modes = _modes_from_alm(alm, request)
         spectrum = torch.zeros(
             (*modes.shape[:-1], geometry.nlon // 2 + 1),
             dtype=modes.dtype,
@@ -853,14 +653,14 @@ def car_synthesize(alm: Tensor, request: SHTRequest) -> Tensor:
     spectrum_minus = torch.zeros_like(spectrum_plus)
     spectrum_plus[..., : _resolved_mmax(request) + 1] = plus * geometry.nlon
     spectrum_minus[..., : _resolved_mmax(request) + 1] = minus * geometry.nlon
-    for m in range(1, _resolved_mmax(request) + 1):
-        spectrum_plus[..., -m] = torch.conj(minus[..., m]) * geometry.nlon
-        spectrum_minus[..., -m] = torch.conj(plus[..., m]) * geometry.nlon
+    if mm := _resolved_mmax(request):
+        spectrum_plus[..., -mm:] = minus[..., 1:].conj().flip(-1) * geometry.nlon
+        spectrum_minus[..., -mm:] = plus[..., 1:].conj().flip(-1) * geometry.nlon
     field_plus = torch.fft.ifft(spectrum_plus, dim=-1)
     field_minus = torch.fft.ifft(spectrum_minus, dim=-1)
     q = -0.5 * torch.real(field_plus + field_minus)
     u = torch.real(0.5j * (field_plus - field_minus))
-    return _storage_spin_map(torch.stack((q, u), dim=-3), geometry)
+    return _storage_spin_map(torch.stack((q, u), dim=-3), geometry, request.spin)
 
 
 def car_adjoint_synthesize(map_values: Tensor, request: SHTRequest) -> Tensor:
@@ -876,12 +676,12 @@ def car_adjoint_synthesize(map_values: Tensor, request: SHTRequest) -> Tensor:
             _real_dtype(map_values.dtype)
         )
         modes = torch.fft.rfft(canonical, dim=-1)[..., : _resolved_mmax(request) + 1]
-        return _scalar_alm_from_modes(modes, request)
+        return _alm_from_modes(modes, request)
     if request.spin not in {1, 2, 3}:
         raise SHTCapabilityError(
             "native CAR adjoint currently supports spins 0 through 3"
         )
-    canonical = _canonical_spin_map(map_values, geometry).to(
+    canonical = _canonical_spin_map(map_values, geometry, request.spin).to(
         _real_dtype(map_values.dtype)
     )
     q = canonical[..., 0, :, :]
@@ -890,17 +690,11 @@ def car_adjoint_synthesize(map_values: Tensor, request: SHTRequest) -> Tensor:
     grad_field_minus = torch.complex(-0.5 * q, 0.5 * u)
     fft_plus = torch.fft.fft(grad_field_plus, dim=-1)
     fft_minus = torch.fft.fft(grad_field_minus, dim=-1)
-    plus = torch.empty(
-        (*q.shape[:-1], _resolved_mmax(request) + 1),
-        dtype=fft_plus.dtype,
-        device=q.device,
-    )
-    minus = torch.empty_like(plus)
-    plus[..., 0] = fft_plus[..., 0]
-    minus[..., 0] = fft_minus[..., 0]
-    for m in range(1, _resolved_mmax(request) + 1):
-        plus[..., m] = fft_plus[..., m] + torch.conj(fft_minus[..., -m])
-        minus[..., m] = fft_minus[..., m] + torch.conj(fft_plus[..., -m])
+    mm = _resolved_mmax(request)
+    plus, minus = fft_plus[..., : mm + 1].clone(), fft_minus[..., : mm + 1].clone()
+    if mm:
+        plus[..., 1:] += fft_minus[..., -mm:].conj().flip(-1)
+        minus[..., 1:] += fft_plus[..., -mm:].conj().flip(-1)
     return _spin_alm_from_mode_gradients(plus, minus, request)
 
 
@@ -928,10 +722,9 @@ def car_analyze(map_values: Tensor, request: SHTRequest) -> Tensor:
         )
         weighted = _storage_scalar_map(canonical, geometry)
     else:
-        canonical = _canonical_spin_map(map_values, geometry) * weights.view(
-            *((1,) * (map_values.ndim - 3)), 1, -1, 1
-        )
-        weighted = _storage_spin_map(canonical, geometry)
+        canonical = _canonical_spin_map(map_values, geometry, request.spin)
+        canonical = canonical * weights.view(*((1,) * (map_values.ndim - 3)), 1, -1, 1)
+        weighted = _storage_spin_map(canonical, geometry, request.spin)
     return car_adjoint_synthesize(weighted, adjoint_request)
 
 
@@ -1128,8 +921,7 @@ class NativeSHTBackend:
                 ],
                 dim=0,
             )
-            if geometry.spin_convention is SpinConvention.COSMO:
-                maps = torch.stack((maps[:, 0], -maps[:, 1]), dim=1)
+            maps = _south_east(maps, geometry, 2)
             return maps.reshape(*values.shape[:-2], 2, geometry.shape[0])
         if request.operation in {SHTOperation.ADJOINT_SYNTHESIZE, SHTOperation.ANALYZE}:
             scale = (
@@ -1143,10 +935,7 @@ class NativeSHTBackend:
                     flat, nside=geometry.nside, lmax=ll, mmax=mm, nest=geometry.nest
                 )
                 return (alms * scale).reshape(*values.shape[:-1], -1)
-            maps = values
-            if geometry.spin_convention is SpinConvention.COSMO:
-                maps = values.clone()
-                maps[..., 1, :] = -maps[..., 1, :]
+            maps = _south_east(values, geometry, 2)
             flat = maps.reshape(-1, 2, maps.shape[-1])
             alms = torch.stack(
                 [

@@ -63,7 +63,7 @@ def cap_covering_pixels(
 ) -> Tensor:
     """Pixels whose centers lie in the cap of radius ``radius_rad``.
 
-    Small caps expand nested neighbours (``O(hops^2)``). Wide caps use
+    Small caps expand nested neighbours (``O(pixels)``). Wide caps use
     ``query_disc``. Callers that need a sound match covering pass ``r + 2ρ``.
     """
     if not math.isfinite(radius_rad) or radius_rad <= 0.0:
@@ -101,34 +101,27 @@ def cap_covering_pixels(
         .to(torch.int64)
         .reshape(-1)
     )
-    visited = center_pix
-    frontier = center_pix
-    for _ in range(hops):
-        neigh = _healpix.get_all_neighbours(
-            nside,
-            frontier,
-            nest=True,
-            lonlat=False,
-        )
-        neigh = _as_tensor(neigh, dtype=torch.int64, device=device).reshape(-1)
-        neigh = neigh[neigh >= 0]
-        if neigh.numel() == 0:
-            break
-        merged = torch.unique(torch.cat((visited, neigh)))
-        if merged.numel() == visited.numel():
-            break
-        visited = merged
-        frontier = neigh
 
-    cand_lon, cand_lat = _healpix.pix2ang(nside, visited, nest=True, lonlat=True)
-    sep = great_circle_distance(
-        lon_t.expand_as(cand_lon),
-        lat_t.expand_as(cand_lat),
-        cand_lon,
-        cand_lat,
-        degrees=False,
-    )
-    nest_pix = visited[sep <= radius_rad]
+    # The pixels that touch the cap are connected, and the centre of each is within
+    # ``pixrad`` of it. Growing until none is left finds them all; a number of hops
+    # derived from the largest pixel radius does not, as most pixels are smaller.
+    def separation(pixels: Tensor) -> Tensor:
+        lon, lat = _healpix.pix2ang(nside, pixels, nest=True, lonlat=True)
+        return great_circle_distance(
+            lon_t.expand_as(lon), lat_t.expand_as(lat), lon, lat, degrees=False
+        )
+
+    visited = frontier = center_pix
+    while frontier.numel():
+        neigh = _healpix.get_all_neighbours(nside, frontier, nest=True, lonlat=False)
+        neigh = _as_tensor(neigh, dtype=torch.int64, device=device).reshape(-1)
+        neigh = torch.unique(neigh[neigh >= 0])
+        neigh = neigh[~torch.isin(neigh, visited)]
+        frontier = neigh[separation(neigh) <= radius_rad + pixrad]
+        visited = torch.cat((visited, frontier))
+
+    visited = torch.sort(visited).values
+    nest_pix = visited[separation(visited) <= radius_rad]
     if nest:
         return nest_pix
     return _healpix.nest2ring(nside, nest_pix)

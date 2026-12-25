@@ -52,7 +52,12 @@ from .core import (
     field_component_centroid_anchor_loss,
     make_field_component_decomposition,
 )
-from .losses import _field_gradient_residual_weighted_loss, _field_residual_loss
+from .losses import (
+    _field_gradient_residual_weighted_loss,
+    _field_residual_loss,
+    _nonzero,
+    _TINY,
+)
 from .noise import _synthetic_noise_target
 from .observation_ops import (
     avg_pool_map as _avg_pool_map,
@@ -205,7 +210,7 @@ def _noise_pretrain_field_model(
             # ⚡ Bolt: Element-wise multiplication is faster than torch.square or **2
             diff_pt = pred - target.to(dtype=pred.dtype)
             loss = torch.sum(weight * (diff_pt * diff_pt))
-            loss = loss / torch.clamp(weight.sum(), min=1.0e-8)
+            loss = loss / _nonzero(weight.sum())
             total_loss = loss if total_loss is None else total_loss + loss
         if total_loss is None:
             continue
@@ -360,13 +365,13 @@ def compute_field_fit_diagnostics(
                     and grad_dec is not None
                     and grad_lam is not None
                 ):
-                    grad_spatial_mag = torch.sqrt(grad_ra**2 + grad_dec**2 + 1.0e-8)
+                    grad_spatial_mag = torch.sqrt(grad_ra**2 + grad_dec**2)
 
                     mx = grad_spatial_mag.mean()
                     my = grad_lam.mean()
                     xm, ym = grad_spatial_mag - mx, grad_lam - my
                     r_num = torch.sum(xm * ym)
-                    r_den = torch.sqrt(torch.sum(xm**2) * torch.sum(ym**2) + 1.0e-8)
+                    r_den = _nonzero(xm.norm() * ym.norm())
                     grad_corr = float(r_num.detach() / r_den.detach())
 
                     try:
@@ -385,7 +390,7 @@ def compute_field_fit_diagnostics(
                             lam_deriv_mean = grad_lam.abs().mean()
                             leakage_index = float(
                                 cross_deriv_mean.detach()
-                                / (lam_deriv_mean.detach() + 1.0e-8)
+                                / _nonzero(lam_deriv_mean.detach())
                             )
                     except Exception:
                         leakage_index = 0.0
@@ -456,7 +461,7 @@ def compute_field_fit_diagnostics(
                     my = valid_res_conv.mean()
                     xm, ym = valid_res - mx, valid_res_conv - my
                     r_num = torch.sum(xm * ym)
-                    r_den = torch.sqrt(torch.sum(xm**2) * torch.sum(ym**2) + 1.0e-8)
+                    r_den = _nonzero(xm.norm() * ym.norm())
                     psf_corr = float(r_num / r_den)
                     psf_residual_correlations.append(psf_corr)
 
@@ -473,7 +478,7 @@ def compute_field_fit_diagnostics(
                     operator_bundle=observation_bundle,
                     spatial_sampling=spatial_sampling,
                 )
-                stddev = torch.sqrt(torch.clamp(torch.exp(pred_logvar), min=1.0e-8))
+                stddev = torch.sqrt(_nonzero(torch.exp(pred_logvar)))
 
                 if observation.mask is not None:
                     mask = observation.mask.to(device=stddev.device) > 0
@@ -500,7 +505,7 @@ def compute_field_fit_diagnostics(
     )
     outer_mean_uncertainty = sum(outer_uncs) / len(outer_uncs) if outer_uncs else 0.0
     uncertainty_ratio = (
-        outer_mean_uncertainty / (support_mean_uncertainty + 1.0e-8)
+        outer_mean_uncertainty / support_mean_uncertainty
         if support_mean_uncertainty > 0.0
         else 1.0
     )
@@ -1356,20 +1361,20 @@ def fit_field_model(
                 )
                 if loss_reduction == "per_observation":
                     inverse_denominator = 1.0 / max(
-                        _observation_weight_sum_scalar(observation), 1e-8
+                        _observation_weight_sum_scalar(observation), _TINY
                     )
                 elif loss_reduction == "per_band":
                     inverse_denominator = 1.0 / max(
-                        selected_band_weight_sum.get(band_key, 0.0), 1e-8
+                        selected_band_weight_sum.get(band_key, 0.0), _TINY
                     )
                 elif loss_reduction == "global":
                     inverse_denominator = 1.0 / max(
-                        float(selected_global_weight_sum or 0.0), 1e-8
+                        float(selected_global_weight_sum or 0.0), _TINY
                     )
                 elif loss_reduction == "band_global_mix":
                     inverse_denominator = 0.5 * (
-                        1.0 / max(selected_band_weight_sum.get(band_key, 0.0), 1e-8)
-                        + 1.0 / max(float(selected_global_weight_sum or 0.0), 1e-8)
+                        1.0 / max(selected_band_weight_sum.get(band_key, 0.0), _TINY)
+                        + 1.0 / max(float(selected_global_weight_sum or 0.0), _TINY)
                     )
                 else:
                     raise ValueError(f"unsupported loss_reduction {loss_reduction!r}")
@@ -1470,7 +1475,7 @@ def fit_field_model(
                         float(support_count)
                         if loss_kind == "gaussian_nll"
                         else float(full_weight_sum),
-                        1.0e-8,
+                        _TINY,
                     ),
                     device=pred.device,
                     dtype=pred.dtype,
@@ -1586,7 +1591,7 @@ def fit_field_model(
                     charbonnier_eps=charbonnier_eps,
                     huber_delta=huber_delta,
                 )
-                grad_loss = grad_num / torch.clamp(grad_den, min=1.0e-8)
+                grad_loss = grad_num / _nonzero(grad_den)
                 weighted_loss = weighted_loss + gradient_weight * weight_sum * grad_loss
             band_key = (
                 observation.spectral_min,
@@ -1596,18 +1601,16 @@ def fit_field_model(
             )
             if streaming_accumulation:
                 if loss_reduction == "per_observation":
-                    obs_loss = weighted_loss / torch.clamp(weight_sum, min=1.0e-8)
+                    obs_loss = weighted_loss / _nonzero(weight_sum)
                 elif loss_reduction == "per_band":
-                    denom = max(selected_band_weight_sum.get(band_key, 0.0), 1.0e-8)
+                    denom = max(selected_band_weight_sum.get(band_key, 0.0), _TINY)
                     obs_loss = weighted_loss / denom
                 elif loss_reduction == "global":
-                    denom = max(float(selected_global_weight_sum or 0.0), 1.0e-8)
+                    denom = max(float(selected_global_weight_sum or 0.0), _TINY)
                     obs_loss = weighted_loss / denom
                 elif loss_reduction == "band_global_mix":
-                    band_denom = max(
-                        selected_band_weight_sum.get(band_key, 0.0), 1.0e-8
-                    )
-                    global_denom = max(float(selected_global_weight_sum or 0.0), 1.0e-8)
+                    band_denom = max(selected_band_weight_sum.get(band_key, 0.0), _TINY)
+                    global_denom = max(float(selected_global_weight_sum or 0.0), _TINY)
                     obs_loss = 0.5 * (
                         (weighted_loss / band_denom) + (weighted_loss / global_denom)
                     )
@@ -1651,7 +1654,7 @@ def fit_field_model(
                     torch.cuda.empty_cache()
                     torch.cuda.ipc_collect()
             elif loss_reduction == "per_observation":
-                denom = torch.clamp(weight_sum, min=1.0e-8)
+                denom = _nonzero(weight_sum)
                 obs_loss = weighted_loss / denom
                 total_loss = obs_loss if total_loss is None else total_loss + obs_loss
             elif loss_reduction == "per_band":
@@ -1707,13 +1710,11 @@ def fit_field_model(
             )
         elif loss_reduction == "global":
             assert global_weighted_loss is not None and global_weight_sum is not None
-            total_loss = global_weighted_loss / torch.clamp(
-                global_weight_sum, min=1.0e-8
-            )
+            total_loss = global_weighted_loss / _nonzero(global_weight_sum)
         elif loss_reduction == "per_band":
             total_loss = torch.stack(
                 [
-                    weighted / torch.clamp(band_weight_sum[band_key], min=1.0e-8)
+                    weighted / _nonzero(band_weight_sum[band_key])
                     for band_key, weighted in band_weighted_loss.items()
                 ]
             ).sum()
@@ -1721,13 +1722,11 @@ def fit_field_model(
             assert global_weighted_loss is not None and global_weight_sum is not None
             band_loss = torch.stack(
                 [
-                    weighted / torch.clamp(band_weight_sum[band_key], min=1.0e-8)
+                    weighted / _nonzero(band_weight_sum[band_key])
                     for band_key, weighted in band_weighted_loss.items()
                 ]
             ).sum()
-            global_loss = global_weighted_loss / torch.clamp(
-                global_weight_sum, min=1.0e-8
-            )
+            global_loss = global_weighted_loss / _nonzero(global_weight_sum)
             total_loss = 0.5 * (band_loss + global_loss)
         assert total_loss is not None  # every reduction above assigns it
         if (
@@ -1803,8 +1802,7 @@ def fit_field_model(
                         )
                     )
                     anchor_losses.append(
-                        anchor_weighted_loss
-                        / torch.clamp(anchor_weight.sum(), min=1.0e-8)
+                        anchor_weighted_loss / _nonzero(anchor_weight.sum())
                     )
             if anchor_losses:
                 anchor_loss = torch.stack(anchor_losses).mean()
@@ -1936,7 +1934,7 @@ def fit_field_model(
                         huber_delta=huber_delta,
                         logvar=None,
                     )
-                ) / torch.clamp(pooled_weight.sum(), min=1.0e-8)
+                ) / _nonzero(pooled_weight.sum())
                 scaled_context_loss = scaled_context_weight * context_loss
                 if streaming_accumulation:
                     streamed_total_loss += float(scaled_context_loss.detach().cpu())

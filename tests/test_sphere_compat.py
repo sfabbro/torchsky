@@ -1,13 +1,15 @@
 import inspect
 import math
 import numpy as np
+import pytest
 import torch
 
-from torchsky.sphere import compat
+from torchsky.sphere import compat, great_circle_distance
 from torchsky.sphere import healpix as hp
 from torchsky.sphere.geom import query_ellipse as geom_query_ellipse
 from torchsky.sphere.geom import query_polygon_general
 from torchsky.sphere.spectral import (
+    alm2lonlat,
     alm_index,
     alm_size,
     rotate_alm,
@@ -22,7 +24,7 @@ def test_compat_alm_index_roundtrip_and_resolution_exports() -> None:
     for m in range(lmax + 1):
         for ell in range(m, lmax + 1):
             index = compat.Alm.getidx(lmax, ell, m)
-            assert compat.Alm.getlm(index, lmax) == (ell, m)
+            assert compat.Alm.getlm(lmax, index) == (ell, m)
 
     assert compat.nside2resol(8) == hp.nside2resol(8)
     assert compat.nside2pixarea(8, degrees=True) == hp.nside2pixarea(8, degrees=True)
@@ -280,6 +282,21 @@ def test_compat_map2alm_lsq_scalar_api() -> None:
     assert 0 <= n_iter <= 4
 
 
+def test_compat_smoothing_takes_the_names_of_healpy() -> None:
+    alm = torch.randn(3, 28, dtype=torch.complex128)
+    sigma = 0.1
+    fwhm = sigma * float(np.sqrt(8.0 * np.log(2.0)))
+    smooth = compat.smoothalm(alm, fwhm=fwhm)
+    torch.testing.assert_close(smooth, compat.smoothalm(alm, sigma=sigma))
+    torch.testing.assert_close(smooth, compat.smoothalm(alm, fwhm_rad=fwhm))
+    window = compat.gauss_beam(fwhm, lmax=6, pol=True)
+    torch.testing.assert_close(smooth, compat.smoothalm(alm, beam_window=window))
+    torch.testing.assert_close(compat.smoothalm(alm), alm)
+    torch.testing.assert_close(
+        compat.alm2map(alm, 4, fwhm=fwhm), compat.alm2map(smooth, 4)
+    )
+
+
 def test_compat_sphtfunc_aliases() -> None:
     lmax = 6
     nalm = (lmax + 1) * (lmax + 2) // 2
@@ -404,12 +421,78 @@ def test_compat_degrade_pixels_expected_nested_and_ring() -> None:
     torch.testing.assert_close(degraded_nest, parent_nest)
 
 
+@pytest.mark.parametrize(("lmax", "mmax"), [(0, 0), (9, 0), (9, 4), (9, 9)])
+def test_compat_alm_packing_round_trip(lmax, mmax) -> None:
+    size = compat.Alm.getsize(lmax, mmax)
+    assert compat.Alm.getlmax(size, mmax) == lmax
+    assert compat.Alm.getlmax(size + 1, mmax) != lmax
+    ell, m = compat.Alm.getlm(lmax)
+    assert ell.shape == m.shape == (compat.Alm.getsize(lmax),)
+    index = compat.Alm.getidx(lmax, ell, m)
+    assert index.tolist() == list(range(ell.numel()))
+    some = torch.tensor([0, size - 1])
+    assert compat.Alm.getlm(lmax, some)[0].tolist() == ell[some].tolist()
+    assert compat.Alm.getlm(lmax, size - 1)[1] == mmax
+    assert compat.Alm.getlmax(5) == -1
+    with pytest.raises(ValueError, match="bounds"):
+        compat.Alm.getlm(lmax, ell.numel())
+
+
+@pytest.mark.parametrize("eulertype", ["ZYX", "X", "Y"])
+def test_compat_rotator_moves_maps_with_directions(eulertype) -> None:
+    lmax = 5
+    alm = torch.randn(3, alm_size(lmax), dtype=torch.complex128)
+    alm[:, : lmax + 1] = alm[:, : lmax + 1].real.to(alm.dtype)
+    lon = torch.linspace(-170.0, 180.0, 11, dtype=torch.float64)
+    lat = torch.linspace(-88.0, 80.0, 11, dtype=torch.float64)
+    values = compat.alm2map(alm, 8)
+    for rot in (
+        (40.0, -65.0, 110.0),
+        (0.0, 0.0, 25.0),
+        (0.0, 180.0),
+        (12.0, 90.0, 3.0),
+    ):
+        turn = compat.Rotator(rot, eulertype=eulertype)
+        there = alm2lonlat(turn.rotate_alm(alm[0]), *turn(lon, lat, lonlat=True))
+        torch.testing.assert_close(there, alm2lonlat(alm[0], lon, lat))
+        back = turn.get_inverse()(*turn(lon, lat, lonlat=True), lonlat=True)
+        assert float(great_circle_distance(lon, lat, *back).max()) < 1e-6
+        moved = turn.rotate_map_alms(values, lmax=lmax)
+        torch.testing.assert_close(
+            moved, compat.alm2map(turn.rotate_alm(alm), 8), atol=2e-3, rtol=0.0
+        )
+
+
+def test_compat_rotator_has_the_conventions_of_healpy() -> None:
+    """The numbers are those of healpy 1.20."""
+    # The direction of ``rot`` goes to the origin.
+    lon, lat = compat.Rotator((40.0, -65.0, 110.0))(40.0, -65.0, lonlat=True)
+    assert abs(float(lon)) < 1e-12 and abs(float(lat)) < 1e-12
+    theta, phi = compat.Rotator((40.0, -65.0, 110.0))(0.3, 1.2)
+    assert (float(theta), float(phi)) == pytest.approx(
+        (1.93048911, 2.51162877), abs=1e-8
+    )
+    # The Galactic centre and pole.
+    lon, lat = compat.Rotator(coord="GC")(
+        torch.tensor([0.0, 0.0]), torch.tensor([0.0, 90.0]), lonlat=True
+    )
+    assert torch.remainder(lon, 360.0).tolist() == pytest.approx(
+        [266.40499, 192.85948], abs=2e-5
+    )
+    assert lat.tolist() == pytest.approx([-28.93617, 27.12825], abs=2e-5)
+    inverse = compat.Rotator(coord=["G", "C"], inv=True)
+    torch.testing.assert_close(inverse.mat, compat.Rotator(coord="CG").mat)
+    lon, lat = compat.Rotator(coord="EC")(0.0, 90.0, lonlat=True)
+    assert float(lon) % 360.0 == pytest.approx(270.0, abs=1e-4)
+    assert float(lat) == pytest.approx(66.56071, abs=1e-4)
+
+
 def test_compat_rotator_rotate_alm_and_map_alms() -> None:
     nside = 8
     lmax = 4
 
-    rot = compat.Rotator(rot=(10.0, 20.0, 30.0), deg=True)
-    assert abs(rot.psi - math.radians(10.0)) < 1e-15
+    rot = compat.Rotator(rot=(10.0, 20.0, 30.0), deg=True, eulertype="Y")
+    psi, theta, phi = (math.radians(angle) for angle in (-10.0, 20.0, -30.0))
     nalm = alm_size(lmax)
     rng = torch.Generator().manual_seed(0)
     alm = torch.complex(
@@ -420,8 +503,8 @@ def test_compat_rotator_rotate_alm_and_map_alms() -> None:
         idx = alm_index(ell, 0, lmax)
         alm[idx] = complex(float(alm[idx].real), 0.0)
     got = rot.rotate_alm(alm, lmax=lmax)
-    expected = rotate_alm(alm, rot.psi, rot.theta, rot.phi, lmax=lmax)
-    torch.testing.assert_close(got, expected, atol=0.0, rtol=0.0)
+    expected = rotate_alm(alm, psi, theta, phi, lmax=lmax)
+    torch.testing.assert_close(got, expected)
 
     m = synfast(torch.ones(lmax + 1), nside=nside, lmax=lmax)
     m_rot = rot.rotate_map_alms(m, lmax=lmax)
@@ -429,3 +512,18 @@ def test_compat_rotator_rotate_alm_and_map_alms() -> None:
     der = compat.alm2map_der1(alm, nside, lmax=lmax)
     assert len(der) == 3
     assert der[0].shape == (hp.nside2npix(nside),)
+
+
+def test_compat_transforms_follow_healpy_defaults() -> None:
+    """Three iterations, and three rows are (T, Q, U)."""
+    from torchsky import sphere
+
+    generator = torch.Generator().manual_seed(0)
+    maps = torch.randn(3, 12 * 8**2, dtype=torch.float64, generator=generator)
+    alm = compat.map2alm(maps)
+    torch.testing.assert_close(alm, sphere.map2alm(maps, iter=3, pol=True))
+    torch.testing.assert_close(compat.alm2map(alm, 8), sphere.alm2map(alm, 8, pol=True))
+    torch.testing.assert_close(compat.map2alm(maps[0]), alm[0])
+    torch.testing.assert_close(compat.anafast(maps[0]), sphere.anafast(maps[0], iter=3))
+    with pytest.raises(ValueError, match="one or three rows"):
+        compat.map2alm(maps[:2])

@@ -307,7 +307,7 @@ def precess_fk5(
     c = sin_theta * cos_dec * cos_ra_zeta + cos_theta * sin_dec
 
     ra2 = _wrap360((torch.atan2(a, b) + z) * R2D)
-    dec2 = torch.asin(torch.clamp(c, -1.0, 1.0)) * R2D
+    dec2 = torch.atan2(c, torch.hypot(a, b)) * R2D
     return ra2, dec2
 
 

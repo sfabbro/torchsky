@@ -27,7 +27,7 @@ import torch
 from torch import Tensor
 
 from .catalog_state import CatalogState
-from .temporal import _tt_minus_utc_seconds_checked
+from .temporal import _tt_minus_utc_seconds_checked, tai_minus_utc_seconds
 from .frames import ARCSEC_TO_RAD, D2R, R2D, _as_tensor, _work_dtype, _wrap360
 from .iau2006 import (
     _rx,
@@ -200,7 +200,12 @@ def _tt64(utc64: Tensor, eop: EarthOrientation) -> Tensor:
 
 
 def _ut1_64(utc64: Tensor, eop: EarthOrientation) -> Tensor:
-    return utc64 + _time64(eop.dut1_s) / SECONDS_PER_DAY
+    """UT1 MJD from UTC, as ERFA ``utcut1``.
+
+    A day that ends in a leap second has 86401 s, so its UTC fraction runs slower than UT1.
+    """
+    leap = tai_minus_utc_seconds(utc64) - tai_minus_utc_seconds(utc64.floor())
+    return utc64 + (_time64(eop.dut1_s) + leap) / SECONDS_PER_DAY
 
 
 def _gcrs_to_tirs_and_pom(
@@ -347,7 +352,7 @@ def observed_altaz(
             like=u_c,
         )
         e_c, n_c, u_c = apply_refco_enu(e_c, n_c, u_c, refa, refb)
-    alt = torch.asin(torch.clamp(u_c, -1.0, 1.0)) * R2D
+    alt = torch.atan2(u_c, torch.hypot(e_c, n_c)) * R2D
     az = _wrap360(torch.atan2(e_c, n_c) * R2D)
     if refraction and refraction_model == "saemundsson":
         assert site.pressure_mbar is not None and site.temperature_c is not None
@@ -376,12 +381,9 @@ def _icrs_to_itrs_xyz(
 
 def _itrs_xyz_to_lonlat_deg(xyz: Tensor) -> tuple[Tensor, Tensor]:
     """ITRS unit/vector to geocentric lon/lat in degrees."""
-    norm = torch.linalg.vector_norm(xyz, dim=-1).clamp_min(1.0e-15)
-    x = xyz[..., 0] / norm
-    y = xyz[..., 1] / norm
-    z = xyz[..., 2] / norm
+    x, y, z = xyz.unbind(dim=-1)
     lon = _wrap360(torch.atan2(y, x) * R2D)
-    lat = torch.asin(torch.clamp(z, -1.0, 1.0)) * R2D
+    lat = torch.atan2(z, torch.hypot(x, y)) * R2D
     return lon, lat
 
 

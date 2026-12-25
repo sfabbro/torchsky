@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+import copy
 import math
 from typing import Literal
 
@@ -12,28 +13,51 @@ from torch import Tensor
 
 from ..map.field.observation_ops import observation_support_mask
 from ..map.field.types import FieldObservation
+from ..scene._profiles import ExposurePSF
 from ..scene.sources import (
     GAUSSIAN_MORPHOLOGY,
     POINT_MORPHOLOGY,
     SERSIC_MORPHOLOGY,
     TEMPLATE_MORPHOLOGY,
     SourceCatalogScene,
-    SourceStamp,
+    _Projection,
+    offset_sky,
 )
-from ..wcs import WCS
+from ._pairs import connected_components
+from ._stamp_fit import (
+    Column,
+    ExposureData,
+    Patch,
+    ScaledSystem,
+    _decomposable,
+    chi_square,
+    covariance_block,
+    make_patch,
+    normal_equations,
+    prepare_exposures,
+    pseudo_inverse,
+    rank_analysis,
+    solve,
+    solve_nonnegative,
+    solve_signed,
+    source_columns,
+    source_light,
+    unidentified,
+)
 from .catalog import Catalog
 from .photometry import (
     BackgroundModel,
     BlockSparseCovariance,
     ForwardPhotometryResult,
     SourceGrouping,
-    _rank_analysis,
     fit_forced_photometry,
 )
 from ..device import _as_tensor, _to
 
 
 FailurePolicy = Literal["raise", "return"]
+
+_PIXEL_STEP = 1.0e-3  # pixels; central difference of a stamp with its position
 
 
 @dataclass(frozen=True)
@@ -195,22 +219,6 @@ class _ParameterEntry:
     upper: float
 
 
-def _coefficient_rows(
-    scene: SourceCatalogScene, values: Tensor | None = None
-) -> Tensor:
-    state = scene.coefficients if values is None else values
-    rows = [
-        scene.component_parameters(index, state)
-        for index in range(scene.component_count)
-    ]
-    width = (
-        0
-        if scene.component_count == 0
-        else int(scene.parameter_slices[0, 1] - scene.parameter_slices[0, 0])
-    )
-    return torch.stack(rows) if rows else scene.lon.new_empty((0, width))
-
-
 def _copy_scene(
     scene: SourceCatalogScene,
     *,
@@ -238,13 +246,19 @@ def _copy_scene(
         template_slices=scene.template_slices,
         template_shapes=scene.template_shapes,
         template_pixel_scale_arcsec=scene.template_pixel_scale_arcsec,
-        coefficients=_coefficient_rows(scene) if coefficients is None else coefficients,
+        coefficients=(
+            scene._coefficient_rows(scene.coefficients)
+            if coefficients is None
+            else coefficients
+        ),
         band_labels=scene.band_labels,
         spectral_basis=scene.spectral_basis,
         parameter_slices=scene.parameter_slices,
         support_uniq=scene.support_uniq,
         support_slices=scene.support_slices,
-        support_radius_arcsec=scene.support_radius_arcsec,
+        support_radius_arcsec=(
+            None if scene._support_follows_shape else scene.support_radius_arcsec
+        ),
         footprint_order=scene.footprint_order,
     )
 
@@ -292,98 +306,394 @@ def _training_observations(
     return tuple(result)
 
 
-def _union_bounds(stamps: Sequence[SourceStamp]) -> tuple[int, int, int, int]:
-    return (
-        min(int(stamp.y_slice.start) for stamp in stamps),
-        max(int(stamp.y_slice.stop) for stamp in stamps),
-        min(int(stamp.x_slice.start) for stamp in stamps),
-        max(int(stamp.x_slice.stop) for stamp in stamps),
-    )
+class _Blend:
+    """One blend with everything else held fixed.
 
+    The pixels are fixed too: those covered by the stamps of the initial catalogue
+    grown by ``padding_arcsec``. The light of the other blends is subtracted.
+    """
 
-def _group_bounds(
-    scene: SourceCatalogScene,
-    observations: Sequence[FieldObservation],
-    grouping: SourceGrouping,
-    *,
-    padding_arcsec: float,
-    chunk_size: int | None,
-) -> tuple[dict[int, tuple[int, int, int, int]], ...]:
-    bounds_per_group = []
-    for sources, exposures in zip(
-        grouping.blend_groups, grouping.group_exposures, strict=True
-    ):
-        current: dict[int, tuple[int, int, int, int]] = {}
-        for exposure_value in exposures.tolist():
-            exposure_index = int(exposure_value)
-            observation = observations[exposure_index]
-            stamps = [
-                stamp
-                for source_value in sources.tolist()
-                if (
-                    stamp := scene.render_component(
-                        int(source_value), observation, chunk_size=chunk_size
-                    )
-                )
-                is not None
-            ]
-            if not stamps:
-                continue
-            y0, y1, x0, x1 = _union_bounds(stamps)
-            height, width = observation.image.shape
-            wcs = WCS(observation.header).to(scene.device)
-            x = scene.lon.new_tensor(0.5 * (width - 1))
-            y = scene.lon.new_tensor(0.5 * (height - 1))
-            scale = scene._pixel_scale_arcsec(wcs, x, y)
-            padding = int(math.ceil(padding_arcsec / scale)) + 2
-            current[exposure_index] = (
-                max(0, y0 - padding),
-                min(int(height), y1 + padding),
-                max(0, x0 - padding),
-                min(int(width), x1 + padding),
-            )
-        bounds_per_group.append(current)
-    return tuple(bounds_per_group)
-
-
-def _weighted_residual(
-    result: ForwardPhotometryResult,
-    observations: Sequence[FieldObservation],
-    bounds: dict[int, tuple[int, int, int, int]],
-) -> Tensor:
-    values = []
-    for exposure_index, (y0, y1, x0, x1) in bounds.items():
-        observation = observations[exposure_index]
-        valid = observation_support_mask(observation)[y0:y1, x0:x1]
-        residual = result.residuals[exposure_index][y0:y1, x0:x1]
-        weight = (
-            torch.ones_like(residual)
-            if observation.weight is None
-            else _to(
-                observation.weight[y0:y1, x0:x1], residual.device, residual.dtype
-            ).clamp_min(0)
+    def __init__(
+        self,
+        scene: SourceCatalogScene,
+        exposures: Sequence[ExposureData],
+        sources: Tensor,
+        exposure_indices: Tensor,
+        *,
+        initial_coefficients: Tensor,
+        source_images: Sequence[Tensor],
+        solver: Literal["signed", "nnls"],
+        background: BackgroundModel,
+        padding_arcsec: float,
+        chunk_size: int | None,
+    ) -> None:
+        self.members = [int(value) for value in sources.tolist()]
+        self.solver = solver
+        self.chunk_size = chunk_size
+        slices = scene.parameter_slices[sources].tolist()
+        parameters = torch.unique(
+            torch.cat([torch.arange(*row, dtype=torch.int64) for row in slices])
         )
-        values.append((residual[valid] * torch.sqrt(weight[valid])).reshape(-1))
-    if values:
-        return torch.cat(values)
-    return result.coefficients.new_empty((0,))
+        starts = torch.searchsorted(parameters, torch.tensor([r[0] for r in slices]))
+        self.first_parameter = dict(zip(self.members, starts.tolist(), strict=True))
+        self.parameters = parameters.to(scene.device)
+        self.flux_count = int(parameters.numel())
+        initial = torch.nan_to_num(initial_coefficients[self.parameters], nan=0.0)
+        self.like = scene.lon
+        self.patches: list[Patch] = []
+        self.lights: list[Tensor] = []
+        self.targets: list[Tensor] = []  # views of the images of all sources
+        self.exposures: list[ExposureData] = []
+        self.psfs: list[ExposurePSF] = []
+        self.pixel_from_sky: list[Tensor] = []
+        self.starts: list[int] = []
+        count = self.flux_count
+        for exposure_index in exposure_indices.tolist():
+            exposure = exposures[exposure_index]
+            projection = scene._project(
+                exposure.observation, self.members, with_geometry=True
+            )
+            own = source_columns(
+                scene,
+                projection,
+                exposure,
+                self.members,
+                self.first_parameter,
+                chunk_size=chunk_size,
+            )
+            if not own:
+                continue
+            height, width = exposure.data.shape
+            step = padding_arcsec * torch.linalg.vector_norm(
+                torch.nan_to_num(projection.pixel_from_sky), dim=-1
+            ).amax(dim=0)
+            pad_x, pad_y = (int(value) for value in torch.ceil(step).tolist())
+            windows = [
+                (
+                    max(0, column.window[0] - pad_y),
+                    min(int(height), column.window[1] + pad_y),
+                    max(0, column.window[2] - pad_x),
+                    min(int(width), column.window[3] + pad_x),
+                )
+                for column in own
+            ]
+            y0 = min(window[0] for window in windows)
+            y1 = max(window[1] for window in windows)
+            x0 = min(window[2] for window in windows)
+            x1 = max(window[3] for window in windows)
+            patch = make_patch(exposure, windows, background)
+            light = source_light(patch, own, initial)
+            others = source_images[exposure_index][y0:y1, x0:x1] - light
+            patch = replace(patch, data=patch.data - others)
+            self.patches.append(patch)
+            self.lights.append(light)
+            self.targets.append(source_images[exposure_index][y0:y1, x0:x1])
+            self.exposures.append(exposure)
+            self.psfs.append(projection.psf)
+            self.pixel_from_sky.append(projection.pixel_from_sky)
+            self.starts.append(count)
+            count += int(patch.background.shape[0])
+        self.count = count
+
+    @property
+    def empty(self) -> bool:
+        return not any(bool(patch.used.any()) for patch in self.patches)
+
+    def project(self, scene: SourceCatalogScene) -> list[_Projection]:
+        return [
+            scene._project(exposure.observation, self.members, psf=psf)
+            for exposure, psf in zip(self.exposures, self.psfs, strict=True)
+        ]
+
+    def columns(
+        self, scene: SourceCatalogScene, projections: Sequence[_Projection]
+    ) -> list[list[Column]]:
+        return [
+            source_columns(
+                scene,
+                projection,
+                exposure,
+                self.members,
+                self.first_parameter,
+                chunk_size=self.chunk_size,
+                region=patch.region,
+            )
+            for projection, exposure, patch in zip(
+                projections, self.exposures, self.patches, strict=True
+            )
+        ]
+
+    def solve(self, columns: Sequence[Sequence[Column]]) -> tuple[Tensor, Tensor]:
+        """Best fluxes and backgrounds (NaN where undetermined), and the active ones."""
+        information, rhs = normal_equations(
+            self.patches, columns, self.starts, self.count, self.like
+        )
+        system = ScaledSystem.build(information, rhs)
+        if self.solver == "signed":
+            solution, active, _ = solve_signed(system)
+        else:
+            constrained = (
+                torch.arange(self.count, device=self.like.device) < self.flux_count
+            )
+            solution, active, _, _, _ = solve_nonnegative(
+                system, constrained, max_iterations=1_000
+            )
+        return solution, active
+
+    def publish(self, columns: Sequence[Sequence[Column]], solution: Tensor) -> None:
+        """Replace this blend's light in the images that the next blends subtract."""
+        filled = torch.nan_to_num(solution, nan=0.0)
+        for target, light, patch, own in zip(
+            self.targets, self.lights, self.patches, columns, strict=True
+        ):
+            target += source_light(patch, own, filled) - light
+
+    def objective(
+        self, columns: Sequence[Sequence[Column]], solution: Tensor
+    ) -> Tensor:
+        return 0.5 * chi_square(self.patches, columns, self.starts, solution)
+
+
+def _with_parameters(
+    scene: SourceCatalogScene,
+    values: Tensor,
+    entries: Sequence[_ParameterEntry],
+) -> SourceCatalogScene:
+    """A copy of ``scene`` with trial positions and shapes, without revalidation."""
+    east = torch.zeros_like(scene.lon)
+    north = torch.zeros_like(scene.lat)
+    trial = copy.copy(scene)
+    trial.gaussian_parameters = scene.gaussian_parameters.clone()
+    trial.sersic_parameters = scene.sersic_parameters.clone()
+    for value, entry in zip(values, entries, strict=True):
+        if entry.field == "position":
+            (east if entry.offset == 0 else north)[entry.component] = value
+        elif entry.field == "gaussian":
+            trial.gaussian_parameters[entry.component, entry.offset] = value
+        else:
+            trial.sersic_parameters[entry.component, entry.offset] = value
+    moved = (east != 0) | (north != 0)
+    lon, lat = offset_sky(scene.lon, scene.lat, east, north)
+    trial.lon = torch.where(moved, lon, scene.lon)
+    trial.lat = torch.where(moved, lat, scene.lat)
+    if trial._support_follows_shape:
+        trial.support_radius_arcsec = trial._shape_support()
+    return trial
+
+
+def _parameter_scales(
+    blend: _Blend,
+    scene: SourceCatalogScene,
+    values: Tensor,
+    entries: Sequence[_ParameterEntry],
+) -> Tensor:
+    """Natural size of a change: a pixel, a radian, or the parameter itself."""
+    pixel = math.inf
+    for matrix in blend.pixel_from_sky:
+        size = torch.linalg.matrix_norm(torch.nan_to_num(matrix), ord=2)
+        pixel = min(pixel, 1.0 / max(float(size.max()), 1.0e-30))
+    scales = []
+    for value, entry in zip(values.tolist(), entries, strict=True):
+        if entry.field == "position":
+            scales.append(pixel)
+        elif entry.offset == 2:
+            scales.append(math.degrees(1.0))
+        else:
+            scales.append(abs(value))
+    return values.new_tensor(scales)
+
+
+def _derivative_columns(
+    blend: _Blend,
+    scene: SourceCatalogScene,
+    projections: Sequence[_Projection],
+    columns: Sequence[Sequence[Column]],
+    solution: Tensor,
+    entries: Sequence[_ParameterEntry],
+    steps: Sequence[float],
+) -> list[list[Column]]:
+    """Derivative of the model image of a blend at fixed fluxes, per parameter.
+
+    A parameter moves one source, so only the stamps of that source are rendered:
+    central differences, in pixels for a position.
+    """
+    fluxes = torch.nan_to_num(solution, nan=0.0)
+    result: list[list[Column]] = []
+    for position, (projection, own) in enumerate(
+        zip(projections, columns, strict=True)
+    ):
+        by_member = {column.source: column for column in own}
+        gradients: dict[int, tuple[Tensor, Tensor]] = {}
+        derivatives: list[Column] = []
+        for parameter, (entry, step) in enumerate(zip(entries, steps, strict=True)):
+            column = by_member.get(entry.component)
+            if column is None:
+                continue
+            flux = (fluxes[column.rows] * column.scale).sum()
+            index, window = entry.component, column.window
+
+            def render(
+                trial: SourceCatalogScene, shift: tuple[float, float] = (0.0, 0.0)
+            ) -> Tensor:
+                return trial._render(
+                    index, projection, window, chunk_size=blend.chunk_size, shift=shift
+                )
+
+            if entry.field == "position":
+                if index not in gradients:
+                    h = _PIXEL_STEP
+                    gradients[index] = (
+                        (render(scene, (h, 0.0)) - render(scene, (-h, 0.0))) / (2 * h),
+                        (render(scene, (0.0, h)) - render(scene, (0.0, -h))) / (2 * h),
+                    )
+                row = projection.row[index]
+                along = blend.pixel_from_sky[position][row, :, entry.offset]
+                image = along[0] * gradients[index][0] + along[1] * gradients[index][1]
+            else:
+                name = f"{entry.field}_parameters"
+                sides = []
+                for sign in (1.0, -1.0):
+                    trial = copy.copy(scene)
+                    table = getattr(scene, name).clone()
+                    table[index, entry.offset] += sign * step
+                    setattr(trial, name, table)
+                    sides.append(render(trial))
+                image = (sides[0] - sides[1]) / (2.0 * step)
+            derivatives.append(
+                Column(
+                    index,
+                    window,
+                    flux * image.to(dtype=fluxes.dtype),
+                    torch.tensor([blend.count + parameter], device=fluxes.device),
+                    fluxes.new_ones(1),
+                )
+            )
+        result.append(derivatives)
+    return result
+
+
+def _reduced_system(
+    blend: _Blend,
+    scene: SourceCatalogScene,
+    projections: Sequence[_Projection],
+    columns: Sequence[Sequence[Column]],
+    solution: Tensor,
+    active: Tensor,
+    entries: Sequence[_ParameterEntry],
+    steps: Sequence[float],
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Fisher matrix and descent direction of the nonlinear parameters.
+
+    Fluxes and backgrounds are eliminated (variable projection), so the matrix is
+    the information left on positions and shapes once they are fitted too. The last
+    output is how the best fluxes ``(fluxes, parameters)`` follow those parameters.
+    """
+    derivatives = _derivative_columns(
+        blend, scene, projections, columns, solution, entries, steps
+    )
+    count = blend.count + len(entries)
+    information, rhs = normal_equations(
+        blend.patches,
+        [[*own, *extra] for own, extra in zip(columns, derivatives, strict=True)],
+        blend.starts,
+        count,
+        blend.like,
+    )
+    shape = torch.arange(blend.count, count, device=rhs.device)
+    cross = information[active[:, None], shape]
+    linear = ScaledSystem.build(
+        information[active[:, None], active[None, :]], rhs[active]
+    )
+    reduced = information[shape[:, None], shape[None, :]]
+    slope = rhs[shape] - cross.T @ solution[active]
+    response = reduced.new_zeros((blend.count, len(entries)))
+    if active.numel():
+        scaled_cross = cross / linear.scale[:, None]
+        change = pseudo_inverse(linear.matrix) @ scaled_cross
+        reduced = reduced - scaled_cross.T @ change
+        response[active] = -change / linear.scale[:, None]
+    return 0.5 * (reduced + reduced.T), slope, response[: blend.flux_count]
+
+
+def _with_geometry_error(
+    covariance: BlockSparseCovariance,
+    blends: Sequence[tuple[Tensor, Tensor, ScaledSystem]],
+) -> BlockSparseCovariance:
+    """Flux covariance with that of the fitted positions and shapes passed on to it.
+
+    ``covariance`` holds the geometry fixed. Every blend gives the indices of its
+    fluxes, how they follow its geometry, and the information on that geometry.
+    """
+    if not covariance.blocks:
+        return covariance
+    variance = covariance.diagonal().detach()
+    terms = []
+    for parameters, response, system in blends:
+        if response.numel() == 0:
+            continue
+        scaled = response / system.scale
+        _, cutoff, rank = rank_analysis(system.matrix)
+        term = scaled @ pseudo_inverse(system.matrix) @ scaled.T
+        if rank < system.matrix.shape[0]:
+            # A flux that can be traded for an undetermined shape is undetermined.
+            values, vectors = torch.linalg.eigh(_decomposable(system.matrix))
+            null = _to(vectors[:, values <= cutoff.to(values)], scaled.device)
+            free = (scaled @ null).square().sum(dim=1) > cutoff * variance[parameters]
+            term = torch.where(free[:, None] | free, torch.nan, term)
+        terms.append((parameters, term))
+    # A blend may have split or merged with another one since the start of the fit.
+    held = [*covariance.parameter_indices, *(item[0] for item in terms)]
+    root = connected_components(
+        covariance.parameter_count,
+        torch.cat([item[:1].expand_as(item) for item in held]),
+        torch.cat(held),
+    )
+    known = torch.zeros_like(root, dtype=torch.bool)
+    known[torch.cat(covariance.parameter_indices)] = True
+    indices: dict[int, Tensor] = {}
+    blocks: dict[int, Tensor] = {}
+    pairs = zip(covariance.parameter_indices, covariance.blocks, strict=True)
+    for rows, block in [*pairs, *terms]:
+        keep = known[rows]
+        rows = rows[keep]
+        if rows.numel() == 0:
+            continue
+        label = int(root[rows[0]])
+        if label not in indices:
+            indices[label] = torch.nonzero(known & (root == label)).flatten()
+            blocks[label] = block.new_zeros((indices[label].numel(),) * 2)
+        at = torch.searchsorted(indices[label], rows)
+        blocks[label] = blocks[label].index_put(
+            (at[:, None], at[None, :]), block[keep][:, keep], accumulate=True
+        )
+    return replace(
+        covariance,
+        parameter_indices=tuple(indices.values()),
+        blocks=tuple(blocks.values()),
+    )
 
 
 def _adequacy(
     observations: Sequence[FieldObservation],
     predictions: Sequence[Tensor],
+    modelled_pixels: Sequence[Tensor],
     heldout_masks: tuple[Tensor, ...] | None,
     *,
     fitted_parameter_count: int,
     sigma: float,
 ) -> FitAdequacyDiagnostics:
+    """Chi-square of the pixels that some blend describes.
+
+    Outside them there is no model of the background, so those pixels say nothing
+    about the sources.
+    """
     terms = []
     log_terms = []
     count = 0
     for index, (observation, prediction) in enumerate(
         zip(observations, predictions, strict=True)
     ):
-        valid = observation_support_mask(observation)
+        valid = observation_support_mask(observation) & modelled_pixels[index]
         if heldout_masks is not None:
             valid = valid & heldout_masks[index]
         residual = observation.image - _to(
@@ -582,52 +892,13 @@ def _scene_from_parameters(
     values: Tensor,
     entries: tuple[_ParameterEntry, ...],
 ) -> SourceCatalogScene:
-    east = torch.zeros_like(scene.lon)
-    north = torch.zeros_like(scene.lat)
-    gaussian = scene.gaussian_parameters.clone()
-    sersic = scene.sersic_parameters.clone()
-    for value, entry in zip(values, entries, strict=True):
-        if entry.field == "position":
-            target = east if entry.offset == 0 else north
-            target[entry.component] = value
-        elif entry.field == "gaussian":
-            gaussian[entry.component, entry.offset] = value
-        else:
-            sersic[entry.component, entry.offset] = value
-    cos_lat = torch.cos(torch.deg2rad(scene.lat)).abs().clamp_min(1.0e-8)
-    lon = torch.remainder(scene.lon + east / (3600.0 * cos_lat), 360.0)
-    lat = scene.lat + north / 3600.0
+    trial = _with_parameters(scene, values, entries)
     return _copy_scene(
         scene,
-        lon=lon,
-        lat=lat,
-        gaussian_parameters=gaussian,
-        sersic_parameters=sersic,
-    )
-
-
-def _fit_linear(
-    observations: Sequence[FieldObservation],
-    scene: SourceCatalogScene,
-    *,
-    solver: Literal["signed", "nnls"],
-    background: BackgroundModel,
-    index_nside: int | None,
-    footprint_order: int | None,
-    chunk_size: int | None,
-    rank_rtol: float | None,
-    rank_atol: float,
-) -> ForwardPhotometryResult:
-    return fit_forced_photometry(
-        observations,
-        scene,
-        solver=solver,
-        background=background,
-        index_nside=index_nside,
-        footprint_order=footprint_order,
-        chunk_size=chunk_size,
-        rank_rtol=rank_rtol,
-        rank_atol=rank_atol,
+        lon=trial.lon,
+        lat=trial.lat,
+        gaussian_parameters=trial.gaussian_parameters,
+        sersic_parameters=trial.sersic_parameters,
     )
 
 
@@ -642,14 +913,204 @@ def _catastrophic_swap(
     initial_lat = initial.lat[sources]
     refined_lon = refined.lon[sources]
     refined_lat = refined.lat[sources]
-    cos_lat = torch.cos(torch.deg2rad(initial_lat)).abs().clamp_min(1.0e-8)
-    east = (
-        (refined_lon[:, None] - initial_lon[None, :] + 180.0).remainder(360.0) - 180.0
-    ) * cos_lat[None, :]
+    east = (refined_lon[:, None] - initial_lon[None, :] + 180.0).remainder(
+        360.0
+    ) - 180.0
     north = refined_lat[:, None] - initial_lat[None, :]
-    nearest = torch.argmin(east.square() + north.square(), dim=1)
+    # Haversine of the separation: exact at the poles and across longitude zero.
+    haversine = torch.sin(torch.deg2rad(0.5 * north)).square() + (
+        torch.cos(torch.deg2rad(refined_lat))[:, None]
+        * torch.cos(torch.deg2rad(initial_lat))[None, :]
+        * torch.sin(torch.deg2rad(0.5 * east)).square()
+    )
+    nearest = torch.argmin(haversine, dim=1)
     return not bool(
         torch.equal(nearest, torch.arange(sources.numel(), device=sources.device))
+    )
+
+
+def _detached(
+    observations: Sequence[FieldObservation],
+) -> tuple[FieldObservation, ...]:
+    return tuple(
+        replace(
+            item,
+            image=item.image.detach(),
+            weight=None if item.weight is None else item.weight.detach(),
+        )
+        for item in observations
+    )
+
+
+def _detached_scene(scene: SourceCatalogScene) -> SourceCatalogScene:
+    detached = copy.copy(scene)
+    for name, value in vars(scene).items():
+        if isinstance(value, Tensor):
+            setattr(detached, name, value.detach())
+    return detached
+
+
+def _source_images(
+    scene: SourceCatalogScene,
+    exposures: Sequence[ExposureData],
+    fit: ForwardPhotometryResult,
+    chunk_size: int | None,
+) -> list[Tensor]:
+    """Light of all sources, without backgrounds, on each exposure."""
+    values = torch.nan_to_num(fit.coefficients.detach(), nan=0.0)
+    with torch.no_grad():
+        return [
+            scene.render_observation(
+                replace(exposure.observation, image=exposure.data),
+                parameter_values=values,
+                chunk_size=chunk_size,
+            )
+            for exposure in exposures
+        ]
+
+
+@dataclass(frozen=True)
+class _Refinement:
+    values: Tensor
+    information: Tensor
+    response: Tensor  # d flux / d values
+    initial_objective: Tensor
+    objective: Tensor
+    damping: float
+    iterations: int
+    converged: bool
+    failure_reason: str | None
+
+
+def _refine_blend(
+    blend: _Blend,
+    scene: SourceCatalogScene,
+    values: Tensor,
+    lower: Tensor,
+    upper: Tensor,
+    entries: tuple[_ParameterEntry, ...],
+    bounds: ParametricBounds,
+    *,
+    max_iterations: int,
+    damping: float,
+    difference: float,
+    step_tolerance: float,
+    objective_tolerance: float,
+) -> _Refinement:
+    """Levenberg-Marquardt on positions and shapes with the fluxes projected out.
+
+    Steps are measured in natural units (a pixel, a radian, the size itself), and
+    decreases relative to the objective, so convergence does not depend on units.
+    """
+
+    def evaluate(trial: Tensor):
+        moved = _with_parameters(scene, trial, entries)
+        projections = blend.project(moved)
+        columns = blend.columns(moved, projections)
+        solution, active = blend.solve(columns)
+        return (
+            blend.objective(columns, solution),
+            (moved, projections, columns, solution, active),
+        )
+
+    def linearize(trial: Tensor, state) -> tuple[Tensor, Tensor, Tensor]:
+        scale = _parameter_scales(blend, scene, trial, entries)
+        moved, projections, columns, solution, active = state
+        return _reduced_system(
+            blend,
+            moved,
+            projections,
+            columns,
+            solution,
+            active,
+            entries,
+            (difference * scale).tolist(),
+        )
+
+    objective, state = evaluate(values)
+    initial = objective
+    failure: str | None
+    if values.numel() == 0 or blend.empty:
+        failure = None if values.numel() == 0 else "no_valid_pixels"
+        return _Refinement(
+            values,
+            values.new_zeros((values.numel(), values.numel())),
+            values.new_zeros((blend.flux_count, values.numel())),
+            initial,
+            initial,
+            damping,
+            0,
+            failure is None,
+            failure,
+        )
+    # Below this the objective is rounding error of the data themselves.
+    floor = torch.finfo(values.dtype).eps * sum(
+        (
+            (
+                patch.exposure.weight[
+                    patch.region[0] : patch.region[1], patch.region[2] : patch.region[3]
+                ][patch.used]
+                * patch.data[patch.used].square()
+            ).sum()
+            for patch in blend.patches
+        ),
+        values.new_zeros(()),
+    )
+    converged = False
+    failure = None
+    information, slope, response = linearize(values, state)
+    iterations = 0
+    while iterations < max_iterations and not converged and failure is None:
+        iterations += 1
+        # A parameter that a step would push through its bound stays on it.
+        free = ~(((values <= lower) & (slope < 0)) | ((values >= upper) & (slope > 0)))
+        diagonal = torch.diagonal(information)
+        free &= diagonal > torch.finfo(values.dtype).tiny
+        rows = torch.nonzero(free, as_tuple=False).flatten()
+        if rows.numel() == 0:
+            converged = True
+            break
+        system = ScaledSystem.build(information[rows[:, None], rows], slope[rows])
+        damped = system.matrix + damping * torch.eye(
+            rows.numel(), dtype=values.dtype, device=values.device
+        )
+        delta = solve(damped, system.rhs)[0] / system.scale
+        trial = values.index_put((rows,), values[rows] + delta)
+        trial = _project_parameters(trial, lower, upper, entries, bounds)
+        size = (
+            (trial - values).abs() / _parameter_scales(blend, scene, values, entries)
+        ).max()
+        trial_objective, trial_state = evaluate(trial)
+        if bool(torch.isfinite(trial_objective)) and bool(trial_objective < objective):
+            decrease = objective - trial_objective
+            converged = bool(
+                (size <= step_tolerance)
+                | (decrease <= objective_tolerance * objective)
+                | (trial_objective <= floor)
+            )
+            values, objective, state = trial, trial_objective, trial_state
+            damping = max(damping / 3.0, torch.finfo(values.dtype).eps)
+            information, slope, response = linearize(values, state)
+        elif bool(size <= step_tolerance):
+            # No smaller step lowers the objective: this is the minimum.
+            converged = True
+        else:
+            damping *= 10.0
+            if not math.isfinite(damping):
+                failure = "non_finite_damping"
+    if not converged and failure is None:
+        failure = "maximum_iterations"
+    blend.publish(state[2], state[3])
+    return _Refinement(
+        values,
+        information,
+        response,
+        initial,
+        objective,
+        damping,
+        iterations,
+        converged,
+        failure,
     )
 
 
@@ -686,13 +1147,17 @@ def fit_parametric_deblending(
     heldout_masks: Sequence[Tensor] | None = None,
     adequacy_sigma: float = 5.0,
     failure_policy: FailurePolicy = "raise",
-    index_nside: int | None = None,
     footprint_order: int | None = None,
     chunk_size: int | None = None,
     rank_rtol: float | None = None,
     rank_atol: float = 0.0,
 ) -> ParametricDeblendResult:
-    """Refine supplied point, Gaussian, and bounded-Sersic components by LM."""
+    """Refine supplied point, Gaussian, and bounded-Sersic components by LM.
+
+    ``covariance`` and the ``flux_variance`` column include the errors of the fitted
+    positions and shapes, and are NaN for a flux that trades off with a shape the data
+    do not determine. Those of ``linear_diagnostics`` hold the geometry fixed.
+    """
     if not isinstance(scene, SourceCatalogScene):
         raise TypeError("scene must be a SourceCatalogScene")
     allowed = (
@@ -727,216 +1192,92 @@ def fit_parametric_deblending(
         scene, bounds, position_mask, shape_mask
     )
     initial_scene = scene
-    initial_fit = _fit_linear(
-        training,
-        scene,
-        solver=linear_solver,
-        background=background,
-        index_nside=index_nside,
-        footprint_order=footprint_order,
-        chunk_size=chunk_size,
-        rank_rtol=rank_rtol,
-        rank_atol=rank_atol,
-    )
-    grouping = initial_fit.grouping
-    if any(group.numel() > max_group_size for group in grouping.blend_groups):
-        raise ValueError("a connected blend group exceeds max_group_size")
-    fixed_bounds = _group_bounds(
-        scene,
-        training,
-        grouping,
-        padding_arcsec=bounds.position_arcsec,
-        chunk_size=chunk_size,
-    )
-    diagnostics: list[ParametricBlendDiagnostics] = []
-    current_fit = initial_fit
-    for group_index, sources in enumerate(grouping.blend_groups):
-        selected = torch.tensor(
-            [
-                index
-                for index, entry in enumerate(entries)
-                if entry.component in set(int(value) for value in sources.tolist())
-            ],
-            dtype=torch.int64,
-            device=scene.device,
-        )
-        residual = _weighted_residual(current_fit, training, fixed_bounds[group_index])
-        initial_objective = 0.5 * torch.dot(residual, residual)
-        objective = initial_objective
-        damping = float(initial_damping)
-        converged = selected.numel() == 0
-        failure_reason: str | None = None
-        information = values.new_zeros((selected.numel(), selected.numel()))
-        iterations = 0
-        if residual.numel() == 0 and selected.numel():
-            failure_reason = "no_valid_pixels"
-        elif selected.numel():
-            for iteration in range(max_iterations):
-                iterations = iteration + 1
-                columns = []
-                for global_index in selected.tolist():
-                    step = finite_difference_step * max(
-                        abs(float(values[global_index].detach().item())), 1.0
-                    )
-                    plus = values.clone()
-                    minus = values.clone()
-                    plus[global_index] += step
-                    minus[global_index] -= step
-                    plus = _project_parameters(plus, lower, upper, entries, bounds)
-                    minus = _project_parameters(minus, lower, upper, entries, bounds)
-                    denominator = plus[global_index] - minus[global_index]
-                    if bool(denominator.abs() <= torch.finfo(values.dtype).eps):
-                        columns.append(torch.zeros_like(residual))
-                        continue
-                    plus_scene = _scene_from_parameters(scene, plus, entries)
-                    minus_scene = _scene_from_parameters(scene, minus, entries)
-                    plus_fit = _fit_linear(
-                        training,
-                        plus_scene,
-                        solver=linear_solver,
-                        background=background,
-                        index_nside=index_nside,
-                        footprint_order=footprint_order,
-                        chunk_size=chunk_size,
-                        rank_rtol=rank_rtol,
-                        rank_atol=rank_atol,
-                    )
-                    minus_fit = _fit_linear(
-                        training,
-                        minus_scene,
-                        solver=linear_solver,
-                        background=background,
-                        index_nside=index_nside,
-                        footprint_order=footprint_order,
-                        chunk_size=chunk_size,
-                        rank_rtol=rank_rtol,
-                        rank_atol=rank_atol,
-                    )
-                    plus_residual = _weighted_residual(
-                        plus_fit, training, fixed_bounds[group_index]
-                    )
-                    minus_residual = _weighted_residual(
-                        minus_fit, training, fixed_bounds[group_index]
-                    )
-                    columns.append((plus_residual - minus_residual) / denominator)
-                jacobian = torch.stack(columns, dim=1)
-                information = jacobian.T @ jacobian
-                gradient = jacobian.T @ residual
-                if bool(
-                    torch.linalg.vector_norm(gradient)
-                    <= step_tolerance
-                    * torch.linalg.vector_norm(residual).clamp_min(1.0)
-                ):
-                    converged = True
-                    break
-                diagonal = torch.diagonal(information).clamp_min(1.0)
-                system = information + damping * torch.diag(diagonal)
-                analysis_system = (
-                    system.to("cpu") if system.device.type == "mps" else system
-                )
-                analysis_gradient = (
-                    gradient.to("cpu") if gradient.device.type == "mps" else gradient
-                )
-                try:
-                    delta = _to(
-                        torch.linalg.solve(analysis_system, -analysis_gradient),
-                        values.device,
-                        values.dtype,
-                    )
-                except RuntimeError:
-                    delta = _to(
-                        torch.linalg.pinv(analysis_system) @ -analysis_gradient,
-                        values.device,
-                        values.dtype,
-                    )
-                trial_values = values.clone()
-                trial_values[selected] += delta
-                trial_values = _project_parameters(
-                    trial_values, lower, upper, entries, bounds
-                )
-                trial_scene = _scene_from_parameters(scene, trial_values, entries)
-                trial_fit = _fit_linear(
-                    training,
-                    trial_scene,
-                    solver=linear_solver,
-                    background=background,
-                    index_nside=index_nside,
-                    footprint_order=footprint_order,
-                    chunk_size=chunk_size,
-                    rank_rtol=rank_rtol,
-                    rank_atol=rank_atol,
-                )
-                trial_residual = _weighted_residual(
-                    trial_fit, training, fixed_bounds[group_index]
-                )
-                trial_objective = 0.5 * torch.dot(trial_residual, trial_residual)
-                if bool(torch.isfinite(trial_objective)) and bool(
-                    trial_objective < objective
-                ):
-                    previous = objective
-                    values = trial_values
-                    current_fit = trial_fit
-                    residual = trial_residual
-                    objective = trial_objective
-                    damping = max(damping / 3.0, torch.finfo(values.dtype).eps)
-                    relative_step = torch.linalg.vector_norm(delta) / (
-                        torch.linalg.vector_norm(values[selected]).clamp_min(1.0)
-                    )
-                    relative_objective = (
-                        previous - objective
-                    ).abs() / previous.abs().clamp_min(1.0)
-                    if bool(relative_step <= step_tolerance) or bool(
-                        relative_objective <= objective_tolerance
-                    ):
-                        converged = True
-                        break
-                else:
-                    damping *= 10.0
-                    if not math.isfinite(damping):
-                        failure_reason = "non_finite_damping"
-                        break
-            if not converged and failure_reason is None:
-                failure_reason = "maximum_iterations"
-        eigenvalues, cutoff, rank = _rank_analysis(
-            information,
+
+    def fit_linear(current: SourceCatalogScene) -> ForwardPhotometryResult:
+        return fit_forced_photometry(
+            training,
+            current,
+            solver=linear_solver,
+            background=background,
+            footprint_order=footprint_order,
+            chunk_size=chunk_size,
             rank_rtol=rank_rtol,
             rank_atol=rank_atol,
         )
-        gauge_mask = torch.diagonal(information).abs() <= cutoff
-        if information.numel() and rank < information.shape[0]:
-            analysis = (
-                information.to("cpu")
-                if information.device.type == "mps"
-                else information
+
+    initial_fit = fit_linear(scene)
+    grouping = initial_fit.grouping
+    if any(group.numel() > max_group_size for group in grouping.blend_groups):
+        raise ValueError("a connected blend group exceeds max_group_size")
+    detached = _detached_scene(scene)
+    exposures = prepare_exposures(detached, _detached(training))
+    source_images = _source_images(detached, exposures, initial_fit, chunk_size)
+    diagnostics: list[ParametricBlendDiagnostics] = []
+    geometry: list[tuple[Tensor, Tensor, ScaledSystem]] = []
+    for group_index, (sources, group_exposures) in enumerate(
+        zip(grouping.blend_groups, grouping.group_exposures, strict=True)
+    ):
+        members = set(sources.tolist())
+        rows = [
+            index for index, entry in enumerate(entries) if entry.component in members
+        ]
+        selected = torch.tensor(rows, dtype=torch.int64, device=scene.device)
+        with torch.no_grad():
+            blend = _Blend(
+                detached,
+                exposures,
+                sources,
+                group_exposures,
+                initial_coefficients=initial_fit.coefficients.detach(),
+                source_images=source_images,
+                solver=linear_solver,
+                background=background,
+                padding_arcsec=bounds.position_arcsec if rows else 0.0,
+                chunk_size=chunk_size,
             )
-            null_values, null_vectors = torch.linalg.eigh(0.5 * (analysis + analysis.T))
-            null_vectors = null_vectors[
-                :, null_values <= _to(cutoff, analysis.device, analysis.dtype)
-            ]
-            if null_vectors.numel():
-                involved = null_vectors.abs().amax(dim=1) > math.sqrt(
-                    torch.finfo(information.dtype).eps
-                )
-                gauge_mask = gauge_mask | involved.to(gauge_mask.device)
+            outcome = _refine_blend(
+                blend,
+                detached,
+                values[selected],
+                lower[selected],
+                upper[selected],
+                tuple(entries[index] for index in rows),
+                bounds,
+                max_iterations=max_iterations,
+                damping=float(initial_damping),
+                difference=float(finite_difference_step),
+                step_tolerance=float(step_tolerance),
+                objective_tolerance=float(objective_tolerance),
+            )
+        values = values.index_put((selected,), outcome.values)
+        initial_objective = outcome.initial_objective
+        objective = outcome.objective
+        information = outcome.information
+        damping = outcome.damping
+        iterations = outcome.iterations
+        converged = outcome.converged
+        failure_reason = outcome.failure_reason
+        system = ScaledSystem.build(information, torch.zeros_like(outcome.values))
+        geometry.append((blend.parameters, outcome.response, system))
+        eigenvalues, cutoff, rank = rank_analysis(
+            system.matrix, rank_rtol=rank_rtol, rank_atol=rank_atol
+        )
+        gauge_mask = ~system.informative
+        if rank < information.shape[0]:
+            gauge_mask = gauge_mask | unidentified(system.matrix, cutoff)
         gauge_local = torch.nonzero(gauge_mask, as_tuple=False).flatten()
-        covariance = torch.full_like(information, float("nan"))
-        if information.numel() and rank == information.shape[0]:
-            analysis = (
-                information.to("cpu")
-                if information.device.type == "mps"
-                else information
-            )
-            covariance = _to(
-                torch.linalg.inv(analysis), information.device, information.dtype
-            )
-            covariance = 0.5 * (covariance + covariance.T)
-        positive = eigenvalues[eigenvalues > cutoff]
+        everything = torch.arange(information.shape[0], device=scene.device)
+        covariance = (
+            covariance_block(system, everything, everything)
+            if information.numel() and rank == information.shape[0]
+            else torch.full_like(information, float("nan"))
+        )
         condition = (
             math.inf
-            if positive.numel() == 0 or rank < information.shape[0]
-            else float((positive[-1] / positive[0]).detach().item())
+            if information.numel() == 0 or rank < information.shape[0]
+            else float((eigenvalues[-1] / eigenvalues[0]).item())
         )
-        refined_scene = _scene_from_parameters(scene, values, entries)
+        refined_scene = _with_parameters(detached, values, entries)
         swapped = _catastrophic_swap(initial_scene, refined_scene, sources)
         if swapped:
             converged = False
@@ -964,21 +1305,12 @@ def fit_parametric_deblending(
             )
         )
     refined_geometry = _scene_from_parameters(scene, values, entries)
-    final_fit = _fit_linear(
-        training,
-        refined_geometry,
-        solver=linear_solver,
-        background=background,
-        index_nside=index_nside,
-        footprint_order=footprint_order,
-        chunk_size=chunk_size,
-        rank_rtol=rank_rtol,
-        rank_atol=rank_atol,
-    )
+    final_fit = fit_linear(refined_geometry)
+    covariance_result = _with_geometry_error(final_fit.covariance, geometry)
     fitted_scene = _copy_scene(
         refined_geometry,
-        coefficients=_coefficient_rows(
-            refined_geometry, torch.nan_to_num(final_fit.coefficients, nan=0.0)
+        coefficients=refined_geometry._coefficient_rows(
+            torch.nan_to_num(final_fit.coefficients, nan=0.0)
         ),
     )
     fitted_count = (
@@ -989,6 +1321,7 @@ def fit_parametric_deblending(
     adequacy = _adequacy(
         observations,
         final_fit.predictions,
+        final_fit.modelled_pixels,
         holdout,
         fitted_parameter_count=fitted_count,
         sigma=adequacy_sigma,
@@ -998,6 +1331,7 @@ def fit_parametric_deblending(
         lat=fitted_scene.lat,
         columns={
             **final_fit.catalog.columns,
+            "flux_variance": scene._coefficient_rows(covariance_result.diagonal()),
             "component_id": fitted_scene.component_ids,
             "morphology_code": fitted_scene.morphology_codes,
             "gaussian_parameters": fitted_scene.gaussian_parameters,
@@ -1011,7 +1345,7 @@ def fit_parametric_deblending(
         "component_ids_preserved": True,
         "source_detection": False,
         "source_birth_death": False,
-        "nonlinear_solver": "finite-difference-variable-projection-levenberg-marquardt",
+        "nonlinear_solver": "variable-projection-levenberg-marquardt",
         "bounds": bounds,
         "heldout_evaluation": holdout is not None,
     }
@@ -1020,7 +1354,7 @@ def fit_parametric_deblending(
         scene=fitted_scene,
         initial_scene=initial_scene,
         coefficients=final_fit.coefficients,
-        covariance=final_fit.covariance,
+        covariance=covariance_result,
         nonlinear_covariance=tuple(item.covariance for item in diagnostics),
         predictions=final_fit.predictions,
         residuals=tuple(
@@ -1123,6 +1457,126 @@ def _project_template_data(
     return torch.cat(pieces) if pieces else data.new_empty((0,))
 
 
+@dataclass(frozen=True)
+class _Factorization:
+    data: Tensor
+    initial_objective: Tensor
+    objective: Tensor
+    step_size: float
+    accepted_steps: int
+    iterations: int
+    converged: bool
+    failure_reason: str | None
+
+
+def _factorize_blend(
+    blend: _Blend,
+    scene: SourceCatalogScene,
+    data: Tensor,
+    project: Callable[[Tensor], Tensor],
+    *,
+    max_iterations: int,
+    step_size: float,
+    backtracking: float,
+    step_tolerance: float,
+    objective_tolerance: float,
+) -> _Factorization:
+    """Projected gradient on the morphologies with the spectra solved exactly.
+
+    The gradient at the best spectra is the gradient of the profiled objective, so
+    each step costs one linear fit. Steps after the first are Barzilai-Borwein
+    lengths, which follow the curvature of the problem and hence its units.
+    """
+
+    def columns_of(trial: Tensor) -> list[list[Column]]:
+        moved = copy.copy(scene)
+        moved.template_data = trial
+        return blend.columns(moved, blend.project(moved))
+
+    def evaluate(trial: Tensor) -> tuple[Tensor, Tensor, tuple]:
+        """Objective, its gradient with respect to the morphologies, and the model."""
+        leaf = trial.detach().requires_grad_(True)
+        with torch.enable_grad():
+            columns = columns_of(leaf)
+            with torch.no_grad():
+                solution, _ = blend.solve(columns)
+            objective = blend.objective(columns, solution)
+        gradient = (
+            torch.autograd.grad(objective, leaf, allow_unused=True)[0]
+            if objective.requires_grad
+            else None
+        )
+        detached = [
+            [replace(column, image=column.image.detach()) for column in own]
+            for own in columns
+        ]
+        return (
+            objective.detach(),
+            torch.zeros_like(trial) if gradient is None else gradient,
+            (detached, solution),
+        )
+
+    data = data.detach()
+    if blend.empty:
+        nothing = data.new_zeros(())
+        return _Factorization(
+            data, nothing, nothing, step_size, 0, 0, False, "no_valid_pixels"
+        )
+    objective, gradient, model = evaluate(data)
+    initial = objective
+    largest = gradient.abs().max()
+    # The first step changes the largest pixel by ``step_size`` of the peak.
+    step = step_size * float(data.abs().max() / largest) if bool(largest > 0) else 0.0
+    converged = step == 0.0
+    failure: str | None = None
+    accepted_steps = iterations = 0
+    while iterations < max_iterations and not converged and failure is None:
+        iterations += 1
+        if not bool(torch.isfinite(gradient).all()):
+            failure = "non_finite_morphology_gradient"
+            break
+        while True:
+            trial = project(data - step * gradient)
+            change = trial - data
+            # Morphologies have unit sum, so their change is a fraction of the flux.
+            small = bool(change.abs().sum() <= step_tolerance)
+            trial_objective, trial_gradient, trial_model = evaluate(trial)
+            if not bool(torch.isfinite(trial_objective)):
+                failure = "proximal_line_search_failed"
+                break
+            if bool(trial_objective < objective):
+                decrease = objective - trial_objective
+                converged = small or bool(decrease <= objective_tolerance * objective)
+                curvature = torch.dot(change, trial_gradient - gradient)
+                step = (
+                    float(change.square().sum() / curvature)
+                    if bool(curvature > 0)
+                    else step / backtracking
+                )
+                data, objective = trial, trial_objective
+                gradient, model = trial_gradient, trial_model
+                accepted_steps += 1
+                break
+            if small:
+                converged = True
+                break
+            step *= backtracking
+    if not converged and failure is None:
+        failure = "maximum_iterations"
+    with torch.no_grad():
+        blend.publish(*model)
+    return _Factorization(
+        data,
+        initial,
+        objective,
+        step,
+        accepted_steps,
+        iterations,
+        converged,
+        failure,
+    )
+
+
 def fit_morphology_spectrum_deblending(
     observations: Sequence[FieldObservation],
     scene: SourceCatalogScene,
@@ -1130,22 +1584,24 @@ def fit_morphology_spectrum_deblending(
     monotonic: bool | Tensor = False,
     symmetric: bool | Tensor = False,
     background: BackgroundModel = "constant",
-    max_iterations: int = 50,
+    max_iterations: int = 200,
     step_size: float = 0.1,
     backtracking: float = 0.5,
     step_tolerance: float = 1.0e-5,
-    objective_tolerance: float = 1.0e-8,
+    objective_tolerance: float = 1.0e-5,
     max_group_size: int = 64,
     heldout_masks: Sequence[Tensor] | None = None,
     adequacy_sigma: float = 5.0,
     failure_policy: FailurePolicy = "raise",
-    index_nside: int | None = None,
     footprint_order: int | None = None,
     chunk_size: int | None = None,
     rank_rtol: float | None = None,
     rank_atol: float = 0.0,
 ) -> MorphologySpectrumDeblendResult:
-    """Fit fixed-count nonnegative component morphologies and spectra by blocks."""
+    """Fit fixed-count nonnegative component morphologies and spectra by blocks.
+
+    ``covariance`` and the ``flux_variance`` column hold the fitted morphologies fixed.
+    """
     if not isinstance(scene, SourceCatalogScene):
         raise TypeError("scene must be a SourceCatalogScene")
     if not bool((scene.morphology_codes == TEMPLATE_MORPHOLOGY).all()):
@@ -1185,139 +1641,63 @@ def fit_morphology_spectrum_deblending(
         monotonic=monotonic_mask,
         symmetric=symmetric_mask,
     )
-    current_scene = _copy_scene(scene, template_data=current_data)
-    current_fit = _fit_linear(
-        training,
-        current_scene,
-        solver="nnls",
-        background=background,
-        index_nside=index_nside,
-        footprint_order=footprint_order,
-        chunk_size=chunk_size,
-        rank_rtol=rank_rtol,
-        rank_atol=rank_atol,
-    )
-    grouping = current_fit.grouping
+
+    def fit_linear(data: Tensor) -> ForwardPhotometryResult:
+        return fit_forced_photometry(
+            training,
+            _copy_scene(scene, template_data=data),
+            solver="nnls",
+            background=background,
+            footprint_order=footprint_order,
+            chunk_size=chunk_size,
+            rank_rtol=rank_rtol,
+            rank_atol=rank_atol,
+        )
+
+    initial_fit = fit_linear(current_data)
+    grouping = initial_fit.grouping
     if any(group.numel() > max_group_size for group in grouping.blend_groups):
         raise ValueError("a connected blend group exceeds max_group_size")
-    fixed_bounds = _group_bounds(
-        scene,
-        training,
-        grouping,
-        padding_arcsec=0.0,
-        chunk_size=chunk_size,
-    )
+    working = _detached_scene(scene)
+    working.template_data = current_data.detach()
+    exposures = prepare_exposures(working, _detached(training))
+    source_images = _source_images(working, exposures, initial_fit, chunk_size)
     diagnostics: list[FactorizationBlendDiagnostics] = []
-    for group_index, sources in enumerate(grouping.blend_groups):
-        selected_sources = set(int(value) for value in sources.tolist())
-        residual = _weighted_residual(current_fit, training, fixed_bounds[group_index])
-        objective = 0.5 * torch.dot(residual, residual)
-        initial_objective = objective
-        local_step = float(step_size)
-        converged = False
-        failure_reason: str | None = None
-        accepted_steps = 0
-        iterations = 0
-        if residual.numel() == 0:
-            failure_reason = "no_valid_pixels"
-        else:
-            for iteration in range(max_iterations):
-                iterations = iteration + 1
-                differentiable_data = current_data.detach().requires_grad_(True)
-                differentiable_scene = _copy_scene(
-                    scene, template_data=differentiable_data
-                )
-                differentiable_fit = _fit_linear(
-                    training,
-                    differentiable_scene,
-                    solver="nnls",
-                    background=background,
-                    index_nside=index_nside,
-                    footprint_order=footprint_order,
-                    chunk_size=chunk_size,
-                    rank_rtol=rank_rtol,
-                    rank_atol=rank_atol,
-                )
-                differentiable_residual = _weighted_residual(
-                    differentiable_fit, training, fixed_bounds[group_index]
-                )
-                differentiable_objective = 0.5 * torch.dot(
-                    differentiable_residual, differentiable_residual
-                )
-                gradient = torch.autograd.grad(
-                    differentiable_objective,
-                    differentiable_data,
-                    allow_unused=True,
-                )[0]
-                if gradient is None or not bool(torch.isfinite(gradient).all()):
-                    failure_reason = "non_finite_morphology_gradient"
-                    break
-                active_gradient = torch.zeros_like(gradient)
-                for component in selected_sources:
-                    start, stop = (
-                        int(value)
-                        for value in scene.template_slices[component].tolist()
-                    )
-                    active_gradient[start:stop] = gradient[start:stop]
-                gradient_norm = torch.linalg.vector_norm(active_gradient)
-                if bool(gradient_norm <= step_tolerance):
-                    converged = True
-                    break
-                accepted = False
-                trial_step = local_step
-                while trial_step >= torch.finfo(current_data.dtype).eps:
-                    trial_data = current_data - trial_step * active_gradient
-                    trial_data = _project_template_data(
-                        scene,
-                        trial_data,
-                        monotonic=monotonic_mask,
-                        symmetric=symmetric_mask,
-                        selected_sources=selected_sources,
-                    )
-                    trial_scene = _copy_scene(scene, template_data=trial_data)
-                    trial_fit = _fit_linear(
-                        training,
-                        trial_scene,
-                        solver="nnls",
-                        background=background,
-                        index_nside=index_nside,
-                        footprint_order=footprint_order,
-                        chunk_size=chunk_size,
-                        rank_rtol=rank_rtol,
-                        rank_atol=rank_atol,
-                    )
-                    trial_residual = _weighted_residual(
-                        trial_fit, training, fixed_bounds[group_index]
-                    )
-                    trial_objective = 0.5 * torch.dot(trial_residual, trial_residual)
-                    if bool(torch.isfinite(trial_objective)) and bool(
-                        trial_objective < objective
-                    ):
-                        previous = objective
-                        current_data = trial_data.detach()
-                        current_scene = trial_scene
-                        current_fit = trial_fit
-                        objective = trial_objective
-                        local_step = trial_step / backtracking
-                        accepted = True
-                        accepted_steps += 1
-                        relative_objective = (
-                            previous - objective
-                        ).abs() / previous.abs().clamp_min(1.0)
-                        relative_step = trial_step * gradient_norm
-                        if bool(relative_objective <= objective_tolerance) or bool(
-                            relative_step <= step_tolerance
-                        ):
-                            converged = True
-                        break
-                    trial_step *= backtracking
-                if converged:
-                    break
-                if not accepted:
-                    failure_reason = "proximal_line_search_failed"
-                    break
-            if not converged and failure_reason is None:
-                failure_reason = "maximum_iterations"
+    for group_index, (sources, group_exposures) in enumerate(
+        zip(grouping.blend_groups, grouping.group_exposures, strict=True)
+    ):
+        members = [int(value) for value in sources.tolist()]
+        with torch.no_grad():
+            blend = _Blend(
+                working,
+                exposures,
+                sources,
+                group_exposures,
+                initial_coefficients=initial_fit.coefficients.detach(),
+                source_images=source_images,
+                solver="nnls",
+                background=background,
+                padding_arcsec=0.0,
+                chunk_size=chunk_size,
+            )
+        outcome = _factorize_blend(
+            blend,
+            working,
+            current_data,
+            lambda data, chosen=set(members): _project_template_data(
+                scene,
+                data,
+                monotonic=monotonic_mask,
+                symmetric=symmetric_mask,
+                selected_sources=chosen,
+            ),
+            max_iterations=max_iterations,
+            step_size=float(step_size),
+            backtracking=float(backtracking),
+            step_tolerance=float(step_tolerance),
+            objective_tolerance=float(objective_tolerance),
+        )
+        current_data = outcome.data
         sums = torch.stack(
             [
                 current_data[start:stop].sum()
@@ -1325,49 +1705,28 @@ def fit_morphology_spectrum_deblending(
             ]
         )
         zero = torch.nonzero(sums <= 0, as_tuple=False).flatten()
-        gauge_parts = [
-            item.gauge_parameter_indices
-            for item in current_fit.diagnostics
-            if any(
-                int(source) in selected_sources
-                for source in item.source_indices.tolist()
-            )
-        ]
-        gauge = (
-            torch.unique(torch.cat(gauge_parts), sorted=True)
-            if gauge_parts
-            else torch.empty(0, dtype=torch.int64, device=scene.device)
-        )
         diagnostics.append(
             FactorizationBlendDiagnostics(
                 group_index=group_index,
                 source_indices=sources,
                 component_ids=scene.component_ids[sources],
-                converged=converged,
-                iterations=iterations,
-                initial_objective=initial_objective,
-                final_objective=objective,
-                accepted_steps=accepted_steps,
-                final_step_size=local_step,
+                converged=outcome.converged,
+                iterations=outcome.iterations,
+                initial_objective=outcome.initial_objective,
+                final_objective=outcome.objective,
+                accepted_steps=outcome.accepted_steps,
+                final_step_size=outcome.step_size,
                 morphology_sums=sums[sources],
                 zero_morphology_indices=zero,
-                spectrum_gauge_parameter_indices=gauge,
-                failure_reason=failure_reason,
+                spectrum_gauge_parameter_indices=(
+                    initial_fit.diagnostics[group_index].gauge_parameter_indices
+                ),
+                failure_reason=outcome.failure_reason,
             )
         )
     final_geometry = _copy_scene(scene, template_data=current_data)
-    final_fit = _fit_linear(
-        training,
-        final_geometry,
-        solver="nnls",
-        background=background,
-        index_nside=index_nside,
-        footprint_order=footprint_order,
-        chunk_size=chunk_size,
-        rank_rtol=rank_rtol,
-        rank_atol=rank_atol,
-    )
-    spectra = _coefficient_rows(final_geometry, final_fit.coefficients)
+    final_fit = fit_linear(current_data)
+    spectra = final_geometry._coefficient_rows(final_fit.coefficients)
     fitted_scene = _copy_scene(
         final_geometry,
         coefficients=torch.nan_to_num(spectra, nan=0.0),
@@ -1378,6 +1737,7 @@ def fit_morphology_spectrum_deblending(
     adequacy = _adequacy(
         observations,
         final_fit.predictions,
+        final_fit.modelled_pixels,
         holdout,
         fitted_parameter_count=(
             final_fit.coefficients.numel()
@@ -1418,7 +1778,7 @@ def fit_morphology_spectrum_deblending(
         scene=fitted_scene,
         initial_scene=initial_scene,
         spectra=spectra,
-        initial_spectra=_coefficient_rows(scene),
+        initial_spectra=scene._coefficient_rows(scene.coefficients),
         morphologies=_template_tuple(scene, current_data),
         initial_morphologies=_template_tuple(scene, initial_data),
         covariance=final_fit.covariance,

@@ -476,7 +476,7 @@ def test_polished_product_is_calibrated_on_a_field_with_zero_sky():
     # zero-level convention: the median rule puts the fitted backgrounds at the data medians, so the sky absorbs the difference between their
     # mean and the true one (a constant, as in the prototype's "total" pulls); the true sky is 0
     delta = float(
-        np.mean([float(sf.operator.bkg[i, 0]) for i in range(len(exps))])
+        np.mean([float(sf.operator.bkg[i, 0].detach()) for i in range(len(exps))])
         - np.mean([e.extra["bkg_true"] for e in exps])
     )
     z = ((p.image[0] + delta) / p.std[0])[ok].double()

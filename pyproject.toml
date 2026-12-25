@@ -9,7 +9,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "torchsky"
-version = "0.6.0"
+version = "0.7.0"
 description = "Torch-native sky data, coordinates, geometry, and mapmaking"
 authors = [{ name = "Seb Fabbro", email = "sebfabbro@gmail.com" }]
 readme = "README.md"
@@ -159,6 +159,8 @@ exclude = [
     "build/**",
     "AGENTS.md",
     "CLAUDE.md",
+    "TASKS.md",
+    "torchsky_psf_research_plan.md",
     "pixi.lock",
     "zensical.toml",
 ]

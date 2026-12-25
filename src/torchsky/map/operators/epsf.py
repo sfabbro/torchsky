@@ -17,6 +17,8 @@ from typing import Protocol, runtime_checkable
 import torch
 from torch import Tensor
 
+from .nuisance import _column_norms, _least_squares
+
 
 class PixelIntegratedResponse(Protocol):
     """Evaluate native unit-square pixel fractions at continuous offsets.
@@ -587,9 +589,12 @@ def profile_native_star(
     be finite on the footprint. The weighted QR least-squares solve preserves
     gradients with respect to the continuous centroid and response parameters.
 
-    Rank is checked on the whitened design via singular values. ``rcond`` is
-    only a relative numerical rank tolerance (default eps*max(rows,columns)),
-    never a truncation, ridge penalty or pseudoinverse: deficiency fails closed.
+    Rank is checked on the whitened design via singular values. By default its
+    columns are first divided by their norms and the relative tolerance is
+    eps*max(rows,columns), so the units of the basis do not matter; an explicit
+    ``rcond`` applies to the design as supplied. It is only a numerical rank
+    tolerance, never a truncation, ridge penalty or pseudoinverse: deficiency
+    fails closed.
     The nonlinear centroid/response optimizer is chosen by the caller. Only
     fixed diagonal Gaussian noise is supported here; this is not a Poisson,
     correlated-noise, crowded-field or shared-exposure uncertainty solver.
@@ -621,6 +626,7 @@ def profile_native_star(
         raise ValueError(
             "rank-deficient stamp: fewer kept pixels than linear coefficients"
         )
+    unit_columns = rcond is None
     if rcond is None:
         rcond = torch.finfo(stamp.data.dtype).eps * max(n_rows, n_columns)
     if not math.isfinite(rcond) or not 0 <= rcond < 1:
@@ -632,15 +638,16 @@ def profile_native_star(
         torch.isfinite(target).all()
     ):
         raise ValueError("whitened data/design overflow; check variance and data scale")
-    singular_values = torch.linalg.svdvals(whitened.detach())
+    tested = whitened.detach()
+    if unit_columns:
+        tested = tested / _column_norms(tested)
+    singular_values = torch.linalg.svdvals(tested)
     if bool(singular_values[-1] <= rcond * singular_values[0]):
         raise ValueError(
             "rank-deficient stamp: flux/background coefficients are not identifiable"
         )
     q, r = torch.linalg.qr(whitened, mode="reduced")
-    coefficients = torch.linalg.solve_triangular(
-        r, (q.mT @ target).unsqueeze(-1), upper=True
-    ).squeeze(-1)
+    coefficients = _least_squares(q, r, whitened, target.unsqueeze(-1)).squeeze(-1)
     prediction = design @ coefficients
     # Masked nonfinite pixels are removed before arithmetic, including residuals.
     safe_data = torch.where(valid, stamp.data, torch.zeros_like(stamp.data))

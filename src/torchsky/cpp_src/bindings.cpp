@@ -14,6 +14,7 @@ void register_fixed(nb::module_& m);
 void register_spectral(nb::module_& m);
 void register_sphere_ranges(nb::module_& m);
 void register_drizzle(nb::module_& m);
+void register_resample(nb::module_& m);
 void register_wcs_tpv(nb::module_& m);
 }  // namespace torchsky
 
@@ -25,5 +26,6 @@ NB_MODULE(_cpp_ext, m) {
     torchsky::register_spectral(m);
     torchsky::register_sphere_ranges(m);
     torchsky::register_drizzle(m);
+    torchsky::register_resample(m);
     torchsky::register_wcs_tpv(m);
 }

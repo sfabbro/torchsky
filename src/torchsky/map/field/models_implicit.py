@@ -21,12 +21,13 @@ from ._core_helpers import (
     _reset_xavier_mlp,
     _sample_feature_volume,
 )
+from .losses import _nonzero
 from .networks import linear_at, linear_layers
 from .types import (
     FieldDomain,
 )
 from ...device import require_float64, _to
-from ...wcs import WCS
+from ...wcs.core import _sky_wcs
 
 
 if TYPE_CHECKING:
@@ -137,7 +138,7 @@ class ExplicitSpectralGridField(_BaseFieldModel):
             raise ValueError(
                 "ExplicitSpectralGridField initialization requires local_tangent"
             )
-        target_wcs = WCS(product.header)
+        target_wcs = _sky_wcs(product.header)
         ra_grid, dec_grid, wavelengths = self._grid_world_coords()
         px, py = target_wcs.world_to_pixel(ra_grid, dec_grid)
         target_width = max(int(product.header["NAXIS1"]) - 1, 1)
@@ -243,7 +244,7 @@ class ExplicitSpectralGridField(_BaseFieldModel):
         weights: Tensor,
     ) -> Tensor:
         norm_weights = weights.to(dtype=self.grid.dtype)
-        norm_weights = norm_weights / torch.clamp(norm_weights.sum(), min=1.0e-8)
+        norm_weights = norm_weights / _nonzero(norm_weights.sum())
         rendered = [
             self.forward(
                 ra_deg,
@@ -485,7 +486,7 @@ class GaussianBasisField(_BaseFieldModel):
         indices = torch.arange(count, device=device, dtype=dtype)
         px = (indices.remainder(columns) + 0.5) * width / columns - 0.5
         py = (indices.div(columns, rounding_mode="floor") + 0.5) * height / rows - 0.5
-        wcs = WCS(product.header)
+        wcs = _sky_wcs(product.header)
         ra, dec = wcs.pixel_to_world(px.to(torch.float64), py.to(torch.float64))
         coords = self._encoded_coords(ra, dec, self.domain.wavelength_center).to(dtype)
         self.centers.copy_(coords[:, :2])
@@ -820,7 +821,7 @@ class SpectralBasisField(_BaseFieldModel):
         ).view(-1, *([1] * bias.ndim))
         per_wavelength = torch.exp(log_amp) * F.softplus(out) + 1.0e-4
         norm_weights = _to(weights, device=coeff.device, dtype=per_wavelength.dtype)
-        norm_weights = norm_weights / torch.clamp(norm_weights.sum(), min=1.0e-8)
+        norm_weights = norm_weights / _nonzero(norm_weights.sum())
         return torch.sum(
             per_wavelength * norm_weights.view(-1, *([1] * bias.ndim)),
             dim=0,
@@ -883,7 +884,7 @@ class BandpassConditionedField(_BaseFieldModel):
             - float(self.domain.wavelength_center)
         ) / float(self.domain.wavelength_scale)
         weights = _to(weights, device=lam.device, dtype=self.output.weight.dtype)
-        weights = weights / torch.clamp(weights.sum(), min=1.0e-8)
+        weights = weights / _nonzero(weights.sum())
         mean = torch.sum(weights * lam)
         centered = lam - mean
         # Element-wise multiplication is faster than torch.square or **2

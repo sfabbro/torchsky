@@ -241,6 +241,12 @@ class AdaptiveAxisFeatures(nn.Module):
                 f"evidence initializer needs at least {design_columns + 1} valid samples"
             )
         weight_tensor = weight_tensor / weight_tensor.mean()
+        # Only ratios of residual sums are used, so the units of the evidence are
+        # free; without this the squares can underflow in single precision.
+        peak = evidence_tensor.abs().amax()
+        evidence_tensor = evidence_tensor / torch.where(
+            peak > 0, peak, torch.ones_like(peak)
+        )
 
         def fit(log_shift: Tensor, keep: Tensor | None = None) -> tuple[Tensor, Tensor]:
             log_lengths = _to(self.base_log_lengths, device=device, dtype=work_dtype)

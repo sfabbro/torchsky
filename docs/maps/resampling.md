@@ -81,8 +81,18 @@ the package tests check adjoints, gradients, and flux conservation.
 `drizzle_turbo` and `splat_box` fall back to the exact polygon overlap when a
 pixel pair is rotated or sheared. At the grid edge `drizzle_point` keeps drops
 whose centre falls in the outer half-pixel rim (target coordinates in
-\([-0.5, n - 0.5]\)), where STScI `drizzle` keeps only \([0, n - 1]\), so no
-drop that overlaps the grid is lost.
+\([-0.5, n - 0.5)\)), where STScI `drizzle` keeps only \([0, n - 1]\), so no
+drop with its centre on the grid is lost, and adjacent tiles share none.
+
+The smooth drops have the size of `pixfrac` *source* pixels, as in STScI
+`drizzle`: it is the FWHM of `drizzle_gaussian` and the scale of the Lanczos
+windows, which is at least one target pixel. Only the positive lobe of a Lanczos
+window counts, and the shares of a source pixel sum to one, so none is lost
+however small the drop.
+
+`nearest`, `drizzle_point` and `splat_point` round a position half-way between
+two pixels up. Images offset by exactly half a pixel therefore use every pixel
+once.
 
 ## Surface Brightness or Flux
 

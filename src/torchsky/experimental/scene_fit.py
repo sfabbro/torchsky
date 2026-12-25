@@ -66,6 +66,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from ..device import _scatter_reduce_int, _to
+from ..wcs.core import _sky_wcs
 from .render import Renderer, TiledRenderer
 
 __all__ = [
@@ -196,11 +197,13 @@ class WCSProjection:
         v = v / torch.linalg.vector_norm(v, dim=-1, keepdim=True)
         ra = torch.remainder(torch.rad2deg(torch.atan2(v[:, 1], v[:, 0])), 360.0)
         dec = torch.rad2deg(torch.asin(v[:, 2].clamp(-1.0, 1.0)))
-        pix = self.wcs.world_to_pixel_differentiable(torch.stack([ra, dec], dim=-1))
+        world = torch.stack([ra, dec], dim=-1)
+        pix = _sky_wcs(self.wcs).world_to_pixel_differentiable(world)
         return _like(pix, offsets)
 
     def to_sky(self, pixels: Tensor) -> Tensor:
-        world = _like(self.wcs.pixel_to_world_differentiable(pixels), pixels)
+        wcs = _sky_wcs(self.wcs)
+        world = _like(wcs.pixel_to_world_differentiable(pixels), pixels)
         ra, dec = torch.deg2rad(world[:, 0]), torch.deg2rad(world[:, 1])
         v = torch.stack(
             [

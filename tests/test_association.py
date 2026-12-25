@@ -842,6 +842,18 @@ def test_pair_colour_term_resolves_blends() -> None:
     assert purity(colour) > 0.9
 
 
+@pytest.mark.parametrize("unit", [1e-20, 1.0, 1e18])
+def test_histogram_ratio_from_values_bins_in_any_unit(unit: float) -> None:
+    flux = torch.linspace(1.0, 3.0, 100, dtype=torch.float64)
+    ratio = HistogramRatio.from_values(unit * flux, bins=10)
+    counts = torch.histogram(unit * flux, ratio.edges[0]).hist
+    assert counts.sum() == 100 and counts.min() >= 9
+    # A feature that takes one value has one occupied bin.
+    constant = torch.full((5,), unit, dtype=torch.float64)
+    edges = HistogramRatio.from_values(constant).edges[0]
+    assert torch.histogram(constant, edges).hist[0] == 5
+
+
 def test_histogram_ratio_from_values_bins_every_finite_value() -> None:
     g = _gen(12)
     right = torch.cat(

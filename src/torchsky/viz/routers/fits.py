@@ -83,7 +83,7 @@ def _fits_info_sync(request: Request, path: str, hdu: int) -> JSONResponse:
     """Return FITS image metadata: shape, BITPIX, WCS summary, HDU list."""
     from torchfits import open as open_fits
     from torchfits import read_header, read_shape
-    from ...wcs import WCS
+    from ...wcs.core import _sky_wcs
 
     root: Path = request.app.state.root_dir
     abs_path = str(_resolve_path(root, path))
@@ -117,7 +117,7 @@ def _fits_info_sync(request: Request, path: str, hdu: int) -> JSONResponse:
 
     wcs_info = {}
     try:
-        wcs = WCS(dict(header))
+        wcs = _sky_wcs(dict(header))
         wcs_info = {
             "ctype1": wcs.wcs_params.get("CTYPE1", ""),
             "ctype2": wcs.wcs_params.get("CTYPE2", ""),

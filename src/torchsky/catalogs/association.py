@@ -247,12 +247,16 @@ class HistogramRatio:
             if left_values is not None:
                 low, high = low - x.max(), high - x.min()
             count = bins or min(50, math.isqrt(min(int(r.numel()), int(x.numel()))))
-            width = torch.clamp(
-                (high - low) / count, min=1e-9 * max(1.0, float(high.abs()))
-            )
+            width = (high - low) / count
+            # Equal values share the first bin, whatever the width; it must only
+            # be wide enough to tell the edges apart.
+            size = torch.maximum(low.abs(), high.abs())
+            narrow = torch.where(size > 0, 1e-9 * size, 1.0)
+            width = torch.where(width > 1e-12 * size, width, narrow)
             # The last edge is open: the highest value lies just below it.
             edge = low + width * torch.arange(count + 1, dtype=_F64, device=low.device)
-            edge[-1] = torch.nextafter(torch.maximum(edge[-1], high), high + 1.0)
+            top = torch.maximum(edge[-1], high)
+            edge[-1] = torch.nextafter(top, torch.full_like(top, math.inf))
             edges.append(edge)
         return cls(
             right_values, edges, left_values=left_values, pseudocount=pseudocount

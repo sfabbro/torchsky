@@ -112,13 +112,13 @@ INLINE double mills(double a) {
 
 /* plus[k + 1] = j_k(y) and minus[k + 1] = j_k(−y), k = −1 .. order, at the n
  * points y, planes stride apart: j_{−1} = φ, j_0(y) = Φ(−y),
- * k j_k = j_{k−2} − y j_{k−1}. Beyond 37 widths φ is held at its value there
- * (1e-298). */
+ * k j_k = j_{k−2} − y j_{k−1}. Beyond 26 widths φ is held at its value there
+ * (1e-147), far from the subnormal numbers, on which a CPU is slow. */
 INLINE void tails(const double *restrict y, int n, int stride, int order,
                   double *restrict minus, double *restrict plus) {
     for (int i = 0; i < n; ++i) {
         double a = fabs(y[i]);
-        a = a < 37.0 ? a : 37.0;
+        a = a < 26.0 ? a : 26.0;
         double phi = exponential(-0.5 * a * a) * INV_SQRT_2PI;
         plus[i] = minus[i] = phi;
         minus[stride + i] = phi * mills(a);

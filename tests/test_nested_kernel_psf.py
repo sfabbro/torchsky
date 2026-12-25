@@ -502,6 +502,23 @@ def test_module_field_parameters_receive_gradients_and_adjoint_is_differentiable
         torch.testing.assert_close(g, ref, atol=1e-12, rtol=1e-10)
 
 
+@pytest.mark.parametrize("origin", [0.0, 0.5, 1.5, -2.5, 100.25])
+@pytest.mark.parametrize("shift", [1, 2, 3])
+def test_a_crop_renders_like_the_detector_for_any_pixel_centre(origin, shift):
+    psf = NestedKernelPSF(_wing_field, core_half_width=4, extent=16.0)
+    halo = psf.kernel_size // 2
+    size = 2 * halo + 20
+    x, y = _grid(size, size, x0=origin, y0=origin)
+    image = torch.zeros(size, size, dtype=F64)
+    image[halo + 4 : halo + 12, halo + 4 : halo + 12] = torch.rand(
+        8, 8, dtype=F64, generator=torch.Generator().manual_seed(3)
+    )
+    whole = psf(image, spatial_x=x, spatial_y=y, wavelength=0.0)
+    crop = (slice(shift, None), slice(shift, None))
+    part = psf(image[crop], spatial_x=x[crop], spatial_y=y[crop], wavelength=0.0)
+    torch.testing.assert_close(part, whole[crop], atol=1e-14, rtol=0)
+
+
 def test_float32_matches_float64_and_keeps_dtype():
     x64, y64 = _grid(48, 48)
     image = torch.rand(48, 48, dtype=F64, generator=torch.Generator().manual_seed(6))

@@ -35,6 +35,8 @@ geometry kernels remain torchsky-native.
 
 import math
 import os
+from collections.abc import Sequence
+from typing import Any
 
 import torch
 from torch import Tensor
@@ -42,6 +44,12 @@ from torch import Tensor
 from . import healpix as _healpix
 from .core import fit_monopole_dipole as _fit_monopole_dipole
 from .geom import query_ellipse as _query_ellipse
+from .spectral import (
+    _alm_ell_array,
+    _alm_m_array,
+    _gal_cut_keep_mask,
+    _infer_lmax_mmax_from_nalm,
+)
 from .spectral import alm_index as _alm_index
 from .spectral import alm_size as _alm_size
 from .spectral import alm2map as _alm2map
@@ -62,31 +70,86 @@ from .spectral import smoothalm as _smoothalm
 from .spectral import smoothmap as _smoothmap
 from .spectral import synalm as _synalm
 from .spectral import synfast as _synfast
-from ..device import _as_tensor
+from ..device import _as_tensor, _to
+
+
+def _axis_rotation(axis: int, angle: float) -> Tensor:
+    """The matrix of a turn by ``angle`` radians about the axis x, y or z."""
+    turn = torch.eye(3, dtype=torch.float64)
+    a, b = (axis + 1) % 3, (axis + 2) % 3
+    turn[a, a] = turn[b, b] = math.cos(angle)
+    turn[b, a] = math.sin(angle)
+    turn[a, b] = -turn[b, a]
+    return turn
+
+
+def _from_equatorial(coord: str) -> Tensor:
+    """The matrix from equatorial J2000 directions to those of a system of healpy."""
+    from ..wcs import frames
+
+    letter = coord[:1].upper()
+    if letter == "C":
+        return torch.eye(3, dtype=torch.float64)
+    if letter == "G":
+        return frames._ICRS_TO_GAL.cpu() @ frames._ICRS_TO_FK5_J2000.cpu()
+    if letter == "E":
+        return frames._ICRS_TO_ECLIPTIC_J2000.cpu()
+    raise ValueError("coord must name G (Galactic), E (ecliptic) or C (equatorial)")
 
 
 class Rotator:
-    """Thin healpy-shaped rotator for zyz Euler angles ``(psi, theta, phi)``."""
+    """A rotation of the sky with the conventions of healpy.
+
+    ``rot`` holds up to three angles, ``(longitude, latitude, psi)``. The direction at this
+    longitude and latitude goes to the origin of both, and ``psi`` turns the sky about it.
+    ``eulertype`` names the axes of the three turns, as in healpy. ``coord`` holds two of
+    the letters ``G`` (Galactic), ``E`` (ecliptic) and ``C`` (equatorial), such as
+    ``"GC"``, for a change of system that comes before ``rot``. ``inv`` inverts the whole.
+
+    ``mat`` is the matrix that takes a unit vector to its new place.
+    """
 
     def __init__(
         self,
-        rot: tuple[float, float, float] | list[float] | None = None,
-        *,
+        rot: float | Sequence[float] | None = None,
+        coord: str | Sequence[str] | None = None,
+        inv: bool = False,
         deg: bool = True,
+        eulertype: str = "ZYX",
     ) -> None:
-        if rot is None:
-            psi = theta = phi = 0.0
-        else:
-            if len(rot) != 3:
-                raise ValueError("rot must be (psi, theta, phi)")
-            psi, theta, phi = (float(rot[0]), float(rot[1]), float(rot[2]))
-            if deg:
-                psi = math.radians(psi)
-                theta = math.radians(theta)
-                phi = math.radians(phi)
-        self.psi = psi
-        self.theta = theta
-        self.phi = phi
+        angles = [] if rot is None else [rot] if isinstance(rot, int | float) else rot
+        angles = [math.radians(a) if deg else float(a) for a in angles]
+        if len(angles) > 3:
+            raise ValueError("rot must hold at most three angles")
+        if eulertype not in ("ZYX", "X", "Y"):
+            raise ValueError("eulertype must be 'ZYX', 'X' or 'Y'")
+        first, second, third = angles + [0.0] * (3 - len(angles))
+        turns = (
+            _axis_rotation(2, first)
+            @ _axis_rotation(0 if eulertype == "X" else 1, -second)
+            @ _axis_rotation(0 if eulertype == "ZYX" else 2, third)
+        )
+        self.mat = turns.T
+        if coord is not None:
+            if len(coord) not in (1, 2):
+                raise ValueError("coord must name one or two systems")
+            old, new = _from_equatorial(coord[0]), _from_equatorial(coord[-1])
+            self.mat = self.mat @ new @ old.T
+        if inv:
+            self.mat = self.mat.T
+
+    def get_inverse(self) -> "Rotator":
+        inverse = Rotator()
+        inverse.mat = self.mat.T
+        return inverse
+
+    def __call__(
+        self, theta: Tensor | float, phi: Tensor | float, lonlat: bool = False
+    ) -> tuple[Tensor, Tensor]:
+        """The new place of ``(theta, phi)``, or with ``lonlat`` of ``(lon, lat)``."""
+        vector = ang2vec(theta, phi, lonlat=lonlat)
+        matrix = _to(self.mat, device=vector.device, dtype=vector.dtype)
+        return vec2ang(vector @ matrix.T, lonlat=lonlat)
 
     def rotate_alm(
         self,
@@ -95,44 +158,76 @@ class Rotator:
         lmax: int | None = None,
         mmax: int | None = None,
     ) -> Tensor:
-        return _rotate_alm(alm, self.psi, self.theta, self.phi, lmax=lmax, mmax=mmax)
+        """Rotate the coefficients of one map or of T, E and B."""
+        # The matrix as a turn about z, one about y and another about z.
+        phi = math.atan2(float(self.mat[1, 2]), float(self.mat[0, 2]))
+        rest = _axis_rotation(2, -phi) @ self.mat
+        theta = math.atan2(float(rest[0, 2]), float(rest[2, 2]))
+        psi = math.atan2(float(rest[1, 0]), float(rest[1, 1]))
+        return _rotate_alm(alm, psi, theta, phi, lmax=lmax, mmax=mmax)
 
     def rotate_map_alms(
         self,
         m: Tensor,
         *,
+        use_pixel_weights: bool = False,
         lmax: int | None = None,
         mmax: int | None = None,
+        datapath: str | os.PathLike[str] | None = None,
         nest: bool = False,
     ) -> Tensor:
-        map_t = torch.as_tensor(m)
-        nside = _healpix.get_nside(map_t)
-        alm = _map2alm(map_t, nside=nside, lmax=lmax, mmax=mmax, nest=nest)
-        alm_r = self.rotate_alm(alm, lmax=lmax, mmax=mmax)
-        return _alm2map(alm_r, nside, lmax=lmax, mmax=mmax, nest=nest)
+        """Rotate a map, or I, Q and U, through its coefficients up to ``lmax``."""
+        nside = _healpix.get_nside(torch.as_tensor(m))
+        alm = map2alm(
+            m,
+            lmax=lmax,
+            mmax=mmax,
+            nest=nest,
+            use_pixel_weights=use_pixel_weights,
+            datapath=datapath,
+        )
+        alm = self.rotate_alm(alm, lmax=lmax, mmax=mmax)
+        return alm2map(alm, nside, lmax=lmax, mmax=mmax, nest=nest)
 
 
 class Alm:
-    """healpy-shaped helpers for packed ``(ell, m)`` coefficient indices."""
+    """The packing of the coefficients ``(l, m)``, with the functions of healpy.
+
+    Whole numbers give whole numbers, and tensors give tensors.
+    """
 
     @staticmethod
-    def getidx(lmax: int, ell: int, m: int, mmax: int | None = None) -> int:
-        """Return the packed index of the ``(l, m)`` coefficient."""
-        return _alm_index(ell, m, lmax, mmax)
+    def getsize(lmax: int, mmax: int | None = None) -> int:
+        """Return the number of coefficients."""
+        return _alm_size(lmax, mmax)
 
     @staticmethod
-    def getlm(i: int, lmax: int) -> tuple[int, int]:
-        """Return ``(l, m)`` for a packed coefficient index."""
-        index = int(i)
-        ll = int(lmax)
-        if index < 0 or index >= _alm_size(ll):
+    def getlmax(s: int, mmax: int | None = None) -> int:
+        """Return the ``lmax`` of ``s`` coefficients, or -1 if there is none."""
+        try:
+            return _infer_lmax_mmax_from_nalm(int(s), None, mmax)[0]
+        except ValueError:
+            return -1
+
+    @staticmethod
+    def getidx(lmax: int, l: Any, m: Any, mmax: int | None = None) -> Any:  # noqa: E741
+        """Return the index of the coefficient ``(l, m)``."""
+        if isinstance(l, Tensor) or isinstance(m, Tensor):
+            return m * (2 * lmax + 1 - m) // 2 + l
+        return _alm_index(l, m, lmax, mmax)
+
+    @staticmethod
+    def getlm(lmax: int, i: Any = None) -> tuple[Any, Any]:
+        """Return ``(l, m)`` of the index ``i``, or of all coefficients."""
+        ell, m = _alm_ell_array(lmax, lmax), _alm_m_array(lmax, lmax)
+        if i is None:
+            return ell.clone(), m.clone()
+        if isinstance(i, Tensor):
+            place = i.to(ell.device)
+            return _to(ell[place], i.device), _to(m[place], i.device)
+        if not 0 <= int(i) < len(ell):
             raise ValueError("alm index outside lmax bounds")
-        for m in range(ll + 1):
-            start = _alm_index(m, m, ll)
-            stop = start + ll - m + 1
-            if index < stop:
-                return m + index - start, m
-        raise AssertionError("validated alm index was not decoded")
+        return int(ell[int(i)]), int(m[int(i)])
 
 
 def ang2pix(
@@ -391,9 +486,7 @@ def fit_monopole(
     nside = _healpix.npix2nside(int(vals.numel()))
     valid = torch.isfinite(vals) & (vals != bad)
     if gal_cut > 0.0:
-        pix = torch.arange(vals.numel(), dtype=torch.int64, device=vals.device)
-        _, lat = _healpix.pix2ang(nside, pix, nest=nest, lonlat=True)
-        valid = valid & (torch.abs(lat) >= float(gal_cut))
+        valid &= _gal_cut_keep_mask(nside, gal_cut, nest=nest, device=vals.device)
     if int(valid.sum().item()) == 0:
         raise ValueError("no valid pixels left after masking")
     return vals[valid].to(torch.float64).mean()
@@ -442,9 +535,7 @@ def fit_dipole(
         nside = _healpix.npix2nside(int(vals.numel()))
     valid = torch.isfinite(vals) & (vals != bad)
     if gal_cut > 0.0:
-        pix = torch.arange(vals.numel(), dtype=torch.int64, device=vals.device)
-        _, lat = _healpix.pix2ang(nside, pix, nest=nest, lonlat=True)
-        valid = valid & (torch.abs(lat) >= float(gal_cut))
+        valid &= _gal_cut_keep_mask(nside, gal_cut, nest=nest, device=vals.device)
     if valid_mask is not None:
         mask_t = _as_tensor(valid_mask, dtype=torch.bool, device=vals.device)
         if mask_t.shape != vals.shape:
@@ -489,6 +580,15 @@ def remove_dipole(
     return out
 
 
+def _is_polarized(rows: Tensor, pol: bool) -> bool:
+    """Whether healpy would take ``rows`` as (T, Q, U) or (T, E, B)."""
+    if not pol or rows.ndim < 2:
+        return False
+    if rows.shape[0] not in (1, 3):
+        raise ValueError("pol=True needs one or three rows; use pol=False for others")
+    return rows.shape[0] == 3
+
+
 def map2alm(
     map_values: Tensor,
     *,
@@ -496,13 +596,15 @@ def map2alm(
     lmax: int | None = None,
     mmax: int | None = None,
     nest: bool = False,
-    iter: int = 0,
-    pol: bool = False,
+    iter: int = 3,
+    pol: bool = True,
     use_weights: bool = False,
     use_pixel_weights: bool = False,
     gal_cut: float = 0.0,
     datapath: str | os.PathLike[str] | None = None,
 ) -> Tensor:
+    """Analyze as ``healpy.map2alm`` does, with three iterations unless told otherwise."""
+    map_values = torch.as_tensor(map_values)
     return _map2alm(
         map_values,
         nside=nside,
@@ -510,7 +612,7 @@ def map2alm(
         mmax=mmax,
         nest=nest,
         iter=iter,
-        pol=pol,
+        pol=_is_polarized(map_values, pol),
         use_weights=use_weights,
         use_pixel_weights=use_pixel_weights,
         gal_cut=gal_cut,
@@ -588,16 +690,22 @@ def alm2map(
     lmax: int | None = None,
     mmax: int | None = None,
     nest: bool = False,
-    pol: bool = False,
+    pol: bool = True,
     pixwin: bool = False,
+    fwhm: float = 0.0,
+    sigma: float | None = None,
 ) -> Tensor:
+    if fwhm or sigma is not None:
+        alm_values = smoothalm(
+            alm_values, lmax=lmax, mmax=mmax, fwhm=fwhm, sigma=sigma, pol=pol
+        )
     return _alm2map(
         alm_values,
         nside=nside,
         lmax=lmax,
         mmax=mmax,
         nest=nest,
-        pol=pol,
+        pol=_is_polarized(torch.as_tensor(alm_values), pol),
         pixwin=pixwin,
     )
 
@@ -611,7 +719,7 @@ def anafast(
     mmax: int | None = None,
     nest: bool = False,
     nspec: int | None = None,
-    iter: int = 0,
+    iter: int = 3,
     alm: bool = False,
     pol: bool = True,
     use_weights: bool = False,
@@ -707,10 +815,24 @@ def smoothalm(
     mmax: int | None = None,
     fwhm_rad: float | None = None,
     beam: Tensor | None = None,
-    pol: bool = False,
+    pol: bool = True,
+    fwhm: float = 0.0,
+    sigma: float | None = None,
+    beam_window: Tensor | None = None,
 ) -> Tensor:
+    """Smooth with a Gaussian (``fwhm`` or ``sigma``, radians) or with ``beam_window``.
+
+    ``fwhm_rad`` and ``beam`` are the names of the native function.
+    """
+    if sigma is not None:
+        fwhm = float(sigma) * math.sqrt(8.0 * math.log(2.0))
     return _smoothalm(
-        alm_values, lmax=lmax, mmax=mmax, fwhm_rad=fwhm_rad, beam=beam, pol=pol
+        alm_values,
+        lmax=lmax,
+        mmax=mmax,
+        fwhm_rad=fwhm if fwhm_rad is None else fwhm_rad,
+        beam=beam if beam_window is None else beam_window,
+        pol=_is_polarized(torch.as_tensor(alm_values), pol),
     )
 
 

@@ -13,16 +13,16 @@ from .._dtype import work_dtype as _preferred_real_dtype
 from . import healpix as _healpix
 from ._spectral_cache import SpectralCacheNamespace
 
+from ._modes import alm_from_modes, has_native_spin, modes_from_alm
 from ._spectral_autograd import (
-    SpinSHTInterpolate,
     _accumulate_add,
     _scalar_ring_integrate_recurrence_cpu,
     _scalar_ring_interpolate_recurrence_cpu,
+    _spin_ring_interpolate_recurrence_cpu,
 )
 from ._spectral_basis import (
     _ring_layout_for_nside,
     _ring_phi0_phase_for_nside,
-    _ring_spin_bases_for_nside,
     _ring_spin_basis_concat,
 )
 from ._spectral_config import (
@@ -371,28 +371,11 @@ def _ring_spin_interpolate_blocks(
         s_minus = _accumulate_add(s_minus, 0, m_idx, term_minus, scatter=False)
         return s_plus, s_minus
 
-    y_plus_blocks = _ring_spin_bases_for_nside(
-        int(nside), int(lmax), int(mmax), int(spin)
-    )
-    y_minus_blocks = _ring_spin_bases_for_nside(
-        int(nside), int(lmax), int(mmax), -int(spin)
-    )
-    nrings = int(y_plus_blocks[0].shape[1]) if y_plus_blocks else 0
-    device = coeff_plus.device
-    dtype = coeff_plus.dtype
-    s_plus = torch.zeros((int(mmax) + 1, nrings), dtype=dtype, device=device)
-    s_minus = torch.zeros_like(s_plus)
-    idx = 0
-    for m in range(int(mmax) + 1):
-        l_count = int(lmax) - m + 1
-        y_plus = _to(y_plus_blocks[m], device=device, dtype=dtype)
-        y_minus = _to(y_minus_blocks[m], device=device, dtype=dtype)
-        c_plus_m = coeff_plus[idx : idx + l_count]
-        c_minus_m = coeff_minus[idx : idx + l_count]
-        s_plus[m] = c_plus_m @ y_plus
-        s_minus[m] = c_minus_m @ y_minus
-        idx += l_count
-    return s_plus, s_minus
+    # The tables would not fit: sum the degrees one after another.
+    theta = _ring_layout_for_nside(int(nside))[2]
+    pair = torch.stack([coeff_plus, coeff_minus])
+    modes = modes_from_alm(pair, theta, int(lmax), int(mmax), int(spin))
+    return modes[0], modes[1]
 
 
 def _ring_spin_integrate_blocks(
@@ -450,26 +433,10 @@ def _ring_spin_integrate_blocks(
         c_minus = torch.sum(s_minus_exp * y_minus, dim=1) * pix_w
         return c_plus, c_minus
 
-    y_plus_blocks = _ring_spin_bases_for_nside(
-        int(nside), int(lmax), int(mmax), int(spin)
-    )
-    y_minus_blocks = _ring_spin_bases_for_nside(
-        int(nside), int(lmax), int(mmax), -int(spin)
-    )
-    device = s_plus.device
-    dtype = s_plus.dtype
-    nalm = _core_mod.alm_size(int(lmax), int(mmax))
-    c_plus = torch.empty((nalm,), dtype=dtype, device=device)
-    c_minus = torch.empty_like(c_plus)
-    idx = 0
-    for m in range(int(mmax) + 1):
-        l_count = int(lmax) - m + 1
-        y_plus = _to(y_plus_blocks[m], device=device, dtype=dtype)
-        y_minus = _to(y_minus_blocks[m], device=device, dtype=dtype)
-        c_plus[idx : idx + l_count] = (y_plus @ s_plus[m]) * pix_w
-        c_minus[idx : idx + l_count] = (y_minus @ s_minus[m]) * pix_w
-        idx += l_count
-    return c_plus, c_minus
+    theta = _ring_layout_for_nside(int(nside))[2]
+    pair = torch.stack([s_plus, s_minus]) * pix_w
+    alm = alm_from_modes(pair, theta, int(lmax), int(mmax), int(spin))
+    return alm[0], alm[1]
 
 
 def _spin_alm2map_ring_torch(
@@ -495,6 +462,7 @@ def _spin_alm2map_ring_torch(
         starts_cpu, lengths_cpu, theta_ring_cpu, _ = _ring_layout_for_nside(nside)
         fused_rec = (
             _HAS_HEALPIX_SPIN_ALM2MAP_RING_REC
+            and has_native_spin(int(lmax), int(spin))
             and coeff_plus.device.type == "cpu"
             and (not coeff_plus.requires_grad)
             and (not coeff_minus.requires_grad)
@@ -523,27 +491,14 @@ def _spin_alm2map_ring_torch(
                 cm_cpu,
                 _healpix.nside2npix(int(nside)),
             )
-        if coeff_plus.requires_grad or coeff_minus.requires_grad:
-            s_plus, s_minus = SpinSHTInterpolate.apply(
-                coeff_plus, coeff_minus, int(nside), int(lmax), int(mmax), int(spin)
-            )
-        else:
-            # Fast path: call C++ directly and avoid stack/detach overhead
-            _, _, theta_ring_cpu, _ = _ring_layout_for_nside(nside)
-            # We still need complex128 CPU tensors for the current C++ impl
-            cp_cpu = _to(coeff_plus, dtype=torch.complex128, device="cpu").contiguous()
-            cm_cpu = _to(coeff_minus, dtype=torch.complex128, device="cpu").contiguous()
-            alm_stack = torch.stack([cp_cpu, cm_cpu], dim=0)
-
-            s_modes_stacked = _native_ops.spectral_spin_interpolate_recurrence(
-                alm_stack,
-                theta_ring_cpu.contiguous(),
-                int(lmax),
-                int(mmax),
-                int(spin),
-            )
-            s_plus = s_modes_stacked[0].to(device=coeff_plus.device)
-            s_minus = s_modes_stacked[1].to(device=coeff_minus.device)
+        s_plus, s_minus = _spin_ring_interpolate_recurrence_cpu(
+            coeff_plus,
+            coeff_minus,
+            nside=int(nside),
+            lmax=int(lmax),
+            mmax=int(mmax),
+            spin=int(spin),
+        )
     else:
         s_plus, s_minus = _ring_spin_interpolate_blocks(
             coeff_plus,

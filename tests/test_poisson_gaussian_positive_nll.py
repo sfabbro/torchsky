@@ -242,7 +242,8 @@ def test_underflowing_modal_reference_conservatively_rejects_derivatives(dtype, 
         )
         assert torch.isfinite(torch.autograd.grad(loss, rate)[0])
         counts = np.arange(lo, hi + 1)
-        log_terms = counts * math.log(float(rate)) - float(rate) - gammaln(counts + 1)
+        level = float(rate.detach())
+        log_terms = counts * math.log(level) - level - gammaln(counts + 1)
         reference = -logsumexp(log_terms + norm.logpdf(value - counts))
         torch.testing.assert_close(
             loss.detach(),

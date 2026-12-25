@@ -15,8 +15,9 @@ import torch
 from torch import Tensor
 
 from ..spectral import SpectralAxis
-from ..wcs import WCS
-from .box_overlap import box_overlap_taps
+from ..wcs.core import WCS, _sky_wcs
+from ._noise_units import in_noise_units, restore_result
+from .box_overlap import box_overlap_taps, nearest_pixel
 from .calibration import (
     _apply_observation_calibration,
     _load_observation_weight_map,
@@ -105,6 +106,7 @@ def _same_slice_steps(
     return steps[0], steps[1]
 
 
+@in_noise_units(restore_result)
 def _coadd_ifu_3d_cube(
     observations: Sequence[Observation],
     target: CubeTarget | Target | Mapping[str, Any] | WCS | None,
@@ -157,10 +159,9 @@ def _coadd_ifu_3d_cube(
     s_axis = _validated_spectral_axis(
         spectral_axis, default_unit=spectral_unit, default_type=spectral_type
     )
-    wave_centers = _to(s_axis.values, device=map_device, dtype=torch.float32)
-    N_wave = int(wave_centers.numel())
+    N_wave = int(s_axis.values.numel())
 
-    target_wcs = WCS(header_dict).to(map_device)
+    target_wcs = _sky_wcs(header_dict).to(map_device)
     numer = torch.zeros((N_wave, H, W), dtype=torch.float32, device=map_device)
     denom = torch.zeros((N_wave, H, W), dtype=torch.float32, device=map_device)
     variance_numer = torch.zeros_like(denom)
@@ -215,13 +216,11 @@ def _coadd_ifu_3d_cube(
             """
             ifu_on_dev = ifu_obj.to(dev) if ifu_obj is not None else None
             if ifu_obj is None:
-                obs_wcs = (
-                    obs.wcs
-                    if isinstance(obs.wcs, WCS)
-                    else WCS(obs.wcs if isinstance(obs.wcs, dict) else hdr_obs)
+                obs_wcs = _sky_wcs(
+                    obs.wcs if isinstance(obs.wcs, (WCS, dict)) else hdr_obs
                 ).to(dev)
             tgt_wcs = target_wcs.to(dev)
-            centers = wave_centers.to(dev)
+            centers = _to(s_axis.values, device=dev, dtype=dtype)
 
             def detector_to_cube(
                 xd: Tensor, yd: Tensor, ix: Tensor, iy: Tensor
@@ -260,8 +259,8 @@ def _coadd_ifu_3d_cube(
                         reference_mjd=float(obs.reference_mjd),
                     )
                 xt_, yt_ = tgt_wcs.world_to_pixel(ra_d, dec_d)
-                zt_ = _spectral_fractional_index(centers, lam_d.to(torch.float32))
-                return xt_.to(dtype), yt_.to(dtype), zt_.to(dtype)
+                zt_ = _spectral_fractional_index(centers, lam_d.to(dtype))
+                return xt_.to(dtype), yt_.to(dtype), zt_
 
             return detector_to_cube
 
@@ -323,9 +322,9 @@ def _coadd_ifu_3d_cube(
         obs_hit_mask = torch.zeros_like(flat_denom, dtype=torch.bool)
 
         if spectral_kernel == "nearest":
-            ix = torch.round(xt).to(torch.int64)
-            iy = torch.round(yt).to(torch.int64)
-            iz = torch.round(zt).to(torch.int64)
+            ix = nearest_pixel(xt).to(torch.int64)
+            iy = nearest_pixel(yt).to(torch.int64)
+            iz = nearest_pixel(zt).to(torch.int64)
             in_b = (
                 (ix >= 0) & (ix < W) & (iy >= 0) & (iy < H) & (iz >= 0) & (iz < N_wave)
             )
@@ -338,9 +337,9 @@ def _coadd_ifu_3d_cube(
                 obs_hit_mask[idx] = True
         elif spectral_kernel == "emsm":
             sigma = max(float(emsm_scale), 1e-3)
-            xc = torch.round(xt).to(torch.int64)
-            yc = torch.round(yt).to(torch.int64)
-            zc = torch.round(zt).to(torch.int64)
+            xc = nearest_pixel(xt).to(torch.int64)
+            yc = nearest_pixel(yt).to(torch.int64)
+            zc = nearest_pixel(zt).to(torch.int64)
             # Compute normalized 3x3x3 Shepard exponential weights
             w_neighbors: list[tuple[int, int, int, Tensor]] = []
             w_norm = torch.zeros_like(xt)
@@ -439,21 +438,16 @@ def _coadd_ifu_3d_cube(
         band_obs_counts.add_(obs_hit_3d.any(dim=(-2, -1)).cpu().to(torch.int64))
 
     nz = denom > 0.0
-    data = torch.where(nz, numer / denom.clamp_min(1e-12), torch.zeros_like(numer))
+    data = torch.where(nz, numer / torch.where(nz, denom, 1.0), 0.0)
     inverse_variance = None
     correlation_factor = None
     if inverse_variance_available:
         has_variance = variance_numer > 0.0
-        inverse_variance = torch.where(
-            has_variance,
-            torch.square(denom) / variance_numer.clamp_min(1e-12),
-            torch.zeros_like(denom),
-        )
         correlation_factor = torch.where(
-            has_variance,
-            denom / variance_numer.clamp_min(1e-12),
-            torch.zeros_like(denom),
+            has_variance, denom / torch.where(has_variance, variance_numer, 1.0), 0.0
         )
+        # As a product of ratios: the square of an inverse variance can overflow.
+        inverse_variance = denom * correlation_factor
     centers_cpu = s_axis.values.to(dtype=torch.float64).cpu()
     if spectral_bin_edges is not None:
         edges_t = _validated_spectral_bin_edges(
@@ -479,7 +473,7 @@ def _coadd_ifu_3d_cube(
         data=data,
         weight=denom,
         header=header_dict,
-        spatial_wcs=WCS(header_dict),
+        spatial_wcs=_sky_wcs(header_dict),
         inverse_variance=inverse_variance,
         correlation_factor=correlation_factor,
         overlap_count=overlap,

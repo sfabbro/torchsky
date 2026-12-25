@@ -142,7 +142,7 @@ def test_float64_entry_points_raise_on_mps() -> None:
     aff = dict(a00=1.0, a01=0.0, a10=0.0, a11=1.0, bx=0.0, by=0.0)
     proj = dict(
         value_semantics="surface_brightness",
-        pixel_area_sr_map_fn=None,
+        pixel_area_map_fn=None,
         chunk_pixels=16,
     )
     calls = [

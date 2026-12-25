@@ -13,7 +13,7 @@ import torch
 from torch import Tensor
 
 from ..sphere import healpix as hp
-from ..wcs import WCS
+from ..wcs.core import _sky_wcs
 from ..device import _to
 
 
@@ -62,7 +62,7 @@ def sample_healpix_map_on_image_header(
         raise ValueError("target header must have positive NAXIS1/NAXIS2")
 
     work_dtype = torch.float32 if dev.type == "mps" else torch.float64
-    wcs = WCS(dict(target_header)).to(dev)
+    wcs = _sky_wcs(dict(target_header)).to(dev)
     result = torch.empty(h, w, dtype=m.dtype, device=dev)
     chunk_size = 128
     m_work = _to(m, dtype=work_dtype, device=dev)
@@ -117,7 +117,7 @@ def accumulate_image_on_healpix_map_adjoint(
     dev = device if device is not None else img.device
     npix = hp.nside2npix(int(nside))
     work_dtype = torch.float32 if dev.type == "mps" else torch.float64
-    wcs = WCS(dict(source_header)).to(dev)
+    wcs = _sky_wcs(dict(source_header)).to(dev)
     out = torch.zeros(npix, dtype=work_dtype, device=dev)
     img_work = _to(img, dtype=work_dtype, device=dev)
     chunk_size = 128
