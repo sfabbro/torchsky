@@ -128,6 +128,54 @@ def flux_prior(
     return FluxPrior(free, ie["delta"]), info
 
 
+PRIOR_KINDS = ("interp", "frozen", "learned")
+
+
+def make_prior(
+    kind: str,
+    scene: Scene,
+    out: Path,
+    *,
+    delta: float,
+    templates: str = "",
+    device: str = "cpu",
+):
+    """The flux prior of `kind`: "interp", the scene's photometry interpolated in ln(lambda) (flat past the end
+    bands; `catalog_scene.FluxPrior` with interpolation error `delta`), or a template prior
+    (`template_prior.TemplatePrior`) from the hand templates ("frozen") or from the "learned" densities of a
+    run's templates.npz (`templates`, default `out`/templates.npz). A template prior is fitted once and kept
+    in `out`/prior_<kind>.npz, which later stages and workers load."""
+    free = scene.free_fluxes()
+    if kind == "interp":
+        return FluxPrior(free, delta)
+    if kind not in PRIOR_KINDS:
+        raise SystemExit(f"unknown prior {kind!r}; one of {PRIOR_KINDS}")
+    import template_prior as tp
+    from smacs_templates import make_smacs_four_latent_spectral_model
+
+    cache = out / f"prior_{kind}.npz"
+    if cache.exists():
+        return tp.TemplatePrior.load(cache, free, is_star=scene.is_star, device=device)
+    hand = make_smacs_four_latent_spectral_model(dtype=torch.float64, device=device)
+    if kind == "frozen":
+        model = hand
+    else:
+        path = Path(templates) if templates else out / "templates.npz"
+        with np.load(path, allow_pickle=False) as z:
+            if "learned" not in z.files:
+                raise SystemExit(f"{path}: no learned densities")
+            model = tp.density_model(z["u"], z["learned"], hand)
+    t0 = time.perf_counter()
+    prior = tp.TemplatePrior(
+        free, is_star=scene.is_star, model=model, device=device, log=log
+    )
+    prior.save(cache)
+    log(
+        f"template prior {kind}: fitted {scene.n} sources in {time.perf_counter() - t0:.0f} s -> {cache}"
+    )
+    return prior
+
+
 def kept_by_snr(
     scene: Scene,
     prior: FluxPrior,
@@ -163,8 +211,10 @@ def run_select(a: argparse.Namespace) -> None:
     log(
         f"{len(frames)} frames ({n_train} training, {int(held.sum())} held out); n_eff {n_eff:.1f}"
     )
-    prior, ie = flux_prior(scene)
+    interp, ie = flux_prior(scene)
     log(f"flux prior: interpolation error {ie}")
+    prior = (interp if a.prior == "interp" else
+             make_prior(a.prior, scene, out, delta=ie["delta"], templates=a.prior_templates, device=a.device))  # fmt: skip
     fr0 = load_frame(frames[0], scene.ra0, scene.dec0)
     _, J = fr0.wcs.sky_to_pixel_and_jacobian(np.zeros((1, 2)))
     fac = float(abs(np.linalg.det(J[0])))
@@ -204,6 +254,7 @@ def run_select(a: argparse.Namespace) -> None:
         snr_min=a.snr_min,
         frames=np.array(frames),
         heldout=held,
+        prior=a.prior,
     )
     (out / "select.json").write_text(json.dumps({
         "n_frames": len(frames), "n_train": n_train, "n_eff": n_eff, "kept": int(kept.size),
@@ -218,13 +269,18 @@ def _selection(out: Path) -> dict[str, Any]:
         return {k: z[k] for k in z.files}
 
 
+def _sel_prior(sel: dict[str, Any]) -> str:
+    """The prior the selection was made with (selections before priors were named used "interp")."""
+    return str(sel["prior"]) if "prior" in sel else "interp"
+
+
 # ====================================================================================== units
 def run_units(a: argparse.Namespace) -> None:
     out = Path(a.out)
     sel = _selection(out)
     scene = Scene.load(a.scene)
-    free = scene.free_fluxes()
-    prior = FluxPrior(free, float(sel["delta"]))
+    prior = make_prior(_sel_prior(sel), scene, out, delta=float(sel["delta"]),
+                       templates=a.prior_templates, device=a.device)  # fmt: skip
     kept = sel["kept"]
     frames = [str(f) for f in sel["frames"]]
     wi, wn = (int(v) for v in a.worker.split("/"))
@@ -414,6 +470,14 @@ def calibration_check(
     error by detector, by wavelength, and by class (`is_star`: Gaia stars, else galaxies) x wavelength and
     x predicted AB magnitude. A ratio far from 1 means the scene's fluxes, their interpolation, the frame
     calibration or the PSF disagree; a scatter above the fractional error is prior error (delta)."""
+    return calibration_summary(
+        owner_rows(files, scales, sample), prior, is_star=is_star, snr_min=snr_min
+    )
+
+
+def owner_rows(files, scales, sample: int = 200) -> dict[str, np.ndarray]:
+    """Each cell owner's free flux and error (`calibration_check`) on up to `sample` evenly spaced frames:
+    det, lam, src, f, sig."""
     pick = np.unique(
         np.round(np.linspace(0, len(files) - 1, min(sample, len(files)))).astype(int)
     )
@@ -442,11 +506,22 @@ def calibration_check(
                     math.sqrt(max(var, 0.0)),
                 )
             )
-    if not rows:
+    return {
+        "det": np.array([r[0] for r in rows], dtype=str),
+        "lam": np.array([r[1] for r in rows], np.float64),
+        "src": np.array([r[2] for r in rows], np.int64),
+        "f": np.array([r[3] for r in rows], np.float64),
+        "sig": np.array([r[4] for r in rows], np.float64),
+    }
+
+
+def calibration_summary(
+    rows: dict[str, np.ndarray], prior, *, is_star=None, snr_min: float = 20.0
+) -> dict[str, Any]:
+    """`calibration_check`'s summary of the owner rows against one prior."""
+    if rows["f"].size == 0:
         return {"n": 0}
-    det = np.array([r[0] for r in rows])
-    lam, f, sig = (np.array([r[j] for r in rows], np.float64) for j in (1, 3, 4))
-    src = np.array([r[2] for r in rows], np.int64)
+    det, lam, src, f, sig = (rows[k] for k in ("det", "lam", "src", "f", "sig"))
     mu, _ = prior(src, lam)
     ok = (sig > 0) & (mu > snr_min * sig)
     star = (
@@ -585,13 +660,36 @@ def run_calibrate(a: argparse.Namespace) -> None:
     held_of = dict(zip(frames, sel["heldout"].tolist()))
     tr_files = _unit_files(out, [f for f in frames if not held_of[f]])
     sc_tr, prior_sc = unit_scales(_unit_stats(tr_files))
-    cal = calibration_check(tr_files, sc_tr, FluxPrior(scene.free_fluxes(), float(sel["delta"])),
-                            is_star=scene.is_star, sample=a.cal_frames, snr_min=a.cal_snr)  # fmt: skip
+    rows = owner_rows(tr_files, sc_tr, a.cal_frames)
+    by_prior: dict[str, Any] = {}
+    for kind in a.priors:
+        p = make_prior(kind, scene, out, delta=float(sel["delta"]), templates=a.prior_templates,
+                       device=a.device)  # fmt: skip
+        by_prior[kind] = calibration_summary(
+            rows, p, is_star=scene.is_star, snr_min=a.cal_snr
+        )
+        if kind != "interp":
+            by_prior[kind]["template_delta"] = p.delta
+            by_prior[kind]["leave_one_band_out"] = p.loo
+    cal = dict(by_prior[a.priors[0]])
+    if len(a.priors) > 1:
+        cal["by_prior"] = by_prior
     cal["var_scale_prior"] = list(prior_sc)
     cal["scene_colours"] = scene_colours(scene)
     (out / a.cal_name).write_text(json.dumps(cal, indent=1))
-    for line in _cal_lines(cal):
-        log(line)
+    for kind, c in by_prior.items():
+        log(
+            f"--- prior {kind}"
+            + (
+                f" (template delta {c['template_delta']})"
+                if "template_delta" in c
+                else ""
+            )
+        )
+        for line in _cal_lines(
+            {**c, "scene_colours": cal["scene_colours"] if kind == a.priors[0] else {}}
+        ):
+            log(line)
     log(f"wrote {out / a.cal_name}")
 
 
@@ -624,8 +722,10 @@ def run_fit(a: argparse.Namespace) -> None:
         f"{scale_info['quantiles_10_50_90_99']}; held-out median "
         f"{float(np.median(np.concatenate(sc_ho))) if sc_ho else float('nan'):.3f}")  # fmt: skip
     log(f"cell chi2/dof medians by detector: {scale_info['median_s2_by_detector']}")
-    cal = calibration_check(tr_files, sc_tr, FluxPrior(scene.free_fluxes(), float(sel["delta"])),
-                            is_star=scene.is_star, sample=a.cal_frames, snr_min=a.cal_snr)  # fmt: skip
+    fit_prior = make_prior(_sel_prior(sel), scene, out, delta=float(sel["delta"]),
+                           templates=a.prior_templates, device="cpu")  # fmt: skip
+    cal = calibration_check(tr_files, sc_tr, fit_prior, is_star=scene.is_star, sample=a.cal_frames,
+                            snr_min=a.cal_snr)  # fmt: skip
     for line in _cal_lines(cal):
         log(line)
     ln_lam, d_ln = make_shared_ln_lambda_grid(lam_min_um=0.72, lam_max_um=11.5, n_grid=1024, dtype=f64,
@@ -814,6 +914,12 @@ def main(argv: list[str] | None = None) -> int:
         default="calibration.json",
         help="the calibrate stage's output file in --out",
     )
+    ap.add_argument("--prior", choices=PRIOR_KINDS, default="interp",
+                    help="select: the neighbours' flux prior (units and fit use the selection's)")  # fmt: skip
+    ap.add_argument("--priors", nargs="+", choices=PRIOR_KINDS, default=["interp"],
+                    help="calibrate: the priors to check (the first one's summary is the top level)")  # fmt: skip
+    ap.add_argument("--prior-templates", default="",
+                    help="templates.npz with the learned densities (default: --out/templates.npz)")  # fmt: skip
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args(argv)
     {
