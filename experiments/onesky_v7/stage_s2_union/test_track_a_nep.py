@@ -242,3 +242,14 @@ def test_select_units_fit_end_to_end(tmp_path, monkeypatch):
     assert (
         t["frozen"].shape == t["learned"].shape and t["frozen"].shape[-1] == t["u"].size
     )
+    # template priors (the hand templates and the learned densities fitted to each source's photometry)
+    # checked on the same cells beside the interpolation prior; a fitted prior is kept for later stages
+    T.main(["calibrate", *base, "--cal-snr", "20", "--cal-name", "cal_priors.json",
+            "--priors", "interp", "frozen", "learned"])  # fmt: skip
+    cp = json.loads((out / "cal_priors.json").read_text())
+    assert set(cp["by_prior"]) == {"interp", "frozen", "learned"}
+    assert cp["all"] == cj["all"]  # the first prior's summary is the top level
+    for kind in ("frozen", "learned"):
+        c = cp["by_prior"][kind]
+        assert c["all"]["n"] > 50 and abs(c["all"]["median_ratio"] - 1.0) < 0.1
+        assert "galaxy" in c["template_delta"] and (out / f"prior_{kind}.npz").exists()
