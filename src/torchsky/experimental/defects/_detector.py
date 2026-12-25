@@ -53,13 +53,32 @@ _WORTH = 0.01
 
 # Peaks between these heights, in units of the noise, tell the width of the stars. So many
 # of them are enough.
-_FAINTEST, _BRIGHTEST, _PEAKS = 15.0, 400.0, 4000
+_FAINTEST, _BRIGHTEST, _PEAKS = 20.0, 400.0, 4000
+# The widths of a star along the rows and along the columns differ by less than this factor,
+# as a logarithm, and the noise leaves its width uncertain by less than this share.
+_ROUND, _CERTAIN = 0.35, 0.25
+# One and a half widths from its peak a star has less than this share of the light of the
+# peak, in the median of four directions. With wings as wide as they get it has 0.05. Beside
+# the peak of a galaxy or of a nebula the light goes on.
+_ENDS = 0.12
+# How much the widths of the stars of one detector differ, and the widest that is looked for.
+_SPREAD, _WIDEST = 0.1, 18.0
+# The stars are the first group of peaks, from narrow to wide, that holds as many as this,
+# stands so many times above the gap before it, and is at least half as large as the largest
+# one. Hits have no gap before them: on 115 dark images, which hold nothing else, no group
+# passes, and none does with limits of 1.0 and 1.2.
+_GROUP, _GAP = 2.0, 2.0
+# Width that protects the stars where there are too few to measure it: that of a camera with
+# as many pixels as it needs.
+SAMPLED = 2.0
 
 
 def bounded(x: Tensor, limit: float) -> Tensor:
     """``x``, bent so that it never passes ``limit``, yet keeps its order: a very bright
     line still peaks on its centre."""
-    return x / (1 + (x / limit) ** 2).sqrt()
+    # In place, because an image is large.
+    root = (x / limit).square_().add_(1).sqrt_()
+    return torch.div(x, root, out=root)
 
 
 # ------------------------------------------------------------------ full wells
@@ -273,53 +292,73 @@ def _lone_rows(level: Tensor) -> Tensor:
 
 
 # ------------------------------------------------------------------ stars
-def star_width(residual: Tensor) -> float | None:
+def star_width(residual: Tensor, electrons: float = math.inf) -> float | None:
     """Full width at half maximum of the stars, in pixels.
 
     The curvature of the log of the light at a peak gives the width of a Gaussian wherever
-    its centre falls within a pixel. Stars agree on it and nothing else does, so the answer
-    is the median of the narrowest interval that holds a quarter of the round peaks. A star
-    with wings is 5 to 10 percent wider than the Gaussian that fits its core.
+    its centre falls within a pixel, and the noise gives the error of that width. Hits are
+    narrower than the stars and galaxies are wider, however many there are. So the answer is
+    the narrowest width on which peaks agree. A star with wings is 5 to 10 percent wider than
+    the Gaussian that fits its core.
 
     Args:
-        residual: ``(H, W)`` data minus sky, in units of the noise.
+        residual: ``(H, W)`` data minus sky, in units of the noise, zero for pixels to leave
+            out.
+        electrons: noise of the sky in electrons, for the noise of the light of the stars.
 
     Returns:
         The width, or ``None`` if there are too few stars to tell.
     """
-    middle = residual[2:-2, 2:-2]
     rows, columns = residual.shape
-    peak = (middle > _FAINTEST) & (middle < _BRIGHTEST)
+    middle = residual[2:-2, 2:-2]
+    y, x = torch.nonzero((middle > _FAINTEST) & (middle < _BRIGHTEST), as_tuple=True)
+    flat = (FWHM / _WIDEST) ** 2  # curvature of the widest star
+
+    def light(dy: Tensor | int, dx: Tensor | int) -> Tensor:
+        at = (y + 2 + dy).clamp(0, rows - 1), (x + 2 + dx).clamp(0, columns - 1)
+        return residual[at]
+
+    top = light(0, 0)
+    peak = torch.ones_like(top, dtype=torch.bool)
     for dy, dx in ((0, 1), (1, 0), (0, -1), (-1, 0)):
-        peak &= middle >= residual[2 + dy : rows - 2 + dy, 2 + dx : columns - 2 + dx]
-    y, x = torch.nonzero(peak, as_tuple=True)
+        peak &= top >= light(dy, dx)
+    y, x, top = y[peak], x[peak], top[peak]
     if len(y) > _PEAKS:
-        some = torch.linspace(0, len(y) - 1, _PEAKS).long()
-        y, x = y[some], x[some]
-    if len(y) < 8:
+        some = torch.linspace(0, len(y) - 1, _PEAKS, device=y.device).long()
+        y, x, top = y[some], x[some], top[some]
+
+    def noise(q: Tensor) -> Tensor:
+        """Variance of the log of the light."""
+        return (1 + q / electrons) / q**2
+
+    def curvature(*sides: tuple[int, int]) -> tuple[Tensor, Tensor]:
+        """Of the log of the light at the peak, and its relative variance."""
+        one, other = (light(*side).clamp_min(0.5) for side in sides)
+        falls = (2 * top.log() - one.log() - other.log()).clamp_min(flat)
+        return falls, (4 * noise(top) + noise(one) + noise(other)) / falls**2
+
+    across, one = curvature((0, 1), (0, -1))
+    along, other = curvature((1, 0), (-1, 0))
+    width = FWHM / (across * along) ** 0.25
+    error = (one + other).sqrt() / 4
+    away = (1.5 * width).round().long().clamp_min(2)
+    around = [light(away, 0), light(-away, 0), light(0, away), light(0, -away)]
+    star = torch.stack(around).sort(0).values[1:3].mean(0) < _ENDS * top
+    star &= (across / along).log().abs() < 2 * _ROUND
+    star &= (error < _CERTAIN) & (across > flat) & (along > flat)
+    width, error = width[star].cpu(), error[star].cpu()
+    # How many peaks agree on each width. One with a large error counts for less.
+    grid = torch.arange(0.0, math.log(_WIDEST), 0.01)
+    blur = (error**2 + _SPREAD**2).sqrt()
+    agree = torch.exp(-0.5 * ((grid[:, None] - width.log()) / blur) ** 2)
+    many = (agree * (_SPREAD / blur) ** 2).sum(1)
+    group = (many > _GROUP) & (many > _GAP * many.cummin(0).values)
+    group[1:-1] &= (many[1:-1] >= many[:-2]) & (many[1:-1] > many[2:])
+    group[[0, -1]] = False
+    if not group.any():
         return None
-
-    def log(dy: int, dx: int) -> Tensor:
-        return residual[y + 2 + dy, x + 2 + dx].clamp_min(0.5).log()
-
-    across = -(log(0, 1) + log(0, -1) - 2 * log(0, 0))
-    along = -(log(1, 0) + log(-1, 0) - 2 * log(0, 0))
-    wide, tall = (FWHM / k.clamp_min(0.02).sqrt() for k in (across, along))
-    round_ = (wide / tall).log().abs() < 0.35
-    width = (wide * tall).sqrt()[round_]
-    answer = None
-    # Below 1.8 pixels stars and cosmic rays begin to look alike. Go there only when the
-    # stars turn out to be that sharp.
-    for sharpest in (1.8, 1.1):
-        ranked = width[(width > sharpest) & (width < 18)].sort().values
-        if len(ranked) < 8:
-            return None
-        few = max(4, len(ranked) // 4)
-        first = int((ranked[few:] - ranked[:-few]).argmin()) if len(ranked) > few else 0
-        answer = float(ranked[first : first + few].median())
-        if answer > 2.0:
-            break
-    return answer
+    first = torch.nonzero(group & (many >= many[group].max() / 2))[0, 0]
+    return math.exp(float(grid[first]))
 
 
 def sharper_than_stars(residual: Tensor, hits: Tensor, fwhm: float) -> Tensor:

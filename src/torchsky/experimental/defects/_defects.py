@@ -9,12 +9,15 @@ from functools import lru_cache
 from itertools import compress
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 
 from ...quality import DEFAULT_ZERO_WEIGHT_BITS, QualityBit
+from ._axes import find_column_trails, find_row_trails
 from ._background import Amplifiers, Background, measure_background
 from ._detector import (
     FLAGGED,
+    SAMPLED,
     Column,
     bad_columns,
     bounded,
@@ -24,20 +27,31 @@ from ._detector import (
     sharper_than_stars,
     star_width,
 )
+from ._fill import predict
 from ._fit import NARROW, Line
 from ._network import STEPS, CompiledNetwork, DefectNetwork, packed
-from ._trails import VOTE, find_lines, with_light
+from ._trails import (
+    VOTE,
+    fills_wells,
+    find_full_trails,
+    find_lines,
+    same_line,
+    take_out,
+    with_light,
+)
 
-# The sky is measured on cells of this many pixels, so an image needs one at least.
-_SMALLEST = 128
+# The sky is measured on cells of this many pixels, so an image needs one at least. Every
+# amplifier has a sky of its own, for which a cell needs so many columns.
+_SMALLEST, _NARROWEST = 128, 32
 # Light of a trail below this share of the noise of a pixel is not flagged. It stays in
 # the model.
 _VISIBLE = 0.3
 # Error of the offset of a faint column, as a share of it.
 _COLUMN_ERROR = 0.3
-# How often the sky is measured again without the light of a wide trail. The sky takes up to
-# a fifth of that light, then a fifth of the rest.
-_AGAIN = 2
+# How often the sky is measured again without the light of a wide trail, which takes up to a
+# fifth of that light, then a fifth of the rest. The same is done for trails that lie closer
+# to each other than so many pixels, and each is measured without the light of the others.
+_AGAIN, _BESIDE = 2, 100.0
 
 
 @dataclass(frozen=True)
@@ -52,7 +66,8 @@ class Detector:
             right without a gap. ``None`` if one amplifier reads them all.
 
     Raises:
-        ValueError: if the gain is not a positive number, or if the amplifiers leave a gap.
+        ValueError: if the gain is not a positive number, or if the amplifiers leave a gap or
+            are narrower than 32 columns.
     """
 
     gain: float
@@ -66,9 +81,10 @@ class Detector:
             raise ValueError("saturation must be a number")
         at = 0
         for first, last in self.amplifiers or ():
-            if first != at or last <= first:
+            if first != at or last - first < _NARROWEST:
                 raise ValueError(
-                    "amplifiers must follow each other from column zero on"
+                    "amplifiers must follow each other from column zero on, each with "
+                    f"at least {_NARROWEST} columns"
                 )
             at = last
 
@@ -165,7 +181,8 @@ class Defects:
         total = noise**2
         if image is not None:
             above = image.to(noise.dtype) - self.background.level()
-            total = total + torch.nan_to_num(above).clamp_min(0) / self.gain
+            above = torch.where(torch.isfinite(above), above, 0.0)
+            total = total + above.clamp_min(0) / self.gain
         for line in self.trails:
             if (light := line.light) is not None:
                 here = light.variance * noise[light.rows, light.columns] ** 2
@@ -201,17 +218,71 @@ class Defects:
             inverse = inverse * torch.sigmoid(-self.log_odds())
         return inverse * ((self.bits & int(ignore)) == 0)
 
+    def restored(self, image: Tensor) -> tuple[Tensor, Tensor]:
+        """The image as it might be without its defects, for tools that take no mask.
+
+        The light of trails and of faint columns is subtracted. Cosmic rays and bad pixels
+        give way to the best guess from the pixels around them, which the blur of the stars
+        and the noise determine; the error of the guess is measured on good stars of the
+        same image.
+
+        A guess is not a measurement. In a fit the pixels around it would count twice, so
+        leave it out there: :meth:`ivar` does. It is meant for detection filters, networks
+        and the eye.
+
+        Args:
+            image: ``(H, W)`` data, the same that was given to :func:`find_defects`.
+
+        Returns:
+            ``(H, W)`` the image, and ``(H, W)`` its variance. The variance is infinite where
+            nothing near enough is known: full wells, which keep their value, and the inside
+            of holes wider than a star, which get the level of the sky.
+
+        Raises:
+            ValueError: if the width of the stars is not known.
+        """
+        if self.fwhm is None:
+            raise ValueError(
+                "too few stars to know their width: give it to find_defects"
+            )
+        noise, level = self.background.noise(), self.background.level()
+        data = image.to(noise.dtype)
+        bad = int(QualityBit.BAD_PIXEL | QualityBit.COSMIC_RAY)
+        full = (self.bits & int(QualityBit.SATURATED)) > 0
+        hidden = ((self.bits & bad) > 0) & ~full
+        usable = ~(hidden | full)
+        clean = torch.where(hidden, level, data - self.mean())
+        variance = torch.where(hidden | full, torch.inf, self.variance(clean))
+        reach = max(round(self.fwhm / 2), 1)
+        near = usable.to(noise.dtype)[None, None]
+        near = F.max_pool2d(near, 2 * reach + 1, 1, reach)[0, 0] > 0
+        rows, columns = torch.nonzero(hidden & near, as_tuple=True)
+        light, error = predict(
+            (clean - level) / noise,
+            usable,
+            rows,
+            columns,
+            electrons=self.gain * self.background.typical_noise(),
+            fwhm=self.fwhm,
+        )
+        here = noise[rows, columns]
+        clean = clean.index_put((rows, columns), level[rows, columns] + light * here)
+        variance = variance.index_put((rows, columns), error * here**2)
+        return torch.where(full, data, clean), variance
+
     def with_lines(self, lines: tuple[Line, ...]) -> Defects:
         """The same defects with other lines, and the bits of their trails.
 
         Args:
-            lines: all lines, trails or not.
+            lines: all lines, trails or not. A trail without its light gets no bits.
 
         Returns:
             New defects. These are not changed.
         """
         bits = self.bits & (255 - int(QualityBit.STREAK))
         changed = replace(self, lines=tuple(lines), bits=bits)
+        if not changed.trails:
+            return changed
         noise = self.background.noise()
         for line in changed.trails:
             if (light := line.light) is not None:
@@ -278,31 +349,52 @@ def find_defects(
     # Rules. The pixels of a dark column or row tell on it, so dead ones go last.
     wells, bleeds = saturation(data, good, detector.saturation, residual)
     weight = (good & ~bleeds).to(residual.dtype)
+    dead = dead_pixels(residual, good)
+    electrons = detector.gain * background.typical_noise()
+    if fwhm is None:
+        fwhm = star_width(torch.where(dead | bleeds, 0.0, residual), electrons)
+    # A trail that fills the wells looks like many bleeds, one that follows the columns like
+    # bad ones, and the offsets of the rows would take the light of one that follows them.
+    # So such trails go first.
+    lines: list[Line] = []
+    apart = torch.ones_like(weight)  # zero near a trail that fills the wells
+    if trails:
+        known = (good & ~dead).to(residual.dtype)
+        lines = find_full_trails(residual, known, wells, amplifiers)
+        for line in lines:
+            take_out(line, apart)
+        weight *= apart
+        along = find_column_trails(residual, weight * ~dead, stars=fwhm, wells=wells)
+        for line in along:
+            take_out(line, weight)
+        lines += along
     off, columns = bad_columns(bounded(residual, VOTE) * weight, weight)
+    if trails:
+        known = weight * ~(off | dead)
+        along = find_row_trails(residual, known, stars=fwhm, wells=wells)
+        for line in along:
+            take_out(line, weight)
+        lines += along
     flagged_rows, rows = row_offsets(residual, weight, amplifiers)
     for (first, last), flagged in zip(amplifiers, flagged_rows, strict=True):
         off[flagged, first:last] = True
-    good = good & ~dead_pixels(residual, good)
+    good = good & ~dead
     residual = torch.where(good, residual, 0.0)
     bits = (~good | off).to(torch.uint8) * int(QualityBit.BAD_PIXEL)
     bits |= bleeds.to(torch.uint8) * int(QualityBit.SATURATED)
     # Cosmic rays and single pixels.
-    if fwhm is None:
-        fwhm = star_width(residual)
     if network is None:
         network = _package_network(data.device)
-    electrons = detector.gain * background.typical_noise()
     odds = packed(network, residual, electrons, fwhm)
     hits = (odds > STEPS * math.log(threshold / (1 - threshold))) & good & ~bleeds
-    if fwhm is not None:
-        hits = sharper_than_stars(residual, hits, fwhm)
+    hits = sharper_than_stars(residual, hits, SAMPLED if fwhm is None else fwhm)
     # Too little light is no cosmic ray.
     bits |= (hits & (residual > 0)).to(torch.uint8) * int(QualityBit.COSMIC_RAY)
     bits |= (hits & (residual <= 0)).to(torch.uint8) * int(QualityBit.BAD_PIXEL)
     # Trails, on rows made level.
-    lines: list[Line] = []
     if trails:
-        weight = (good & ~(bleeds | off | hits)).to(residual.dtype)
+        usable = good & ~(off | hits)
+        weight = (usable & ~(bleeds & (apart > 0))).to(residual.dtype)
 
         def levelled(residual: Tensor) -> Tensor:
             if rows is not None:
@@ -311,18 +403,24 @@ def find_defects(
             return residual
 
         residual = levelled(residual)
-        lines = find_lines(residual, weight, amplifiers, stars=fwhm, wells=wells)
+        lines = find_lines(
+            residual, weight, amplifiers, stars=fwhm, wells=wells, known=lines
+        )
+        # A flare may fill the wells on a short part of the chord.
+        flares = [line.kind == "trail" and fills_wells(wells, line) for line in lines]
+        if any(flares):
+            for line in compress(lines, flares):
+                take_out(line, apart)
+            weight = (usable & ~(bleeds & (apart > 0))).to(residual.dtype)
         wide = [line.kind == "trail" and line.fwhm > NARROW for line in lines]
-        for _ in range(_AGAIN if any(wide) else 0):
-            # A wide trail fills enough of the cells of the sky to raise it, which takes a
-            # part of its light. So the sky is measured again without that light.
-            others = data - _light(compress(lines, wide), background.noise())
+        again = [any(q) for q in zip(flares, wide, _side_by_side(lines), strict=True)]
+        for _ in range(_AGAIN if any(again) else 0):
+            # A wide trail, or many of them, fill enough of the cells of the sky to raise it,
+            # which takes a part of their light. So the sky is measured without that light.
+            others = data - _light(compress(lines, again), background.noise())
             background = measure_background(others, good, amplifiers)
             residual = levelled(_in_noise(data, good, background))
-            lines = [
-                with_light(residual, weight, line) if again else line
-                for line, again in zip(lines, wide, strict=True)
-            ]
+            lines = _apart(residual, weight, lines, again)
         for line in lines:
             if line.kind == "ray" and (light := line.light) is not None:
                 seen = light.mean > _VISIBLE
@@ -330,6 +428,39 @@ def find_defects(
                 bits[light.rows[seen], light.columns[seen]] |= ray
     found = Defects(bits, odds, background, detector.gain, fwhm, (), columns, rows)
     return found.with_lines(tuple(lines))
+
+
+def _side_by_side(lines: list[Line]) -> list[bool]:
+    """Whether each line is a trail with another one along it."""
+    trails = [line for line in lines if line.kind == "trail"]
+    return [
+        line.kind == "trail"
+        and any(o is not line and same_line(line, o, _BESIDE) for o in trails)
+        for line in lines
+    ]
+
+
+def _apart(
+    residual: Tensor, weight: Tensor, lines: list[Line], again: list[bool]
+) -> list[Line]:
+    """Some of the lines with their light measured again, each without that of the others."""
+    rest = residual.clone()
+
+    def add(line: Line, sign: float) -> None:
+        if (light := line.light) is not None:
+            place = (light.rows, light.columns)
+            rest.index_put_(place, sign * light.mean, accumulate=True)
+
+    for line in compress(lines, again):
+        add(line, -1.0)
+    measured = []
+    for line, wanted in zip(lines, again, strict=True):
+        if wanted:
+            add(line, 1.0)
+            line = with_light(rest, weight, line)
+            add(line, -1.0)
+        measured.append(line)
+    return measured
 
 
 def _light(lines: Iterable[Line], noise: Tensor) -> Tensor:
@@ -344,8 +475,8 @@ def _light(lines: Iterable[Line], noise: Tensor) -> Tensor:
 
 def _in_noise(data: Tensor, good: Tensor, background: Background) -> Tensor:
     """Data minus sky in units of its noise, zero where there is no value."""
-    residual = (data - background.level()) / background.noise()
-    return torch.where(good, residual, 0.0)
+    residual = (data - background.level()).div_(background.noise())
+    return residual.masked_fill_(~good, 0.0)
 
 
 def _check(

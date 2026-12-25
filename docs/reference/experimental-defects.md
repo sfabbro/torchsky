@@ -114,5 +114,5 @@ This page is generated from the module source. Import these names from
 **`LineKind`**
 
 ```python
-typing.Literal['trail', 'ray', 'spike', 'axis', 'band', 'blob', 'peaked', 'partial', 'weak']
+typing.Literal['trail', 'ray', 'spike', 'fading', 'axis', 'band', 'blob', 'peaked', 'partial', 'weak']
 ```

@@ -36,7 +36,8 @@ The aliases that 0.6 deprecated are gone; see [Removed](#removed).
   of satellites and aircraft, bad columns, dead pixels and full wells on a single exposure,
   on any device. It never changes the image. It gives quality bits, the log odds of every
   pixel, and the light that trails and faint columns add with its variance, so that a fit
-  can leave pixels out, let them count less, or model what lies on them. `link_trails`
+  can leave pixels out, let them count less, or model what lies on them. For tools that take
+  no mask, `Defects.restored` guesses hidden pixels from the seeing, with an error. `link_trails`
   follows trails across the detectors of a camera, and `trail_light` draws one with
   gradients. Guide: [Find Defects and Trails](../models/find-defects.md).
 - `torchsky.experimental.psf` (experimental): `measure_psf` measures the blur of a

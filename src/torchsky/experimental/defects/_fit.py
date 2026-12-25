@@ -27,9 +27,15 @@ _LOWEST, _HIGHEST = -6.0, 400.0
 _FEWEST = 4
 # Segment, in pixels, and the width above which a line is only fitted on bins.
 _SEGMENT, NARROW = 32, 12.0
+# The bins hold bounded votes. A line that is brighter than this, in units of the noise, looks
+# wider on them, because its wings reach the bound too. It is fitted on the pixels, divided so
+# that it is as bright as this.
+_BRIGHT = 10.0
 # Signal-to-noise ratio of a segment beyond which more of it does not count when the lit
 # part is found, and the gain or loss of one segment.
 _TYPICAL, _STEP = (0.6, 4.0), 2.0
+# The place of a line is fitted on the pixels up to so many widths away.
+_NEAR = 2.5
 # The search for the place of a line tries so many steps to either side, and so many tilts.
 OFFSETS, _TILTS = 16, 12
 
@@ -83,10 +89,18 @@ class Path:
         a, b = float(self.centre(first)), float(self.centre(last))
         return ((a, first), (b, last)) if self.steep else ((first, a), (last, b))
 
+    def crossing(self, across: int) -> tuple[int, int]:
+        """First and last row or column where the centre is on a detector that is so many
+        pixels wide, or ``(0, -1)`` if it is nowhere."""
+        place = self.centre(torch.arange(self.size, dtype=torch.float32))
+        inside = torch.nonzero((place >= 0) & (place <= across - 1))[:, 0]
+        return (int(inside[0]), int(inside[-1])) if len(inside) else (0, -1)
+
     def pixels(
         self, shape: tuple[int, int], half: float, device: torch.device, room: int = 0
     ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        """The pixels within ``half`` of the lit part.
+        """The pixels within ``half`` of the lit part. Where its centre leaves the detector,
+        a wide line still covers some pixels further on, and they are in it.
 
         Args:
             shape: rows and columns of the detector.
@@ -99,10 +113,15 @@ class Path:
             or column along the line.
         """
         across = shape[1] if self.steep else shape[0]
-        first, last = max(self.first - room, 0), min(self.last + room + 1, self.size)
-        along = torch.arange(first, last, device=device)
+        low, high = self.crossing(across)
+        slope = abs(self.curve[1]) * 2 / self.size
+        further = room + math.ceil(half * self.slant() / max(slope, half / self.size))
+        before = further if self.first - low < self.segment else room
+        after = further if high - self.last < self.segment else room
+        first, last = max(self.first - before, 0), min(self.last + after, self.size - 1)
+        along = torch.arange(first, last + 1, device=device)
         centre = self.centre(along) + self._wander(along)
-        reach = math.ceil(half) + 1
+        reach = math.ceil(half * self.slant()) + 1
         near = torch.arange(-reach, reach + 1, device=device)
         place = centre.round().long()[:, None] + near
         away = (place - centre[:, None]) / self.slant()
@@ -138,14 +157,25 @@ class Path:
 #: * ``"trail"``: a satellite, an aircraft or a meteor. The only kind that is masked.
 #: * ``"ray"``: a cosmic ray that ran along the detector. It is sharper than the stars.
 #: * ``"spike"``: the diffraction spike of a star.
-#: * ``"axis"``: a row, a column or the border of the detector.
+#: * ``"fading"``: bright at the border of the detector and lost further in: the spike of a
+#:   star that is not on it, or a satellite that enters the shadow of the Earth.
+#: * ``"axis"``: a row, a column, or the border of the detector or of an amplifier.
 #: * ``"band"``: wider than any source above the weather can be; the sky or the detector.
 #: * ``"blob"``: too short for its width: an arc, a halo, a galaxy.
 #: * ``"peaked"``: most of the light is in a few places, as for a row of stars.
 #: * ``"partial"``: only a part of the chord is lit.
 #: * ``"weak"``: too faint to tell.
 LineKind = Literal[
-    "trail", "ray", "spike", "axis", "band", "blob", "peaked", "partial", "weak"
+    "trail",
+    "ray",
+    "spike",
+    "fading",
+    "axis",
+    "band",
+    "blob",
+    "peaked",
+    "partial",
+    "weak",
 ]
 
 
@@ -266,6 +296,7 @@ def fit_line(
     steps: tuple[float, ...],
     limit: float = 6.0,
     exact: bool = False,
+    dim: float = 1.0,
 ) -> Line | None:
     """Fit a line that starts near two points.
 
@@ -282,6 +313,8 @@ def fit_line(
         limit: largest value of a pixel in that search.
         exact: whether ``fwhm`` is the width of the line, known from elsewhere. It is
             measured otherwise, which is not reliable for a wide and faint line.
+        dim: what the values are divided by for the fit of a very bright line. Where the
+            line is lit is judged without it, so that faint parts of it count.
 
     Returns:
         The line, or ``None`` if too little of it is lit, or if it clearly has another width
@@ -305,14 +338,19 @@ def fit_line(
         if lit.sum() < _FEWEST:
             return None
         values, used = strip(residual, weight, path, reach)
-        mean, number = _averages(bounded(values, limit), used, segment)
+        mean, number = _averages(bounded(values / dim, limit), used, segment)
         score = _matched(mean, number, fwhm)
         path, along_it = _aim(path, score, lit, along, step * fwhm / 6)
         lit = _lit_part(along_it, number[:, reach] > 0, lit)
-    if lit.sum() < 4:
+    if lit.sum() < _FEWEST:
         return None
-    path = _polished(residual, weight, path, lit, along, reach, fwhm)
-    return _measured(residual, weight, path, lit, centre, reach, fwhm, exact)
+    path = _polished(residual, weight, path, lit, along, reach, fwhm, dim)
+    if dim > 1:
+        values, used = strip(residual, weight, path, reach)
+        mean, number = _averages(bounded(values, limit), used, segment)
+        score = _matched(mean, number, fwhm)[:, reach]
+        lit = lit | _lit_part(score, number[:, reach] > 0, lit)
+    return _measured(residual, weight, path, lit, centre, reach, fwhm, exact, dim)
 
 
 def _matched(mean: Tensor, number: Tensor, fwhm: float) -> Tensor:
@@ -377,6 +415,7 @@ def _polished(
     along: Tensor,
     reach: int,
     fwhm: float,
+    dim: float,
     rounds: int = 4,
 ) -> Path:
     """The centre to a small part of a pixel, with a curvature where it is significant, and
@@ -385,25 +424,26 @@ def _polished(
     Bounded votes cannot place a bright trail within its own width. The shift that every
     segment asks for, to first order, can: a few of them take the line to its place."""
     segment, device = path.segment, residual.device
-    distance = torch.arange(-reach, reach + 1, device=device, dtype=torch.float32)
-    profile = _gaussian(distance, fwhm)
-    change = profile * distance / (fwhm / FWHM) ** 2
     curve = path.curve
     furthest = 0.6 * fwhm
     for round_ in range(rounds):
         values, used = strip(residual, weight, path, reach)
-        mean, number = _averages(values.clamp(_LOWEST, _HIGHEST), used, segment)
-        light = (mean * profile * number).sum(1)
-        light = light / (profile * profile * number).sum(1).clamp_min(1e-3)
+        values = (values / dim).clamp(_LOWEST, _HIGHEST)
+        mean, number = _averages(values, used, segment)
+        light, moved, told = _asked(mean, number, fwhm)
         typical = float(light[lit].median())
         seen = lit & (number[:, reach] > 0)
         if typical <= 0 or seen.sum() < _FEWEST:
             return path
-        light = light.clamp(0.5 * typical, 4 * typical)
-        told = (change * change * number).sum(1)
-        shift = (mean * change * number).sum(1) / (light * told.clamp_min(1e-6))
-        shift = shift.clamp(-furthest, furthest)
-        error = 1 / (light * told.clamp_min(1e-6).sqrt())
+        # A star is bright on one segment, a satellite that turns on several. A segment
+        # with a star on it says where the star is.
+        usual = _running_median(torch.where(seen, light, torch.nan))
+        usual = torch.nan_to_num(usual, nan=typical).clamp_min(0.5 * typical)
+        seen &= light < 4 * usual
+        light = torch.maximum(light, 0.5 * usual)
+        trusted = light.clamp_max(4 * typical)
+        shift = (moved / light).clamp(-furthest, furthest)
+        error = 1 / (trusted * told.sqrt())
         use = seen & (told > 0.3 * told[seen].median())
         if use.sum() < _FEWEST:
             return path
@@ -421,18 +461,14 @@ def _polished(
     many = segment // piece
     count = len(along)
     values, used = strip(residual, weight, path, reach)
-    mean, number = _averages(values.clamp(_LOWEST, _HIGHEST), used, piece)
+    values = (values / dim).clamp(_LOWEST, _HIGHEST)
+    mean, number = _averages(values, used, piece)
     mean, number = mean[: count * many], number[: count * many]
-    told = (change * change * number).sum(1)
-    light = light.repeat_interleave(many)
-    shift = (mean * change * number).sum(1) / (light * told.clamp_min(1e-6))
-    shift = shift.clamp(-furthest, furthest)
-    error = 1 / (light * told.clamp_min(1e-6).sqrt())
+    _, moved, told = _asked(mean, number, fwhm)
+    shift = (moved / light.repeat_interleave(many)).clamp(-furthest, furthest)
+    error = 1 / (trusted.repeat_interleave(many) * told.sqrt())
     use = seen.repeat_interleave(many) & (told > 0.3 * told[told > 0].median())
-    near = F.pad(
-        torch.where(use, shift, torch.nan)[None, None], (3, 3), value=torch.nan
-    )
-    middle = near[0, 0].unfold(0, 7, 1).nanmedian(1).values
+    middle = _running_median(torch.where(use, shift, torch.nan))
     use &= (shift - middle).abs() < 3 * (error**2 + 0.01).sqrt()
     told = torch.where(use, 1 / (error**2 + 0.0025), 0.0).view(-1, many)
     sure = told.sum(1)
@@ -447,6 +483,31 @@ def _polished(
             kept = shift * real / (real + 1 / sure.clamp_min(1e-6))
             wander = torch.where(known, kept, 0.0)
     return replace(path, wander=wander)
+
+
+def _running_median(values: Tensor) -> Tensor:
+    """Median of each value and the three on either side. NaN stands for a missing one."""
+    near = F.pad(values[None, None], (3, 3), value=torch.nan)
+    return near[0, 0].unfold(0, 7, 1).nanmedian(1).values
+
+
+def _asked(mean: Tensor, number: Tensor, fwhm: float) -> tuple[Tensor, Tensor, Tensor]:
+    """What every segment says of a line of this width: its light, the shift of its centre
+    times that light, and how well the second is known: one over its variance.
+
+    The halo of a star slopes across the line, and pixels may be missing on one side of it.
+    So a level and a slope are fitted along with them, on the pixels near the line."""
+    reach = mean.shape[1] // 2
+    distance = torch.arange(-reach, reach + 1, device=mean.device, dtype=torch.float32)
+    profile = _gaussian(distance, fwhm)
+    change = profile * distance / (fwhm / FWHM) ** 2
+    terms = torch.stack((torch.ones_like(distance), distance / reach, profile, change))
+    number = number * (distance.abs() <= _NEAR * fwhm)
+    normal = torch.einsum("kr,ir,jr->kij", number, terms, terms)
+    # A segment without pixels gets no light and no weight.
+    inverse = torch.linalg.inv(normal + 1e-3 * torch.eye(4, device=mean.device))
+    fitted = torch.einsum("kij,kr,jr,kr->ki", inverse, number, terms, mean)
+    return fitted[:, 2], fitted[:, 3], 1 / inverse[:, 3, 3]
 
 
 def _curve_step(
@@ -487,11 +548,13 @@ def _measured(
     reach: int,
     fwhm: float,
     exact: bool,
+    dim: float,
 ) -> Line | None:
     """Width, brightness and lit part along the final path."""
     segment, count = path.segment, len(lit)
     values, used = strip(residual, weight, path, reach)
-    mean, number = _averages(values.clamp(_LOWEST, _HIGHEST), used, segment)
+    values = (values / dim).clamp(_LOWEST, _HIGHEST)
+    mean, number = _averages(values, used, segment)
     profile = mean[lit].median(0).values
     if exact:
         top, width = reach, fwhm * path.slant()
@@ -517,22 +580,25 @@ def _measured(
     scatter = torch.cat([e[use] for e in empty])
     if len(scatter) < 2 * _FEWEST:
         return None
-    noise = float((MAD_TO_SIGMA * scatter.abs().median()).clamp_min(1.0))
+    noise = float((MAD_TO_SIGMA * scatter.abs().median()).clamp_min(1.0 / dim))
     error = (told.clamp_min(1e-3).rsqrt() * noise)[use]
     light = light[use]
     peak = float(light.median())
+    low, high = path.crossing(residual.shape[1 if path.steep else 0])
+    if high - low < _FEWEST * segment:
+        return None
     segments = lit.nonzero()
     first, last = int(segments[0]), int(segments[-1]) + 1
     rest = path.size - count * segment if last == count else 0
-    path = replace(path, first=first * segment, last=last * segment - 1 + rest)
-    across = residual.shape[1 if path.steep else 0]
-    along = torch.arange(path.size, device=mean.device, dtype=torch.float32)
-    place = path.centre(along)
-    inside = along[(place >= 0) & (place < across)]
-    if len(inside) < 4 * segment:
-        return None
-    low, high = float(inside[0]), float(inside[-1])
+    first, last = first * segment, last * segment - 1 + rest
     gap = max(1.6 * segment, 0.06 * (high - low))
+    stops = int(first - low > gap) + int(high - last > gap)
+    # No trail ends just before the border. How much light is left there is measured later.
+    first = first if first - low > gap else low
+    last = last if high - last > gap else high
+    if last - first < _FEWEST * segment - 1:
+        return None  # beside the border, the centre is off the detector where it is lit
+    path = replace(path, first=first, last=last)
     bright = float((light > 0.4 * peak).float().mean()) if peak > 0 else 0.0
     start, end = path.ends()
     return Line(
@@ -544,7 +610,7 @@ def _measured(
         snr=float((light / error).median()) * math.sqrt(len(light)) / MEDIAN,
         support=bright,
         contrast=float(light.quantile(0.9)) / max(peak, 1e-3),
-        stops=int(path.first - low > gap) + int(high - path.last > gap),
+        stops=stops,
         path=path,
         brightness=light,
         error=error,
@@ -586,23 +652,90 @@ def _as_wide(profile: Tensor, fwhm: float) -> bool:
     return True
 
 
+def _on_pixels(
+    residual: Tensor, weight: Tensor, line: Line, every: int = 4
+) -> tuple[float, float]:
+    """Brightness and width of a line on the pixels, without any bound on their values.
+
+    Both come from the median along the line, after its segments are shifted to their
+    brightest place: the fit on bins may be off by a few pixels, and stars must not count."""
+    reach = max(math.ceil(1.5 * line.fwhm), 12)
+    lit = slice(line.path.first, line.path.last + 1)
+    values, used = (q[lit][::every] for q in strip(residual, weight, line.path, reach))
+    size = _SEGMENT // every
+    count = len(values) // size
+    if count < _FEWEST:
+        return 0.0, line.fwhm
+    values = torch.where(used > 0, values, torch.nan)[: count * size]
+    level = values.view(count, size, -1).nanmedian(1).values
+    level = torch.nan_to_num(level - level.nanmedian(1, keepdim=True).values)
+    near = reach // 2
+    brightest = level[:, near : 2 * reach + 1 - near].argmax(1, keepdim=True)
+    place = brightest + torch.arange(2 * near + 1, device=level.device)
+    profile = level.gather(1, place).median(0).values
+    measured = _half_maximum(profile, 1.0)
+    if measured is None:
+        return 0.0, line.fwhm
+    return float(profile[near]), measured[1] / line.path.slant()
+
+
+def fit_bright(residual: Tensor, weight: Tensor, line: Line) -> Line | None:
+    """The fit of a very bright line on the pixels, all of them divided by the same number.
+
+    Args:
+        residual: ``(H, W)`` data minus sky, in units of the noise.
+        weight: ``(H, W)`` one for a value to use, zero otherwise.
+        line: a fit whose bounds may have made the line wider than it is.
+
+    Returns:
+        The better fit, or ``None`` if the line is not that bright.
+    """
+    bright, fwhm = _on_pixels(residual, weight, line)
+    dim = bright / _BRIGHT
+    if dim <= 1:
+        return None
+    fitted = fit_line(
+        residual,
+        weight,
+        line.start,
+        line.end,
+        fwhm=max(fwhm, 2.5),
+        reach=max(SCALES[0].reach, math.ceil(3.5 * fwhm)),
+        segment=_SEGMENT,
+        steps=(1.0, 0.5, 0.25),
+        dim=dim,
+    )
+    if fitted is None:
+        return None
+    return replace(
+        fitted,
+        peak=fitted.peak * dim,
+        brightness=fitted.brightness * dim,
+        error=fitted.error * dim,
+    )
+
+
 def fit_candidate(
     residual: Tensor,
     weight: Tensor,
     bins: tuple[Tensor, Tensor],
     candidate: Candidate,
+    *,
+    sure: bool = False,
 ) -> Line | None:
     """Fit a proposed line on bins of four by four pixels first. Only a narrow line that
-    passes there is worth the full pixels.
+    passes there, or a very bright one, is worth the full pixels.
 
     A bright wide trail is found at the finest scale too. A fit takes the level of the sky
     beyond half of its reach, so a line that is wider than that is fitted again further out.
+    Likewise a bright narrow one is found at the wider scales, and is fitted again as such.
 
     Args:
         residual: ``(H, W)`` data minus sky, in units of the noise.
         weight: ``(H, W)`` one for a value to use, zero otherwise.
         bins: values with unit noise, and weights, on bins of :data:`BIN` pixels.
         candidate: the proposal.
+        sure: whether to stay at the scale of the proposal.
 
     Returns:
         The line in pixels, or ``None``.
@@ -622,13 +755,16 @@ def fit_candidate(
     )
     if coarse is None:
         return None
-    if not wide and coarse.fwhm > reach / 2:
-        coarse = coarse.enlarged(BIN)
-        further = replace(
-            candidate, start=coarse.start, end=coarse.end, scale=SCALES[1]
-        )
-        return fit_candidate(residual, weight, bins, further)
+    lost = not wide and coarse.fwhm > reach / 2
     coarse = coarse.enlarged(BIN)
+    if coarse.fwhm > NARROW:
+        fitted = fit_bright(residual, weight, coarse)
+        if fitted is not None:
+            return fitted
+    if not sure and (lost or (wide and coarse.fwhm <= NARROW)):
+        scale = SCALES[1 if lost else 0]
+        other = replace(candidate, start=coarse.start, end=coarse.end, scale=scale)
+        return fit_candidate(residual, weight, bins, other, sure=True)
     uneven = coarse.contrast > 12 and candidate.steady < 0.35
     if wide or coarse.snr < 5 or coarse.support < 0.55 or uneven:
         return coarse

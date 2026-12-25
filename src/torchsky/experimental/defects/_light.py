@@ -3,7 +3,8 @@
 Stars on the trail must not enter it, or taking the model out would remove their light. So
 the brightness comes from medians over rows, rows that stick out of their neighbourhood do
 not count, and each segment is drawn towards the level around it by as much as the trail is
-steady.
+steady. Stars too faint to stick out are as common beside the trail. What the same measure
+finds on two empty strips there is taken off, and its scatter sets the error.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from ._detector import FWHM
+from ._detector import FWHM, MAD_TO_SIGMA
 
 if TYPE_CHECKING:
     from ._fit import Line
@@ -33,6 +34,8 @@ _MODEL = 0.03
 # of a faint trail makes it neither brighter nor fainter. Beyond it, it may only fall, and
 # ends where it is lost in the noise.
 _CORE = 1.25
+# Segments beside the trail that tell what stars alone give.
+_SIDES = 6
 # Square of 1.2533: the variance of a median over that of a mean.
 _MEDIAN_VARIANCE = 1.571
 
@@ -143,24 +146,44 @@ def measure_light(residual: Tensor, weight: Tensor, line: Line) -> Light:
         (residual.shape[0], residual.shape[1]), reach, device
     )
     value, used = residual[rows, columns], weight[rows, columns]
-    row = along - path.first
+    row = (along - path.first).clamp(0, path.last - path.first)
     segment = row // path.segment
     count = (path.last - path.first) // path.segment + 1
     distance = away.abs()
     edges = _rings(line.fwhm, reach).to(device)
-    rings = len(edges) - 1
     ring = torch.bucketize(distance, edges[1:-1], right=True)
 
     def summed(size: int, index: Tensor, x: Tensor) -> Tensor:
         return torch.zeros(size, device=device).index_add_(0, index, x)
 
-    number = summed(rings, ring, torch.ones_like(distance))
-    centre = torch.where(
-        number > 0,
-        summed(rings, ring, distance) / number.clamp_min(1),
-        (edges[1:] + edges[:-1]) / 2,
-    )
+    # At 45 degrees the pixels keep their distances, and may leave a ring out.
+    number = summed(len(edges) - 1, ring, torch.ones_like(distance))
+    full = number > 0
+    ring = (full.cumsum(0) - 1)[ring]
+    number, edges = number[full], torch.cat((edges[:-1][full], edges[-1:]))
+    rings = len(number)
+
+    def along_it(
+        shape: Tensor, use: Tensor, excess: Tensor, sides: Tensor | None
+    ) -> tuple[Tensor, Tensor, Tensor] | None:
+        core = (shape > 0.05 * shape.max()) * use
+        size = count * path.segment
+        weights = summed(size, row, core * shape * shape)
+        if not bool((weights > 0).any()):
+            return None
+        ratio = summed(size, row, core * excess * shape) / weights.clamp_min(1e-6)
+        seen = weights > 0.3 * weights[weights > 0].median()
+        by_segment = (count, path.segment)
+        return _brightness(
+            ratio.view(by_segment),
+            weights.view(by_segment),
+            seen.view(by_segment),
+            sides,
+        )
+
+    centre = summed(rings, ring, distance) / number
     far = distance > 0.75 * reach
+    aside = 0.68 * reach
     within = int((centre <= _CORE * line.fwhm).sum())
     profile = torch.exp(-0.5 * (distance / (line.fwhm / FWHM)) ** 2)
     bright = torch.full((count,), max(line.peak, 1e-3), device=device)
@@ -174,7 +197,8 @@ def measure_light(residual: Tensor, weight: Tensor, line: Line) -> Light:
                 (value - level[segment] - light).abs() < 4 * (1 + 0.25 * light)
             )
         else:
-            use = used * (value.abs() < 7 + 3 * light)
+            wings = bright[segment] * _wings(distance, line.fwhm)
+            use = used * (value.abs() < 7 + 3 * torch.maximum(light, wings))
         # The level on both sides of each segment.
         beside = summed(count, segment, use * far)
         level = summed(count, segment, use * far * value) / beside.clamp_min(1)
@@ -191,15 +215,24 @@ def measure_light(residual: Tensor, weight: Tensor, line: Line) -> Light:
         across = torch.where(torch.arange(rings, device=device) < cut, across, 0.0)
         across = _falling(across, within)
         profile = _across(across, centre, distance)
-        # Along: the brightness of every row, then of every segment.
-        core = (profile > 0.05 * profile.max()) * (use if round_ else used)
-        weights = summed(len(fair), row, core * profile * profile)
-        ratio = summed(len(fair), row, core * excess * profile) / weights.clamp_min(
-            1e-6
-        )
-        seen = weights > 0.3 * weights[weights > 0].median()
-        found = _brightness(
-            ratio.view(count, -1), weights.view(count, -1), seen.view(count, -1)
+        # Along: the brightness of every row, then of every segment. Before that, the same on
+        # both sides, where there is no light: faint stars are on all three.
+        sides = [
+            along_it(
+                _across(across, centre, (away - side).abs())
+                * ((away - side).abs() < aside / 2),
+                used * (excess.abs() < 4),
+                excess,
+                None,
+            )
+            for side in (-aside, aside)
+        ]
+        empty = [torch.stack(side[:2]) for side in sides if side is not None]
+        found = along_it(
+            profile,
+            use if round_ else used,
+            excess,
+            torch.cat(empty, 1) if empty else torch.zeros(2, 1, device=device),
         )
         if found is None:
             break
@@ -227,10 +260,19 @@ def measure_light(residual: Tensor, weight: Tensor, line: Line) -> Light:
 
 def _reach(line: Line) -> int:
     """How far from the centre the pixels are read."""
+    peak = max(line.peak, 0)
     if line.fwhm >= _NARROW:
-        return int(3.2 * line.fwhm)
-    wings = 14 * math.log1p(max(line.peak, 0)) + 3 * line.fwhm
-    return max(40, int(min(90, wings)))
+        # The wings of a wide line are those of a star with as much light.
+        wings = 14 * math.log1p(peak * line.fwhm / 5) + 1.5 * line.fwhm
+        return int(max(3.2 * line.fwhm, wings))
+    return max(40, int(min(130, 14 * math.log1p(peak) + 3 * line.fwhm)))
+
+
+def _wings(distance: Tensor, fwhm: float) -> Tensor:
+    """A line seen through an atmosphere with the widest wings that stars show, a Moffat
+    function with an exponent of two. It tells what light may be there, not what is."""
+    core = 0.5 * fwhm / math.sqrt(2 ** (1 / 1.5) - 1)
+    return (1 + (distance / core) ** 2) ** -1.5
 
 
 def _rings(fwhm: float, reach: int) -> Tensor:
@@ -250,7 +292,7 @@ def _falling(across: Tensor, within: int) -> Tensor:
 
 
 def _brightness(
-    ratio: Tensor, weight: Tensor, seen: Tensor
+    ratio: Tensor, weight: Tensor, seen: Tensor, sides: Tensor | None
 ) -> tuple[Tensor, Tensor, Tensor] | None:
     """Brightness of the segments, its error, and the rows without a star on them.
 
@@ -258,7 +300,17 @@ def _brightness(
         ratio: ``(S, R)`` light over profile for the ``R`` rows of each segment.
         weight: ``(S, R)`` one over its variance.
         seen: ``(S, R)`` Boolean, ``True`` for rows with enough pixels.
+        sides: ``(2, N)`` brightness and error of segments beside the trail. Their median
+            is what stars alone give, and their scatter shows by how much the errors are
+            too small. ``None`` for such segments themselves, which stay as they are.
     """
+    empty, worse = 0.0, 1.0
+    if sides is not None:
+        light, error = sides[:, torch.isfinite(sides).all(0) & (sides[1] > 0)]
+        if len(light) >= _SIDES:
+            empty = light.median()
+            scatter = MAD_TO_SIGMA * ((light - empty) / error).abs().median()
+            worse = float(scatter.clamp_min(1.0)) ** 2
     count, rows = ratio.shape
     variance = 1 / weight.clamp_min(1e-6)
     good = seen.sum(1) > rows // 4
@@ -272,7 +324,7 @@ def _brightness(
     around = near.unfold(0, 2 * half + 1, 1).nanmedian(1).values
     around = torch.nan_to_num(around, nan=typical)
     noise = torch.where(seen, 1 / variance, 0.0).sum(1).clamp_min(1e-6).reciprocal()
-    noise = torch.where(good, _MEDIAN_VARIANCE * noise, torch.nan)
+    noise = torch.where(good, _MEDIAN_VARIANCE * noise * worse, torch.nan)
     scatter = float(((middle - around) ** 2).nanmedian()) * 2.2
     change = max(scatter - float(noise.nanmedian()) * 0.8, 0.0) + (0.01 * typical) ** 2
     change = max(change, 1e-12)
@@ -283,6 +335,9 @@ def _brightness(
     weight = torch.where(fair, 1 / variance, 0.0)
     total = weight.sum(1)
     mean = (ratio * weight).sum(1) / total.clamp_min(1e-6)
-    prior = 1 / change
-    bright = (mean * total + around[:, 0] / change) / (total + prior)
-    return bright, (total + prior).rsqrt(), (fair | ~seen).view(-1)
+    fair = (fair | ~seen).view(-1)
+    if sides is None:
+        return mean, total.rsqrt(), fair
+    total, prior = total / worse, 1 / change
+    bright = (mean * total + around[:, 0] * prior) / (total + prior) - empty
+    return bright, (total + prior).rsqrt(), fair

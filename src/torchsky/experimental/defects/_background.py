@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -92,9 +93,10 @@ def _measure(data: Tensor, good: Tensor) -> tuple[Tensor, Tensor]:
     side = _CELL // _STRIDE
     sample = slice(_STRIDE // 2, None, _STRIDE)
     values = torch.where(good[sample, sample], data[sample, sample], torch.inf)
-    rows, columns = values.shape
-    values = F.pad(values, (0, -columns % side, 0, -rows % side), value=torch.inf)
-    gy, gx = values.shape[0] // side, values.shape[1] // side
+    # The last cells may hold no sample at all, yet they must cover the last pixels.
+    gy, gx = (math.ceil(size / _CELL) for size in data.shape)
+    room = (0, gx * side - values.shape[1], 0, gy * side - values.shape[0])
+    values = F.pad(values, room, value=torch.inf)
     cells = values.view(gy, side, gx, side).permute(0, 2, 1, 3)
     ranked = cells.reshape(gy * gx, side * side).sort(1).values
     high = torch.isfinite(ranked).sum(1)

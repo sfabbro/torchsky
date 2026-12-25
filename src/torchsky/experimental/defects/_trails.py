@@ -10,15 +10,18 @@ that were not used to set them: the guide has the counts.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import replace
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from ..._robust import MAD_TO_SIGMA
 from ._background import Amplifiers
 from ._detector import bounded
-from ._fit import NARROW, Line, LineKind, fit_candidate, strip
+from ._fit import NARROW, Line, LineKind, fit_bright, fit_candidate, strip
 from ._light import measure_light
 from ._votes import (
     BIN,
@@ -38,17 +41,46 @@ from ._votes import (
 VOTE = 4.0
 
 # Rounds of the search. Each one takes one line out, with its wings, and looks again. More
-# of them found nothing real on 908 random detectors.
-_ROUNDS = 4
+# of them found nothing real on 908 random detectors. A round that finds a trail is not
+# counted, up to so many, because the satellites of a train come one after the other.
+_ROUNDS, _TRAIN = 4, 30
 # Candidates that are fitted in a round.
 _FITTED = 5
 # What a candidate needs over its whole chord, or over a strip of it, to be fitted.
 _CHORD, _STEADY, _STRIP = 5.0, 0.35, 11.0
+# What the chord of a trail needs after the fit if it runs from border to border, and what it
+# needs if its light is uneven. In a crowded field a row of stars reaches 4.7.
+_FITTED_CHORD, _UNEVEN_CHORD = 4.5, 6.0
 # A mirror of 3.6 m focused at infinity blurs anything beyond 60 km to less than this
 # many pixels of 0.187 arcsec.
 _WIDEST = 66.0
+# A line that stands this far above the scatter of its parallels, from border to border, is
+# a trail also if its light is uneven, as that of a satellite that turns. A row of stars
+# does not get there, because half of the line must have the light.
+_PLAIN = 10.0
+# A satellite that turns may light up on a part of the chord only. Such a flash is narrow, it
+# stands this far above the noise and the scatter of its parallels, and half of its light is
+# in its ordinary pixels.
+_FLASH, _FLASH_PLAIN, _FLASH_SOLID = 25.0, 8.0, 0.5
+# It is so many times longer than wide. The thinnest galaxy discs have a scale length of some
+# 14 times their scale height. On their edge, and 100 times as bright as the noise, they
+# reach 115.
+_FLASH_LONG = 150
+# The spikes of stars, and what runs along rows and columns, are within five degrees of them.
+_SLANTED = math.tan(math.radians(5))
+# A star that is this wide at full well has a spike that keeps its light across a detector.
+_GIANT = 100
+# Full wells that follow a line for so many times their width are its own. A line at five
+# degrees leaves the charge that ran along a column after 11.4 widths, and 6,000 lines drawn
+# through the wells of real stars reached 13.
+_FOLLOWS = 15
+# Nearer to the columns or the rows the charge of a star stays with a line for longer, until
+# the line has moved by its width. The wells of a trail have to move by so many of them.
+_MOVES = 2.0
+# A line that is shorter than this many pixels may be a source.
+SHORTEST = 300
 # The kinds that are taken out of the image before the next round.
-_SURE = ("trail", "ray", "spike", "axis")
+_SURE = ("trail", "ray", "spike", "fading", "axis")
 
 
 def find_lines(
@@ -58,6 +90,7 @@ def find_lines(
     *,
     stars: float | None = None,
     wells: Tensor | None = None,
+    known: Iterable[Line] = (),
 ) -> list[Line]:
     """All straight lines of light of one detector, each with its kind.
 
@@ -67,22 +100,25 @@ def find_lines(
         amplifiers: columns of each amplifier.
         stars: width of the stars in pixels, if it is known.
         wells: ``(H, W)`` Boolean, ``True`` for full wells.
+        known: trails that are known. Their light is measured, and the search leaves their
+            pixels out.
 
     Returns:
-        The lines, in the order in which they were found.
+        The lines, in the order in which they were found, after those that were known.
     """
     weight = weight.clone()
-    votes = bounded(residual, VOTE) * weight
     shape = (residual.shape[0], residual.shape[1])
     found: list[Line] = []
+    for line in known:
+        found.append(with_light(residual, weight, line))
+        take_out(found[-1], weight)
+    votes = bounded(residual, VOTE).mul_(weight)
     tried: list[Candidate] = []
     chance: dict[Scale, float] = {}
-    for _ in range(_ROUNDS):
+    rounds = trails = 0
+    while rounds < _ROUNDS and trails < _TRAIN:
         coarse = binned(votes, weight, BIN)
-        bins = (
-            coarse[0] / coarse[1].clamp_min(4.0).sqrt(),
-            (coarse[1] > BIN * BIN / 2).to(votes.dtype),
-        )
+        bins = _with_unit_noise(*coarse)
         ridges = {s: ridge_votes(*coarse, s, amplifiers) for s in SCALES}
         candidates: list[Candidate] = []
         for scale, ridge in ridges.items():
@@ -109,7 +145,9 @@ def find_lines(
             where = torch.tensor([ends], device=residual.device)
             whole, _, steady = judge(where, ridges[scale])[0].tolist()
             line = replace(line, chord=whole / chance[scale], steady=steady)
-            kind = classify(residual, weight, line, stars=stars, wells=wells)
+            kind = classify(
+                residual, weight, line, amplifiers, stars=stars, wells=wells
+            )
             line = replace(line, kind=kind)
             if kind in _SURE:
                 taken = line = with_light(residual, weight, line)
@@ -118,10 +156,63 @@ def find_lines(
                 break
         if taken is None:
             break
-        rows, columns = wake(taken, shape, residual.device)
+        trails += taken.kind == "trail"
+        rounds += taken.kind != "trail"
+        rows, columns = _wake(taken, shape, residual.device)
         weight[rows, columns] = 0
         votes[rows, columns] = 0
     return found
+
+
+def find_full_trails(
+    residual: Tensor,
+    weight: Tensor,
+    wells: Tensor,
+    amplifiers: Amplifiers,
+) -> list[Line]:
+    """Trails that fill the wells along most of their length.
+
+    The other searches leave full wells out, with the charge that ran from them along the
+    columns. Beside such a trail they would see two faint ones. So it is found on the map of
+    the full wells, and fitted with them in.
+
+    Args:
+        residual: ``(H, W)`` data minus sky, in units of the noise.
+        weight: ``(H, W)`` one for a value to use, zero otherwise, with the full wells in it.
+        wells: ``(H, W)`` Boolean, ``True`` for full wells.
+        amplifiers: columns of each amplifier.
+
+    Returns:
+        The trails with their light. In full wells it is what the pixels hold.
+    """
+    # Whatever is that long lies on at least half as many rows or columns.
+    if max(int(wells.any(d).sum()) for d in (0, 1)) < SHORTEST / 2:
+        return []
+    # One full well fills its bin, because a trail that just reaches full well has few.
+    full, count = binned(wells * weight, weight, BIN)
+    coarse = VOTE * BIN * BIN * (full > 0), count
+    bins = _with_unit_noise(*coarse)
+    # Nothing else is on this map, so one scale does for any width.
+    ridges = ridge_votes(*coarse, SCALES[1], amplifiers)
+    found: list[Line] = []
+    for candidate in _chosen(propose(ridges, SCALES[1]), []):
+        line = fit_candidate(residual, weight, bins, candidate, sure=True)
+        if line is None or not fills_wells(wells, line):
+            continue
+        line = fit_bright(residual, weight, line)
+        if line is None or any(same_line(line, other) for other in found):
+            continue
+        line = replace(
+            line, kind="trail", chord=candidate.chord, steady=candidate.steady
+        )
+        found.append(with_light(residual, weight, line))
+    return found
+
+
+def _with_unit_noise(total: Tensor, count: Tensor) -> tuple[Tensor, Tensor]:
+    """Sums over bins, divided by their noise, and one for each bin that is half full."""
+    used = (count > BIN * BIN / 2).to(total.dtype)
+    return total / count.clamp_min(4.0).sqrt(), used
 
 
 def _chosen(candidates: list[Candidate], tried: list[Candidate]) -> list[Candidate]:
@@ -165,7 +256,7 @@ def with_light(residual: Tensor, weight: Tensor, line: Line) -> Line:
     return replace(line, light=light)
 
 
-def wake(
+def _wake(
     line: Line, shape: tuple[int, int], device: torch.device
 ) -> tuple[Tensor, Tensor]:
     """Rows and columns of the pixels that a line leaves unusable for the next search."""
@@ -173,6 +264,12 @@ def wake(
     half = max(6.0, 1.5 * line.fwhm, radius + 2)
     rows, columns, _, _ = line.path.pixels(shape, half, device, room=32)
     return rows, columns
+
+
+def take_out(line: Line, weight: Tensor) -> None:
+    """Set the weight of the pixels near a line to zero, in place."""
+    rows, columns = _wake(line, (weight.shape[0], weight.shape[1]), weight.device)
+    weight[rows, columns] = 0
 
 
 def same_line(one: Line, other: Line, within: float = 8.0) -> bool:
@@ -189,6 +286,7 @@ def classify(
     residual: Tensor,
     weight: Tensor,
     line: Line,
+    amplifiers: Amplifiers,
     *,
     stars: float | None = None,
     wells: Tensor | None = None,
@@ -199,6 +297,7 @@ def classify(
         residual: ``(H, W)`` data minus sky, in units of the noise.
         weight: ``(H, W)`` one for a value to use, zero otherwise.
         line: the line, with its ``chord`` and ``steady``.
+        amplifiers: columns of each amplifier.
         stars: width of the stars in pixels, if it is known.
         wells: ``(H, W)`` Boolean, ``True`` for full wells.
 
@@ -209,14 +308,21 @@ def classify(
     if hugs_border(line, shape):
         return "axis"
     kind = _shape_kind(line, stars, wells)
+    if kind == "peaked" and _lit_all_along(line):
+        kind = "trail" if _prominence(residual, weight, line) > _PLAIN else kind
+    if kind in ("peaked", "partial", "weak") and _flashes(residual, weight, line):
+        star = kind == "weak" and wells is not None and through_star(wells, line)
+        kind = "spike" if star else "trail"
     if kind != "trail":
         return kind
+    if _follows_step(line, amplifiers):
+        return "axis"
     if _fades_from_border(line, shape):
-        return "spike"
+        return "fading"
     wide = line.fwhm > NARROW
     if _solid(residual, weight, line) < (0.5 if wide else 0.35):
         return "peaked"
-    if line.peak < 2 and _prominence(residual, weight, line) < 4:
+    if line.peak < 2 and _prominence(residual, weight, line, others=True) < 4:
         return "peaked"
     return "trail"
 
@@ -234,7 +340,7 @@ def _shape_kind(line: Line, stars: float | None, wells: Tensor | None) -> LineKi
         least, shortest = 6, 10
     if line.snr < least or line.support < 0.6:
         return "weak"
-    if line.length < max(shortest * line.fwhm, 300):
+    if line.length < max(shortest * line.fwhm, SHORTEST):
         return "blob"
     if aligned(line.start, line.end, line.fwhm):
         return "axis"
@@ -244,7 +350,7 @@ def _shape_kind(line: Line, stars: float | None, wells: Tensor | None) -> LineKi
     sharp = stars is not None and line.fwhm < 0.72 * stars
     if sharp and line.snr > 20 and line.length < 800:
         return "ray"
-    if line.contrast > 1.5 and wells is not None and _through_star(wells, line):
+    if line.contrast > 1.5 and wells is not None and through_star(wells, line):
         return "spike"
     if _crosses(line) or _stops(line):
         return "trail"
@@ -255,12 +361,22 @@ def _shape_kind(line: Line, stars: float | None, wells: Tensor | None) -> LineKi
 
 def _crosses(line: Line) -> bool:
     """It runs from border to border, and its light is even enough."""
+    least = 0.45 if line.chord > _UNEVEN_CHORD else 0.7
     even = (
-        (line.contrast < 3.2 and line.steady > 0.45)
+        (line.contrast < 3.2 and line.steady > least)
         or (line.contrast < 5 and line.steady > 0.7 and line.support > 0.8)
         or (line.steady > 0.9 and line.length > 1000)
     )
-    return line.stops == 0 and line.chord > 4.5 and even
+    # A line that is very bright and wide fills the votes beside it, and its chord tells
+    # nothing.
+    clear = line.snr > 100 and line.support > 0.9 and line.contrast < 1.5
+    return line.stops == 0 and ((line.chord > _FITTED_CHORD and even) or clear)
+
+
+def _lit_all_along(line: Line) -> bool:
+    """It runs from border to border and has light in most places, if not as much in each."""
+    lit = line.support > 0.9 or (line.support > 0.75 and line.steady > 0.45)
+    return line.stops == 0 and line.chord > _FITTED_CHORD and lit
 
 
 def _stops(line: Line) -> bool:
@@ -269,7 +385,7 @@ def _stops(line: Line) -> bool:
     even = line.steady > 0.6 and line.support > 0.75 and line.contrast < 10
     if line.stops == 2 or not even:
         even = line.steady > 0.8 and line.support > 0.85
-    return line.chord > 7 and line.fwhm <= NARROW and even
+    return line.chord > 7.5 and line.fwhm <= NARROW and even
 
 
 def short_and_even(line: Line) -> bool:
@@ -283,6 +399,19 @@ def short_and_even(line: Line) -> bool:
     return line.snr > 25 and even and line.fwhm < 15
 
 
+def _flashes(residual: Tensor, weight: Tensor, line: Line) -> bool:
+    """A satellite that turns, lit for a part of the chord or unevenly."""
+    (xa, ya), (xb, yb) = line.start, line.end
+    across, along = sorted((abs(xb - xa), abs(yb - ya)))
+    clear = line.snr > _FLASH and line.fwhm <= NARROW and across > _SLANTED * along
+    return (
+        clear
+        and line.length > _FLASH_LONG * line.fwhm
+        and _solid(residual, weight, line) > _FLASH_SOLID
+        and _prominence(residual, weight, line) > _FLASH_PLAIN
+    )
+
+
 def hugs_border(line: Line, shape: tuple[int, int]) -> bool:
     """It runs along the border of the detector, never further from it than its width."""
     rows, columns = shape
@@ -292,9 +421,17 @@ def hugs_border(line: Line, shape: tuple[int, int]) -> bool:
     return furthest < max(2 * line.fwhm, 16)
 
 
+def _follows_step(line: Line, amplifiers: Amplifiers) -> bool:
+    """It runs where two amplifiers meet, never further from there than its width. Inside a
+    nebula the sky of one of them does not go on in the other."""
+    ends, limit = (line.start[0], line.end[0]), max(2 * line.fwhm, 16)
+    return any(max(abs(x - a) for x in ends) < limit for a, _ in amplifiers[1:])
+
+
 def _fades_from_border(line: Line, shape: tuple[int, int]) -> bool:
-    """Bright at the border of the detector, then fainter until it is lost: the spike of a
-    star that is not on this detector. A satellite keeps its light."""
+    """Bright at the border of the detector, then fainter until it is lost, and it falls
+    fastest where it is brightest: the spike of a star that is not on this detector. A
+    satellite keeps its light, or loses it all at once."""
     if not line.stops or len(line.brightness) < 9:
         return False
     first, middle, last = (float(b.median()) for b in line.brightness.tensor_split(3))
@@ -305,31 +442,80 @@ def _fades_from_border(line: Line, shape: tuple[int, int]) -> bool:
     # Error of the median of a third.
     error = 1.25 * float(line.error.median()) * math.sqrt(3 / len(line.brightness))
     falls = bright > 1.7 * faint and bright - faint > 4 * error
-    return border < 100 and falls and bright > middle > faint - error
+    early = faint - error < middle < faint + 0.65 * (bright - faint)
+    return border < 100 and falls and early
 
 
-def _through_star(wells: Tensor, line: Line, reach: int = 60, half: int = 150) -> bool:
-    """It passes through the middle of a saturated star, and fades away from it or stops on
-    the detector: a diffraction spike."""
+class _Star(NamedTuple):
+    """The full wells at the place on a line that has most of them."""
+
+    place: int  # the row or column
+    length: float  # along the line
+    middle: float  # distance of their middle from the centre of the line
+
+
+def _wells_beside(wells: Tensor, line: Line, reach: int) -> Tensor:
+    """The full wells within ``reach`` of the line, as :func:`strip` lays them out."""
     used = wells.new_ones((), dtype=torch.float32).expand(wells.shape)
-    full, _ = strip(wells.to(torch.float32), used, line.path, reach)
+    full, inside = strip(wells.to(torch.float32), used, line.path, reach)
+    return full * inside
+
+
+def _star_on(
+    wells: Tensor, line: Line, reach: int = 60, half: int = 150
+) -> _Star | None:
+    """The full wells within ``reach`` of the line, on ``half`` rows to either side of the
+    place with most of them."""
+    full = _wells_beside(wells, line, reach)
     centre = full[:, reach - 2 : reach + 3].sum(1)
     centre = F.avg_pool1d(centre[None, None], 33, 1, 16)[0, 0]
     if float(centre.max()) < 0.2:
-        return False
+        return None
     place = int(centre.argmax())
     across = full[max(place - half, 0) : place + half + 1].sum(0)
-    size = float(across.max())
+    length = float(across.max())
     offset = torch.arange(-reach, reach + 1, device=full.device)
-    middle = float((offset * across**2).sum() / (across**2).sum()) if size else 0.0
-    if size < 6 or abs(middle) >= 3 + 0.1 * size:
+    middle = float((offset * across**2).sum() / (across**2).sum()) if length else 0.0
+    return _Star(place, length, middle)
+
+
+def fills_wells(wells: Tensor, line: Line) -> bool:
+    """Full wells go on along it for much further than they are wide, so they are its own.
+    The charge that runs from a star does the same, but along the columns, or along the rows
+    once it has reached the register that reads them, and not across them. A line through two
+    stars leaves the wells of the first one before it gets to the second."""
+    reach, window, gap = 150, 5, 17
+    full = _wells_beside(wells, line, reach)
+    centre = full[:, reach - window // 2 : reach + window // 2 + 1].amax(1)[None, None]
+    # The wells of a trail that just fills them come and go with its place on the pixels.
+    centre = F.max_pool1d(centre, gap, 1, gap // 2)
+    closed = -F.max_pool1d(-centre, gap, 1, gap // 2)[0, 0]
+    ends = torch.where(closed == 0)[0]
+    ends = torch.cat((ends.new_tensor([-1]), ends, ends.new_tensor([len(closed)])))
+    longest = int((ends[1:] - ends[:-1]).argmax())
+    first, last = int(ends[longest]) + 1, int(ends[longest + 1]) - 1
+    if last < first:
         return False
-    away = (line.places - place).abs()
+    width = float(full[first : last + 1].sum(1).mean()) + window
+    moved = abs(line.path.centre(last) - line.path.centre(first))
+    return last - first + 1 > _FOLLOWS * width and moved > _MOVES * width
+
+
+def through_star(wells: Tensor, line: Line) -> bool:
+    """It passes through the middle of a saturated star, and fades away from it or stops on
+    the detector: a diffraction spike. That of a giant star may do neither."""
+    star = _star_on(wells, line)
+    if star is None or star.length < 6 or fills_wells(wells, line):
+        return False
+    size = star.length
+    if abs(star.middle) >= 3 + 0.1 * size:
+        return False
+    away = (line.places - star.place).abs()
     near = (away > size / 2 + 40) & (away < size / 2 + 400)
     far = away > size / 2 + 400
     if near.sum() < 3:
         return False  # nothing beside the star, so not its spike
-    if line.stops or far.sum() < 5:
+    if line.stops or far.sum() < 5 or size > _GIANT:
         return True
     light = line.brightness
     return float(light[far].median()) < 0.6 * float(light[near].median())
@@ -379,17 +565,24 @@ def _solid(residual: Tensor, weight: Tensor, line: Line, parts: int = 8) -> floa
 
 
 def _prominence(
-    residual: Tensor, weight: Tensor, line: Line, times: int = 8, parts: int = 8
+    residual: Tensor,
+    weight: Tensor,
+    line: Line,
+    *,
+    others: bool = False,
+    times: int = 8,
+    parts: int = 8,
 ) -> float:
     """Height of a faint line over the scatter of the same average beside it.
 
-    Fringes, halos and ripples of the sky make many parallel ridges. A trail makes one.
+    Fringes, halos and ripples of the sky make many parallel ridges. A trail makes one, and
+    satellites that fly together make a few: with ``others`` these do not count.
     """
     width = line.fwhm
     reach = int(times * width) + 2
     lit = slice(line.path.first, line.path.last + 1)
     values, used = (q[lit] for q in strip(residual, weight, line.path, reach))
-    used = used * (values.abs() < 4)
+    used = used * (values.abs() < max(4.0, 2 * line.peak))  # not the stars
     count = torch.stack([u.sum(0) for u in used.tensor_split(parts)])
     total = torch.stack([v.sum(0) for v in (values * used).tensor_split(parts)])
     enough = count > 0.25 * len(values) / parts
@@ -408,4 +601,7 @@ def _prominence(
     if len(beside) <= 4 * size:
         return math.inf  # nothing to compare it with
     top = level[away <= max(1, 0.3 * width)].max()
-    return float((top - beside.median()) / beside.std().clamp_min(1e-6))
+    middle, scatter = beside.median(), beside.std()
+    if others:
+        scatter = scatter.minimum(MAD_TO_SIGMA * (beside - middle).abs().median())
+    return float((top - middle) / scatter.clamp_min(1e-6))

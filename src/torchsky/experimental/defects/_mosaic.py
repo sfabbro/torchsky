@@ -24,11 +24,12 @@ from ...wcs.core import _sky_wcs
 from ._defects import Defects
 from ._fit import NARROW, OFFSETS, Line, fit_line
 from ._light import measure_light
-from ._trails import hugs_border, same_line, short_and_even, wake
+from ._trails import hugs_border, same_line, short_and_even, take_out
 from ._votes import Point, chord, distance
 
-# Signal-to-noise ratio of the best piece of a trail that is followed, and of a new piece.
-_KNOWN, _TAKEN = 8.0, 5.0
+# Signal-to-noise ratio of the best piece of a trail that is followed, of a new piece, and of
+# one that is no accident even if only a part of the detector shows it.
+_KNOWN, _TAKEN, _CLEAR = 8.0, 5.0, 15.0
 # A chord shorter than this many pixels is not looked at. The segments of the fit are short
 # on short chords.
 _SHORTEST, _LONG = 60.0, 400.0
@@ -349,12 +350,12 @@ def _follow(
             continue
         if residual is None or weight is None:
             residual, weight = _residual(image, defects, known)
-        here = _fit_crossing(residual, weight, place)
+        here = _fit_crossing(residual, weight, place) or _refused(lines, place)
         if here is None or any(same_line(here, o) for o in known + new):
             continue
         here = replace(here, kind="trail", linked=True)
         here = replace(here, light=measure_light(residual, weight, here))
-        _take_out(here, weight)
+        take_out(here, weight)
         new.append(here)
     return new
 
@@ -362,7 +363,7 @@ def _follow(
 def _fit_crossing(residual: Tensor, weight: Tensor, place: _Crossing) -> Line | None:
     """The line at the place where it is expected, if it looks like the known trail."""
     length = math.dist(place.start, place.end)
-    width = max(place.fwhm, 5.0)
+    width = max(place.fwhm, 3.0)
     # The first round of the fit looks as far as a piece may lie from the trail.
     step = (_NEAR + width / 2) / OFFSETS * 6 / width
     here = fit_line(
@@ -387,10 +388,26 @@ def _fit_crossing(residual: Tensor, weight: Tensor, place: _Crossing) -> Line | 
     even = (here.support > 0.6 and contrast < 3) or (
         here.support > 0.8 and contrast < 10
     )
-    # The exposure may start or end while the satellite is here.
-    if (even and here.length > length / 2) or short_and_even(here):
+    # The exposure may start or end while the satellite is here, or it flashes.
+    part = here.snr > _CLEAR and here.support > 0.7 and contrast < 6
+    part = part and here.length > max(10 * here.fwhm, 200)
+    if (even and here.length > length / 2) or short_and_even(here) or part:
         return here
     return None
+
+
+def _refused(lines: Sequence[Line], place: _Crossing) -> Line | None:
+    """The clearest line that the search saw at this place and refused by itself. A satellite
+    that turns has any brightness there, so only the width has to agree."""
+    there = [
+        line
+        for line in lines
+        if line.kind in ("fading", "partial", "peaked")
+        and line.snr > _KNOWN
+        and 0.5 < line.fwhm / place.fwhm < 2
+        and place.holds(line)
+    ]
+    return max(there, key=lambda line: line.snr, default=None)
 
 
 def _residual(
@@ -409,16 +426,11 @@ def _residual(
             residual[:, first:last] -= offset[:, None]
     weight = clean.to(residual.dtype)
     for line in known:
-        _take_out(line, weight)
+        take_out(line, weight)
     return residual, weight
-
-
-def _take_out(line: Line, weight: Tensor) -> None:
-    rows, columns = wake(line, (weight.shape[0], weight.shape[1]), weight.device)
-    weight[rows, columns] = 0
 
 
 def _replaced(line: Line, new: Sequence[Line]) -> bool:
     """Whether a line that was refused is one that has now been followed."""
-    refused = line.kind in ("weak", "partial", "peaked", "blob", "band")
+    refused = line.kind in ("weak", "partial", "peaked", "fading", "blob", "band")
     return refused and any(same_line(line, o) for o in new)
