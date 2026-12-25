@@ -17,6 +17,8 @@ from . import healpix as _healpix
 from ._pixwin import LMAX_PER_NSIDE as _PIXWIN_LMAX_PER_NSIDE
 from ._pixwin import MAX_NSIDE as _PIXWIN_MAX_NSIDE
 from ._pixwin import computed_pixwin as _computed_pixwin
+from ._spectral_layout import _integer_sqrt
+from ._spectral_weights import _unseen
 
 
 def _spectral():
@@ -232,10 +234,9 @@ def bl2beam(bl: Tensor | list[float], theta: Tensor | list[float]) -> Tensor:
         raise ValueError("bl must be 1D")
     if bl_t.numel() == 0:
         raise ValueError("bl must be non-empty")
-    x = torch.cos(theta_t.reshape(-1))
     lmax = int(bl_t.numel() - 1)
     # p contains Y_l0 = sqrt((2l+1)/4pi) * P_l
-    p = _spectral()._legendre_l_sequence(0, x, lmax)
+    p = _spectral()._legendre_l_sequence(0, theta_t.reshape(-1), lmax)
     # b(theta) = sum_l [ (2l+1)/4pi * bl * P_l ]
     #          = sum_l [ sqrt((2l+1)/4pi) * bl * Y_l0 ]
     ell = torch.arange(lmax + 1, dtype=torch.float64)
@@ -261,9 +262,8 @@ def beam2bl(
     order = torch.argsort(th_t)
     th_s = th_t.index_select(0, order)
     b_s = b_t.index_select(0, order)
-    x = torch.cos(th_s)
     # p contains Y_l0 = sqrt((2l+1)/4pi) * P_l
-    p = _spectral()._legendre_l_sequence(0, x, ll)
+    p = _spectral()._legendre_l_sequence(0, th_s, ll)
     # bl = 2pi * integral [ b(theta) * P_l(theta) * sin(theta) dtheta ]
     #    = 2pi * sqrt(4pi/(2l+1)) * integral [ b(theta) * Y_l0(theta) * sin(theta) dtheta ]
     integrand = p * (b_s * torch.sin(th_s)).unsqueeze(0)
@@ -294,7 +294,7 @@ def _infer_field_count_from_ncls(n_cls: int) -> int:
     if n_cls <= 0:
         raise ValueError("number of spectra must be positive")
     disc = 1 + (8 * n_cls)
-    root = int(math.isqrt(disc))
+    root = _integer_sqrt(disc)
     if root * root != disc:
         raise ValueError("cannot infer number of fields from number of spectra")
     n = (root - 1) // 2
@@ -643,8 +643,12 @@ def smoothmap(
     gal_cut: float = 0.0,
     datapath: str | os.PathLike[str] | None = None,
 ) -> Tensor:
-    """Smooth HEALPix map(s) with scalar or polarized beam."""
+    """Smooth HEALPix map(s) with scalar or polarized beam.
+
+    Pixels that hold ``UNSEEN`` count as zero and stay ``UNSEEN``, as in healpy.
+    """
     rows, single = _spectral()._map_to_rows(map_values)
+    gaps = _unseen(rows)
     npix = int(rows.shape[1])
     ns = _healpix.npix2nside(npix) if nside is None else int(nside)
     ll = int(3 * ns - 1 if lmax is None else lmax)
@@ -679,7 +683,7 @@ def smoothmap(
         alm_sm = smoothalm(
             alm, lmax=ll, mmax=mm, fwhm_rad=fwhm_use, beam=beam_use, pol=True
         )
-        return _spectral().alm2map(
+        sm = _spectral().alm2map(
             alm_sm,
             nside=ns,
             lmax=ll,
@@ -688,6 +692,7 @@ def smoothmap(
             pol=True,
             pixwin=False,
         )
+        return torch.where(gaps, _healpix.UNSEEN, sm)
 
     alm = _spectral().map2alm(
         rows,
@@ -714,4 +719,5 @@ def smoothmap(
         pol=False,
         pixwin=False,
     )
+    sm = torch.where(gaps, _healpix.UNSEEN, sm)
     return sm[0] if single else sm

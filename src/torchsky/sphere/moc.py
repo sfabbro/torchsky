@@ -1124,11 +1124,15 @@ class MOC:
         lon_deg: Tensor | list[float],
         lat_deg: Tensor | list[float],
         max_order: int = 10,
+        inclusive: bool = False,
     ) -> "MOC":
         """Create a MOC from a simple spherical polygon.
 
         Convex and non-convex simple polygons are supported. Interior cells are
-        kept coarse; only the boundary is subdivided to ``max_order``.
+        kept coarse; only the boundary is subdivided to ``max_order``. A boundary
+        cell is kept when its centre lies inside the polygon. With ``inclusive``
+        every boundary cell is kept, so that the MOC covers the whole polygon,
+        as :meth:`from_circle` does by default.
         """
         order = int(max_order)
         _nside_from_max_order(order)
@@ -1136,6 +1140,7 @@ class MOC:
             _as_geom_tensor(lon_deg),
             _as_geom_tensor(lat_deg),
             order,
+            inclusive=inclusive,
         )
         return cls(uniq)
 
@@ -1145,7 +1150,8 @@ class MOC:
 
         Pixelized regions preserve their current resolution by default. Other
         regions are pixelized at ``2**max_order`` in NESTED ordering before
-        conversion to UNIQ, defaulting to order 10 when ``max_order`` is omitted.
+        conversion to UNIQ, defaulting to order 10 when ``max_order`` is omitted:
+        the MOC holds the pixels whose centre lies inside the region.
         Pass a matching ``max_order`` with a ``PixelizedRegion`` to assert the
         expected resolution.
         """
@@ -1496,6 +1502,8 @@ def _wcs_perimeter_lonlat(
     *,
     edge_steps: int = 16,
 ) -> tuple[Tensor, Tensor, int, int]:
+    from ..wcs.core import _sky_wcs
+
     if shape is None:
         arr_shape = getattr(wcs, "array_shape", None)
         if arr_shape is not None and len(arr_shape) >= 2:
@@ -1533,7 +1541,7 @@ def _wcs_perimeter_lonlat(
             y1 - t * (y1 - y0),
         ]
     )
-    ra, dec = wcs.pixel_to_world(xs, ys)
+    ra, dec = _sky_wcs(wcs).pixel_to_world(xs, ys)
     return ra.reshape(-1), dec.reshape(-1), H, W
 
 
@@ -1786,6 +1794,8 @@ class BMOC:
         mask: Tensor | None = None,
     ) -> "BMOC":
         """Build a BMOC from a 2D WCS footprint (and optional valid-pixel mask)."""
+        from ..wcs.core import _sky_wcs
+
         order = int(max_order)
         nside = _nside_from_max_order(order)
         if mask is not None:
@@ -1799,7 +1809,7 @@ class BMOC:
             if not dtype.is_floating_point:
                 dtype = torch.float32 if device.type == "mps" else torch.float64
             yy, xx = torch.nonzero(mask_t.to(device=device), as_tuple=True)
-            ra, dec = wcs.pixel_to_world(xx.to(dtype), yy.to(dtype))
+            ra, dec = _sky_wcs(wcs).pixel_to_world(xx.to(dtype), yy.to(dtype))
             valid = torch.isfinite(ra) & torch.isfinite(dec)
             if not bool(valid.any()):
                 return cls.empty()

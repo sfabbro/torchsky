@@ -35,7 +35,8 @@ from .image_plane_common import (
 )
 from .planning import plan
 from .windowing import _build_target_world_grid
-from ..wcs import WCS
+from ..wcs.core import WCS, _sky_wcs
+from .._robust import nan_median, nan_median_and_sigma
 from ..device import _to
 
 
@@ -61,7 +62,7 @@ def _plane_frame_wcs(wcs: WCS, target_hdr: Mapping[str, Any]) -> WCS:
             header[key] = ctype[:-4]
         elif ctype.upper().endswith("-TPV"):
             header[key] = ctype[:-3] + "TAN"
-    return WCS(header)
+    return _sky_wcs(header)
 
 
 def _load_existing_observation_valid_mask(
@@ -252,7 +253,7 @@ def detect_outliers(
             valid_variance = torch.isfinite(var_tot) & (var_tot > 0.0)
             noise_sigma = torch.where(
                 valid_variance,
-                float(s_eff) * torch.sqrt(torch.clamp(var_tot, min=1e-12)),
+                float(s_eff) * torch.sqrt(var_tot),
                 torch.full_like(var_tot, float("inf")),
             )
         elif (
@@ -261,7 +262,7 @@ def detect_outliers(
         ) or obs.weight_is_inverse_variance:
             noise_sigma = torch.where(
                 cal_w > 0.0,
-                torch.rsqrt(torch.clamp(cal_w, min=1e-12)),
+                torch.rsqrt(cal_w),
                 torch.full_like(cal_img, float("inf")),
             )
         if noise_sigma is None and cfg.parity_mode:
@@ -395,16 +396,14 @@ def _robust_scalar_sky(
     for _ in range(max(int(clip_iterations), 1)):
         if vals.numel() < 3:
             break
-        med = torch.median(vals)
-        mad = torch.median(torch.abs(vals - med))
-        sigma = 1.482602218505602 * mad
-        if float(sigma.item()) <= 1e-12:
+        med, sigma = nan_median_and_sigma(vals)
+        if float(sigma) == 0.0:
             break
         keep = torch.abs(vals - med) <= float(clip_sigma) * sigma
         if not bool(keep.any()) or int(keep.sum().item()) == int(vals.numel()):
             break
         vals = vals[keep]
-    return float(torch.median(vals).item())
+    return float(nan_median(vals))
 
 
 def match_sky(
@@ -589,7 +588,7 @@ def match_sky(
 
     if corrector_mode == "planar":
         planes = corrector.fit_planes(images, masks)
-        coadd_wcs = WCS(target_hdr)
+        coadd_wcs = _sky_wcs(target_hdr)
         # Fallback frame for observations with pixels the target's distortion
         # inverse cannot reach: the undistorted target projection.
         plane_wcs = _plane_frame_wcs(coadd_wcs, target_hdr)
@@ -601,7 +600,7 @@ def match_sky(
                 img, hdr = load_observation_image_and_header(obs, device=read_dev)
                 img_dev = _to(img, device=map_device, dtype=torch.float32)
                 s_eff = _effective_observation_photometric_scale(obs, hdr)
-                obs_wcs = WCS(hdr)
+                obs_wcs = _sky_wcs(hdr)
                 obs_shape = (int(img_dev.shape[0]), int(img_dev.shape[1]))
                 ra_grid, dec_grid = _build_target_world_grid(
                     obs_wcs, obs_shape[0], obs_shape[1], device=map_device

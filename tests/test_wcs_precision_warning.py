@@ -61,3 +61,30 @@ def test_moving_to_mps_warns_for_sub_arcsecond_pixels():
     with warnings.catch_warnings():
         warnings.simplefilter("error", PrecisionWarning)
         _wcs(1.0).to("mps")
+
+
+@pytest.mark.parametrize("projection", ["TAN", "SIN", "ZEA", "CAR"])
+def test_float32_keeps_its_precision_next_to_the_pole(projection, monkeypatch):
+    header = {
+        "NAXIS": 2,
+        "CTYPE1": f"RA---{projection}",
+        "CTYPE2": f"DEC--{projection}",
+        "CRPIX1": 500.0,
+        "CRPIX2": 500.0,
+        "CRVAL1": 150.0,
+        "CRVAL2": 89.99,
+        "CDELT1": -1e-4,
+        "CDELT2": 1e-4,
+    }
+    x, y = torch.meshgrid(*[torch.arange(0.0, 1000.0, 13.0)] * 2, indexing="xy")
+    ra, dec = WCS(header).pixel_to_world(x.double(), y.double())
+    assert float(dec.max()) > 89.999
+    single = WCS(header)  # as on MPS
+    monkeypatch.setattr(single, "_wcs_coord_dtype", lambda device: torch.float32)
+    single._setup_tensors()
+    ra32, dec32 = single._pixel_to_world_2d_core(x, y, 0.0)
+    assert dec32.dtype == torch.float32
+    # An ulp of 90 degrees is 7.6e-6 degrees.
+    assert float((dec32 - dec).abs().max()) < 3e-5
+    east = (ra32 - ra + 180.0).remainder(360.0) - 180.0
+    assert float((east * torch.deg2rad(dec).cos()).abs().max()) < 3e-5

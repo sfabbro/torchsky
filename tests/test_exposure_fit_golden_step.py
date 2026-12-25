@@ -107,10 +107,10 @@ def test_golden_step():
             p, eps = params[n], 1e-6
             with torch.no_grad():
                 p[idx] += eps
-            lp = float(_loss(model, exps, cfg, pool, items))
+            lp = float(_loss(model, exps, cfg, pool, items).detach())
             with torch.no_grad():
                 p[idx] -= 2 * eps
-            lm = float(_loss(model, exps, cfg, pool, items))
+            lm = float(_loss(model, exps, cfg, pool, items).detach())
             with torch.no_grad():
                 p[idx] += eps
             fd, ad = (lp - lm) / (2 * eps), float(grads[n][idx])

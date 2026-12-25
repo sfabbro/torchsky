@@ -10,9 +10,11 @@ from torchsky.sphere import (
     alm2lonlat,
     alm2lonlat_spin,
     alm2map,
+    alm2map_spin,
     alm_index,
     alm_size,
     map2alm,
+    map2alm_spin,
 )
 from torchsky.sphere.sht import (
     CARGeometry,
@@ -258,9 +260,7 @@ def test_spin2_analytic_eb_and_u_sign_convention() -> None:
         spin_convention="cosmo",
     )
     lmax = 3
-    alm = torch.zeros((2, alm_size(lmax)), dtype=torch.complex128)
-    alm[0, alm_index(2, 0, lmax)] = 0.4
-    alm[1, alm_index(3, 0, lmax)] = -0.3
+    alm = _random_real_field_alm(lmax, spin=2)
     iau_map = synthesize(alm, iau, lmax=lmax, spin=2).values
     cosmo_map = synthesize(alm, cosmo, lmax=lmax, spin=2).values
     lon = 11.0 + torch.arange(iau.nlon, dtype=torch.float64) * (360.0 / iau.nlon)
@@ -272,24 +272,93 @@ def test_spin2_analytic_eb_and_u_sign_convention() -> None:
         lat.unsqueeze(1).expand(-1, iau.nlon),
         lmax=lmax,
     )
-    torch.testing.assert_close(iau_map, expected, atol=4.0e-12, rtol=4.0e-12)
+    torch.testing.assert_close(cosmo_map, expected, atol=4.0e-12, rtol=4.0e-12)
     torch.testing.assert_close(cosmo_map[0], iau_map[0])
     torch.testing.assert_close(cosmo_map[1], -iau_map[1])
 
 
-def test_spin2_discrete_adjoint_and_quadrature() -> None:
+@pytest.mark.parametrize(("convention", "sign"), [("iau", 1.0), ("cosmo", -1.0)])
+def test_components_of_a_spin_field_point_along_the_axes_of_the_convention(
+    convention, sign
+) -> None:
+    """``sign`` is that of the first axis towards the north. The second points east."""
+    nlat, nlon, lmax = 11, 16, 4
+    geometry = CARGeometry.from_header(
+        _car_header(nlat=nlat, nlon=nlon), spin_convention=convention
+    )
+    alm = _random_real_field_alm(lmax)
+    ell = torch.cat([torch.arange(m, lmax + 1.0) for m in range(lmax + 1)]).double()
+    radian = 180.0 / torch.pi
+    lat = torch.linspace(90.0, -90.0, nlat, dtype=torch.float64)[:, None]
+    lon = torch.arange(nlon, dtype=torch.float64) * (360.0 / nlon)
+    lat = lat.expand(nlat, nlon)[1:-1].clone().requires_grad_()
+    lon = lon.expand(nlat, nlon)[1:-1].clone().requires_grad_()
+
+    def slopes(value):
+        parts = torch.autograd.grad(value.sum(), (lon, lat), create_graph=True)
+        return parts[0] * radian, parts[1] * radian
+
+    east, north = slopes(alm2lonlat(alm, lon, lat, lmax=lmax))
+    (east_east, north_east), (_, north_north) = slopes(east), slopes(north)
+    cosine, tangent = torch.cos(lat / radian), torch.tan(lat / radian)
+    # The gradient, and the difference of the second derivatives along the axes.
+    expected = {
+        1: (sign * north, east / cosine),
+        2: (
+            east_east / cosine**2 - tangent * north - north_north,
+            -2.0 * sign * (north_east + tangent * east) / cosine,
+        ),
+    }
+    for spin, factor in (
+        (1, ell * (ell + 1)),
+        (2, (ell - 1) * ell * (ell + 1) * (ell + 2)),
+    ):
+        pair = torch.stack([alm * factor.clamp(min=0).sqrt(), torch.zeros_like(alm)])
+        field = synthesize(pair, geometry, lmax=lmax, spin=spin).values[:, 1:-1]
+        torch.testing.assert_close(
+            field, torch.stack(expected[spin]).detach(), atol=1e-10, rtol=1e-10
+        )
+
+
+@pytest.mark.parametrize("spin", [1, 2, 3])
+@pytest.mark.parametrize("convention", ["iau", "cosmo"])
+def test_healpix_and_plate_carree_share_their_conventions(spin, convention) -> None:
+    nlat, nlon, lmax, nside = 13, 16, 5, 4
+    header = _car_header(nlat=nlat, nlon=nlon)
+    alm = _random_real_field_alm(lmax, spin=spin)
+    car = CARGeometry.from_header(header, spin_convention="cosmo")
+    values = synthesize(alm, car, lmax=lmax, spin=spin).values
+    lat = torch.linspace(90.0, -90.0, nlat, dtype=torch.float64)[:, None]
+    lon = torch.arange(nlon, dtype=torch.float64) * (360.0 / nlon)
+    points = alm2lonlat_spin((alm[0], alm[1]), spin, lon, lat, lmax=lmax)
+    torch.testing.assert_close(values, points, atol=1e-12, rtol=1e-12)
+    if spin != 2:
+        return
+    healpix = HEALPixGeometry(nside, spin_convention=convention)
+    direct = alm2map_spin((alm[0], alm[1]), nside, spin, lmax=lmax)
+    values = synthesize(alm, healpix, lmax=lmax, spin=spin).values
+    flip = torch.tensor([[1.0], [1.0 if convention == "cosmo" else -1.0]])
+    torch.testing.assert_close(values, flip * direct)
+    torch.testing.assert_close(
+        analyze(values, healpix, lmax=lmax, spin=spin).values,
+        torch.stack(map2alm_spin(direct, spin, lmax=lmax)),
+    )
+
+
+@pytest.mark.parametrize("spin", [1, 2, 3])
+def test_spin_discrete_adjoint_and_quadrature(spin) -> None:
     geometry = _geometry(nlat=13, nlon=24, longitude_origin=23.0)
     lmax = 5
-    alm = _random_real_field_alm(lmax, spin=2)
+    alm = _random_real_field_alm(lmax, spin=spin)
     map_values = torch.randn(2, *geometry.shape, dtype=torch.float64)
-    synthesized = synthesize(alm, geometry, lmax=lmax, spin=2).values
-    adjoint = adjoint_synthesize(map_values, geometry, lmax=lmax, spin=2).values
+    synthesized = synthesize(alm, geometry, lmax=lmax, spin=spin).values
+    adjoint = adjoint_synthesize(map_values, geometry, lmax=lmax, spin=spin).values
     lhs = torch.sum(synthesized * map_values)
     rhs = _packed_inner(alm[0], adjoint[0], lmax) + _packed_inner(
         alm[1], adjoint[1], lmax
     )
     torch.testing.assert_close(lhs, rhs, atol=3.0e-11, rtol=3.0e-11)
-    recovered = analyze(synthesized, geometry, lmax=lmax, spin=2).values
+    recovered = analyze(synthesized, geometry, lmax=lmax, spin=spin).values
     torch.testing.assert_close(recovered, alm, atol=2.0e-11, rtol=2.0e-11)
 
 

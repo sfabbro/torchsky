@@ -14,6 +14,7 @@ from torchsky.map.image_plane_projection import (
     _forward_box_jacobian,
     _forward_project_weighted_to_target,
 )
+from torchsky.map.image_plane_coadd import coadd_image_plane
 from torchsky.map.observation import ImageObservation
 from torchsky.map.operators import geometry_drizzle as gd
 from torchsky.map.operators.geometry_conservative import conservative_polygon_project
@@ -278,7 +279,7 @@ def test_forward_box_splat_matches_exact_square_overlap_under_rotation(
         _target(tw, n_tgt),
         value_semantics="surface_brightness",
         drizzle_pixfrac=pixfrac,
-        pixel_area_sr_map_fn=None,
+        pixel_area_map_fn=None,
         chunk_pixels=1 << 16,
         return_variance_weight=True,
     )
@@ -353,10 +354,10 @@ def test_forward_box_splat_rotated_variance_weight_distinct_from_weight():
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize(
     ("x_centre", "kept"),
-    [(-0.45, True), (-0.5, True), (-0.6, False), (7.45, True), (7.6, False)],
+    [(-0.45, True), (-0.5, True), (-0.6, False), (7.45, True), (7.5, False)],
 )
 def test_point_drizzle_keeps_drops_in_outer_half_pixel_rim(x_centre, kept):
-    """STScI drizzle 3.0 drops centres outside [0, n-1]; torchsky keeps [-0.5, n-0.5]."""
+    """STScI drizzle 3.0 drops centres outside [0, n-1]; torchsky keeps [-0.5, n-0.5)."""
     n = 8
     src = torchsky.WCS(_hdr(n, 4.5, 1e-4))
     # Source pixel 4 (0-based) lands at target x == x_centre via a CRPIX shift.
@@ -372,10 +373,59 @@ def test_point_drizzle_keeps_drops_in_outer_half_pixel_rim(x_centre, kept):
         src,
         tgt,
         value_semantics="surface_brightness",
-        pixel_area_sr_map_fn=None,
+        pixel_area_map_fn=None,
         chunk_pixels=1 << 16,
     )
     assert (weight.sum().item() == 1.0) is kept
+
+
+@pytest.mark.parametrize("kernel", ["drizzle_point", "splat_point", "nearest"])
+@pytest.mark.parametrize("offset", [0.5, 0.5 - 5e-5, 0.5 + 5e-5])
+def test_a_drop_between_two_tiles_is_counted_once(kernel, offset):
+    n = 12
+    header = _hdr(n, 6.5, 1e-4)
+    exposure = {**header, "CRPIX1": 6.5 - offset, "CRPIX2": 6.5 + offset}
+    observation = ImageObservation(data=torch.rand(n, n) + 1.0, header=exposure)
+    options = {"target_header": header, "resampling_kernel": kernel}
+    whole = coadd_image_plane([observation], **options)
+    tiled = coadd_image_plane([observation], spatial_tile_hw=(3, 5), **options)
+    assert int((whole.weight > 0).sum()) in ((n - 1) ** 2, (n - 1) * n)
+    assert set(whole.weight.unique().tolist()) <= {0.0, 1.0}
+    assert torch.equal(tiled.weight, whole.weight)
+    assert torch.equal(tiled.data, whole.data)
+
+
+@pytest.mark.parametrize(
+    "kernel", ["drizzle_gaussian", "drizzle_lanczos2", "drizzle_lanczos3"]
+)
+@pytest.mark.parametrize("scale", [0.4, 1.0, 2.3])
+@pytest.mark.parametrize("pixfrac", [0.05, 0.5, 1.0])
+def test_smooth_drops_keep_the_weight_of_every_pixel(kernel, scale, pixfrac):
+    """``scale`` is the size of a target pixel in source pixels."""
+    n_source, n = 11, round(40 / min(scale, 1.0))
+    weight = torch.rand(n_source, n_source) + 0.5
+    result = coadd_image_plane(
+        [
+            ImageObservation(
+                data=torch.full_like(weight, 3.0),
+                header=_hdr(n_source, 6.0, 1e-4),
+                weight_map=weight,
+                weight_is_inverse_variance=True,
+            )
+        ],
+        target_header=_hdr(n, 0.5 * n + 0.8, 1e-4 * scale),
+        resampling_kernel=kernel,
+        drizzle_pixfrac=pixfrac,
+        surface_brightness_area_scaling=False,
+    )
+    torch.testing.assert_close(result.weight.sum(), weight.sum(), rtol=1e-5, atol=0.0)
+    covered = result.weight > 1e-3
+    torch.testing.assert_close(
+        result.data[covered], torch.full_like(result.data[covered], 3.0)
+    )
+    if kernel == "drizzle_gaussian" and pixfrac == 1.0 and scale == 0.4:
+        # The FWHM is one source pixel, 2.5 target pixels, so no holes are left.
+        assert bool(covered[n // 2 - 10 : n // 2 + 10, n // 2 - 10 : n // 2 + 10].all())
 
 
 # ---------------------------------------------------------------------------
@@ -389,7 +439,7 @@ def _sq(image, weight, sw, tw, n_tgt, pixfrac, **kw):
         _target(tw, n_tgt),
         value_semantics=kw.pop("value_semantics", "surface_brightness"),
         drizzle_pixfrac=pixfrac,
-        pixel_area_sr_map_fn=None,
+        pixel_area_map_fn=None,
         chunk_pixels=kw.pop("chunk_pixels", 1 << 16),
         **kw,
     )
@@ -418,7 +468,7 @@ def test_drizzle_variants_conserve_flux_and_propagate_variance(
             _target(tw, n_tgt),
             value_semantics="surface_brightness",
             drizzle_pixfrac=pixfrac,
-            pixel_area_sr_map_fn=None,
+            pixel_area_map_fn=None,
             chunk_pixels=1 << 16,
             **kw,
         )
@@ -519,7 +569,7 @@ def test_drizzle_zero_weight_and_nonfinite_pixels_leave_no_trace(kernel):
                 _target(tw, n_tgt),
                 value_semantics="surface_brightness",
                 drizzle_pixfrac=1.0,
-                pixel_area_sr_map_fn=None,
+                pixel_area_map_fn=None,
                 chunk_pixels=1 << 16,
             )
         return _forward_project_weighted_to_target(

@@ -19,6 +19,37 @@ class ExplicitRadiometryOp(RadiometryOp):
         super().__init__(name=name, learned=False)
 
 
+#: Largest calibrated weights that leave float32 room for the sums of a coadd.
+_WEIGHT_RANGE = (2.0**-100, 2.0**100)
+
+
+class WeightRangeError(ValueError):
+    """The weights of an exposure do not fit float32 in the unit of its image.
+
+    ``unit`` is a power of two close to the noise of the image, in which they do.
+    """
+
+    def __init__(self, weight: float) -> None:
+        self.unit = (
+            2.0 ** round(-0.5 * math.log2(weight)) if math.isfinite(weight) else None
+        )
+        hint = "" if self.unit is None else f" such as {1.0 / self.unit:.0e}"
+        super().__init__(
+            f"weights of {weight:.1e} are outside the range of the float32 maps; "
+            "give the data in another unit, or the observation a photometric_scale"
+            f"{hint}"
+        )
+
+
+def float32_range_weight(weight: Tensor) -> Tensor:
+    """``weight``, after a check that float32 sums can hold it."""
+    if weight.numel():
+        largest = float(weight.detach().amax())
+        if largest != 0.0 and not _WEIGHT_RANGE[0] < largest < _WEIGHT_RANGE[1]:
+            raise WeightRangeError(largest)
+    return weight
+
+
 def apply_image_observation_calibration(
     *,
     photometric_scale: float,
@@ -26,19 +57,22 @@ def apply_image_observation_calibration(
     image: Tensor,
     source_weight: Tensor,
 ) -> tuple[Tensor, Tensor]:
+    """Calibrated image and weight, in the image's precision (at least float32)."""
     scale = float(photometric_scale)
     background = float(background_offset)
     if not math.isfinite(scale) or scale <= 0.0:
         raise ValueError("Observation photometric_scale must be finite and positive")
     if not math.isfinite(background):
         raise ValueError("Observation background_offset must be finite")
-    dtype = torch.promote_types(image.dtype, source_weight.dtype)
+    dtype = torch.promote_types(image.dtype, torch.float32)
     calibrated_image = scale * (
         torch.nan_to_num(image.to(dtype=dtype), nan=0.0, posinf=0.0, neginf=0.0)
         - background
     )
-    calibrated_weight = source_weight.to(dtype=dtype) / (scale * scale)
-    return calibrated_image, calibrated_weight
+    # Weight and scale can both leave the range of float32 when their ratio does not.
+    work = torch.float32 if source_weight.device.type == "mps" else torch.float64
+    calibrated_weight = source_weight.to(dtype=work) / (scale * scale)
+    return calibrated_image, float32_range_weight(calibrated_weight).to(dtype=dtype)
 
 
 def expected_electrons_from_photon_spectral_density(

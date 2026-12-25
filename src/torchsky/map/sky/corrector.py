@@ -7,7 +7,8 @@ import torch
 from torch import Tensor
 
 from .estimator import MeshSkyEstimator
-from .polynomial import CompactPolynomialSkyModel, PolynomialSkyModel
+from .polynomial import CompactPolynomialSkyModel, PolynomialSkyModel, _ImagePixels
+from ..._robust import nan_median
 from ...device import _to
 
 
@@ -170,40 +171,15 @@ def _fit_planar_coefficients_on_bbox(
 ) -> Tensor:
     """Fit Chebyshev order-1 plane [c0, cx, cy] on a supported bbox slice."""
     height, width = int(full_shape[0]), int(full_shape[1])
-    iy0, iy1, ix0, ix1 = bbox
-    device = diff_sub.device
-    dtype = torch.float32 if device.type == "mps" else torch.float64
-    ys, xs = torch.nonzero(support_sub, as_tuple=True)
-    vals = diff_sub[ys, xs].to(dtype=dtype)
-    if vals.numel() == 0:
-        return torch.zeros(3, device=device, dtype=diff_sub.dtype)
-    med = torch.median(vals)
-    abs_dev = torch.abs(vals - med)
-    mad = torch.median(abs_dev)
-    sigma = 1.482602218505602 * mad
-    if float(sigma.item()) > 1e-12:
-        u = abs_dev / (1.345 * sigma)
-        w = torch.where(u <= 1.0, torch.ones_like(u), 1.0 / u)
-    else:
-        w = torch.ones_like(vals)
-    if vals.numel() < 3:
-        out = torch.zeros(3, device=device, dtype=diff_sub.dtype)
-        out[0] = med.to(dtype=diff_sub.dtype)
-        return out
-    gx = (2.0 * (xs.to(dtype=dtype) + float(ix0)) / max(width - 1, 1)) - 1.0
-    gy = (2.0 * (ys.to(dtype=dtype) + float(iy0)) / max(height - 1, 1)) - 1.0
-    basis = torch.stack((torch.ones_like(gx), gx, gy), dim=-1)
-    sqrt_w = torch.sqrt(w).unsqueeze(-1)
-    sol = torch.linalg.lstsq(
-        basis * sqrt_w,
-        (vals * sqrt_w.squeeze(-1)).unsqueeze(-1),
-        rcond=None,
-    ).solution.squeeze(-1)
-    if not bool(torch.isfinite(sol).all()):
-        out = torch.zeros(3, device=device, dtype=diff_sub.dtype)
-        out[0] = med.to(dtype=diff_sub.dtype)
-        return out
-    return sol.to(dtype=diff_sub.dtype)
+    if int(support_sub.sum()) < 3:
+        # Too few pixels for a slope: a constant offset, zero without any overlap.
+        coefficients = diff_sub.new_zeros(3)
+        if bool(support_sub.any()):
+            coefficients[0] = nan_median(diff_sub[support_sub])
+        return coefficients
+    return PolynomialSkyModel(order=1, statistic="huber")._fit_coefficients(
+        _ImagePixels(diff_sub, support_sub, bbox), (height, width)
+    )
 
 
 class CrossExposureSkyCorrector:
@@ -259,7 +235,7 @@ class CrossExposureSkyCorrector:
             return images[0].new_zeros(1)
         differences = torch.stack(
             [
-                torch.median(
+                nan_median(
                     (images[right][iy0:iy1, ix0:ix1] - images[left][iy0:iy1, ix0:ix1])[
                         ov[iy0:iy1, ix0:ix1]
                     ]

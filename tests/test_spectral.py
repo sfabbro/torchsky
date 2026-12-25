@@ -818,3 +818,44 @@ def test_spectral_axis_from_header_fails_closed() -> None:
     header["CTYPE3"] = "WAVE-TAB"
     with pytest.raises(ValueError, match="tables"):
         spectral_axis_from_header(header)
+
+
+def test_flux_conserving_rebin_is_exact_in_single_precision() -> None:
+    generator = torch.Generator().manual_seed(0)
+    edges = torch.linspace(3600.0, 10000.0, 4001, dtype=torch.float64)
+    output = torch.linspace(3700.0, 9900.0, 1501, dtype=torch.float64)
+    flux = 1.0 + torch.rand(4000, generator=generator, dtype=torch.float64)
+    ivar = torch.full_like(flux, 100.0)
+    # A bright line and a pixel with a huge variance do not touch the bins elsewhere.
+    flux[100], ivar[120] = 1e6, 1e-8
+    want = flux_conserving_rebin(flux, edges, output, ivar=ivar)
+    got = flux_conserving_rebin(flux.float(), edges, output, ivar=ivar.float())
+    assert want.ivar is not None and got.ivar is not None
+    torch.testing.assert_close(got.flux.double(), want.flux, rtol=1e-6, atol=0.0)
+    torch.testing.assert_close(got.ivar.double(), want.ivar, rtol=1e-6, atol=0.0)
+
+
+@pytest.mark.parametrize("unit", [1.0, 1e-10, 1e10])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_rebin_masks_the_same_bins_in_any_unit(unit: float, dtype) -> None:
+    edges = unit * torch.linspace(4000.0, 5000.0, 101, dtype=torch.float64)
+    mask = torch.ones(100, dtype=torch.bool)
+    mask[40] = False
+    flux = torch.ones(100, dtype=dtype)
+    result = flux_conserving_rebin(
+        flux, edges.to(dtype), edges[::2].to(dtype), mask=mask
+    )
+    assert torch.nonzero(~result.mask).flatten().tolist() == [20]
+    # Edges that differ by rounding do not reach into the next bin.
+    nudged = edges[::2].to(dtype) * (1.0 + 2.0 * torch.finfo(dtype).eps)
+    result = flux_conserving_rebin(flux, edges.to(dtype), nudged, mask=mask)
+    assert torch.nonzero(~result.mask).flatten().tolist() == [20]
+
+
+def test_error_of_a_spectrum_in_any_unit() -> None:
+    axis = SpectralAxis(torch.tensor([1.0, 2.0, 3.0]), "WAVE", "Angstrom")
+    ivar = torch.tensor([1e-40, 4.0, 0.0], dtype=torch.float64)
+    error = Spectrum1D(torch.ones(3), axis, ivar=ivar).error
+    assert error is not None
+    want = torch.tensor([1e20, 0.5, torch.inf], dtype=torch.float64)
+    torch.testing.assert_close(error, want)

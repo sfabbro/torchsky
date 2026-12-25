@@ -14,7 +14,7 @@ import torch
 from torch import Tensor
 
 from .observation import ImageObservation
-from ..wcs import WCS
+from ..wcs.core import _sky_wcs
 from .operators.mask_weight import load_image_observation_weight_map
 from .operators.radiometry import apply_image_observation_calibration
 from .io_utils import _observation_header_for_area_scaling
@@ -134,22 +134,21 @@ def _linear_inverse_variance(
     variance_weight: Tensor,
     *,
     value_semantics: MapValueSemantics,
-    pixel_area_sr: Tensor | None,
+    pixel_area: Tensor | None,
 ) -> Tensor:
     scaled_normalization = normalization
     if value_semantics == "flux":
-        if pixel_area_sr is None:
+        if pixel_area is None:
             raise RuntimeError("target pixel area is required for flux uncertainty")
-        scaled_normalization = normalization / torch.clamp(
-            pixel_area_sr,
-            min=torch.finfo(pixel_area_sr.dtype).tiny,
-        )
-    inverse_variance = torch.where(
-        variance_weight > 0.0,
-        torch.square(scaled_normalization) / variance_weight,
+        scaled_normalization = normalization / pixel_area
+    supported = variance_weight > 0.0
+    # A product of ratios: the square of an inverse variance can leave float32.
+    return torch.where(
+        supported,
+        scaled_normalization
+        * (scaled_normalization / torch.where(supported, variance_weight, 1.0)),
         torch.zeros_like(normalization),
     )
-    return inverse_variance
 
 
 def _local_noise_correlation_factor(
@@ -181,7 +180,7 @@ def _should_apply_surface_brightness_area_scaling(
     if not observations or not is_plain_tan_header(target_header):
         return True
     target_area_sr = representative_pixel_area_sr(
-        WCS(target_header),
+        _sky_wcs(target_header),
         target_shape,
         device=torch.device("cpu"),
     )
@@ -193,7 +192,7 @@ def _should_apply_surface_brightness_area_scaling(
         )
         if not is_plain_tan_header(header_dict_obs):
             return True
-        source_wcs = WCS(header_dict_obs)
+        source_wcs = _sky_wcs(header_dict_obs)
         if wcs_has_distortion(source_wcs):
             return True
         source_shape = (
@@ -207,8 +206,8 @@ def _should_apply_surface_brightness_area_scaling(
             source_shape,
             device=torch.device("cpu"),
         )
-        inv_area_sum += 1.0 / max(float(source_area_sr), 1e-20)
-    harmonic_mean_source_area_sr = float(len(observations)) / max(inv_area_sum, 1e-20)
+        inv_area_sum += 1.0 / float(source_area_sr)
+    harmonic_mean_source_area_sr = float(len(observations)) / inv_area_sum
     return float(target_area_sr) >= harmonic_mean_source_area_sr
 
 

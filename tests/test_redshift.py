@@ -12,6 +12,7 @@ from torchsky.redshift import (
     V_KIND_REDSHIFT,
     apply_redshift,
     apply_redshift_f_lambda,
+    cmb_redshift_from_heliocentric,
     compose_rapidities,
     convert_velocity_kind,
     dimming_f_lambda,
@@ -173,6 +174,35 @@ def test_earth_barycentric_velocity_has_astropy_direction_and_los_sign() -> None
     torch.testing.assert_close(
         los_barycentric_beta(direction, tt_mjd), expected_beta, rtol=0.04, atol=2e-7
     )
+
+
+def test_cmb_redshift_is_a_boost_toward_the_astropy_dipole() -> None:
+    coordinates = pytest.importorskip("astropy.coordinates")
+    dipole = coordinates.SkyCoord(l=264.021, b=48.253, unit="deg", frame="galactic")
+    generator = torch.Generator().manual_seed(0)
+    z, ra, dec = torch.rand(3, 500, generator=generator, dtype=torch.float64)
+    ra, dec = 360.0 * ra, torch.rad2deg(torch.asin(2.0 * dec - 1.0))
+    sources = coordinates.SkyCoord(ra.numpy(), dec.numpy(), unit="deg")
+    cosine = torch.as_tensor(sources.separation(dipole).rad).cos()
+    # Energy of a photon, momentum -(cos, sin) E toward the Sun, in the frame that
+    # the Sun leaves with +beta.
+    beta = 369.82 / C_KM_S
+    energy = (1.0 - beta * cosine) / (1.0 - beta**2) ** 0.5
+    got = cmb_redshift_from_heliocentric(z, ra, dec)
+    torch.testing.assert_close(got, (1.0 + z) / energy - 1.0, rtol=0.0, atol=2.0e-9)
+
+
+def test_cmb_redshift_matches_published_supernovae() -> None:
+    """SN 1998dh, 1999dk, 2007jg and 1999aw in the table of Pantheon+ (Scolnic et al.
+    2022), from the opposite of the dipole to the dipole."""
+    ra = torch.tensor([348.668, 22.8622, 52.4617, 165.402])
+    dec = torch.tensor([4.5373, 14.2849, 0.0568, -6.1088])
+    z = torch.tensor([0.00893, 0.01502, 0.03707, 0.03800], requires_grad=True)
+    published = torch.tensor([0.00769, 0.01400, 0.03652, 0.03928])
+    got = cmb_redshift_from_heliocentric(z, ra, dec)
+    torch.testing.assert_close(got, published, rtol=0.0, atol=1.1e-5)
+    (slope,) = torch.autograd.grad(got.sum(), z)
+    torch.testing.assert_close(slope, (1.0 + got) / (1.0 + z))
 
 
 def test_air_vac_then_rapidity_does_not_mix_frames() -> None:

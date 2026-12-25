@@ -265,7 +265,7 @@ def test_point_drizzle_edge_acceptance_is_symmetric_in_x_and_y(dx, dy):
         src,
         tgt,
         value_semantics="surface_brightness",
-        pixel_area_sr_map_fn=None,
+        pixel_area_map_fn=None,
         chunk_pixels=1 << 16,
     )
     assert weight.sum().item() == 64.0

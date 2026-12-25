@@ -48,7 +48,7 @@ jobs:
     needs: pre-commit
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-    - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+    - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa
       with:
         pixi-version: v0.82.0
     - name: "Install Pixi env (test \u2014 pyright + built package)"
@@ -64,12 +64,10 @@ jobs:
   docs:
     name: Docs (strict build + links + contract)
     needs: pre-commit
-    # A push to main runs the same contract in docs.yml, which also deploys.
-    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-    - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+    - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa
       with:
         pixi-version: v0.82.0
     - name: Install docs environment
@@ -89,7 +87,7 @@ jobs:
     timeout-minutes: 30
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-    - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+    - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa
       with:
         pixi-version: v0.82.0
     - name: Install test environment
@@ -125,7 +123,7 @@ jobs:
           pixi-environment: test-torch-min
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-    - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+    - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa
       with:
         pixi-version: v0.82.0
     - name: Install test environment
@@ -170,7 +168,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-    - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+    - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa
       with:
         pixi-version: v0.82.0
     - name: Install test environment
@@ -189,7 +187,7 @@ jobs:
       matrix:
         include:
         - shard: fundamentals
-          tests: tests/test_map_adjoints.py tests/test_map_background_ops.py tests/test_map_residual_background.py tests/test_map_fft_affine_ldu.py tests/test_map_fft_resample.py tests/test_map_image_plane_tiling.py tests/test_map_image_plane_stacking.py tests/test_map_image_plane_uncertainty.py tests/test_map_coadd_edge_weights.py tests/test_map_image_plane_kernels.py tests/test_map_image_plane_products.py tests/test_map_operator_bundle.py tests/test_map_operator_execution.py tests/test_map_periodic_affine.py tests/test_map_product.py tests/test_map_solvers.py
+          tests: tests/test_map_adjoints.py tests/test_map_background_ops.py tests/test_map_residual_background.py tests/test_map_fft_affine_ldu.py tests/test_map_fft_resample.py tests/test_map_image_plane_tiling.py tests/test_map_image_plane_stacking.py tests/test_map_image_plane_uncertainty.py tests/test_map_coadd_edge_weights.py tests/test_map_image_plane_kernels.py tests/test_map_image_plane_products.py tests/test_map_operator_bundle.py tests/test_map_operator_execution.py tests/test_map_periodic_affine.py tests/test_map_product.py tests/test_map_solvers.py tests/test_map_harmonic_priors.py tests/test_map_units.py
           pytest_args: ''
         - shard: field-components
           tests: tests/test_map_field_rendering.py tests/test_map_field_decomposition.py tests/test_map_field_optimization.py tests/test_map_field_wavelength_models.py tests/test_map_field_encoders.py tests/test_map_field_domain_bandpass.py
@@ -219,7 +217,7 @@ jobs:
           tests: tests/test_map_field_render_scale.py tests/test_map_field_strainer.py tests/test_map_learned_ops.py tests/test_map_scene_representations.py tests/test_map_target_render_spec.py
           pytest_args: ''
         - shard: sky-model
-          tests: tests/test_map_sky.py tests/test_map_sky_corrector.py tests/test_map_sky_polynomial.py
+          tests: tests/test_map_sky.py tests/test_map_sky_accuracy.py tests/test_map_sky_corrector.py tests/test_map_sky_polynomial.py
           pytest_args: ''
         - shard: native-likelihood
           tests: tests/test_native_epsf.py tests/test_source_quadrature_response.py tests/test_field_gaussian_likelihood.py tests/test_gaussian_likelihood.py tests/test_shared_nuisance_likelihood.py tests/test_linear_query.py tests/test_continuous_response.py tests/test_detector_response.py tests/test_pixel_calibration.py tests/test_nuisance_precision.py tests/test_nuisance_device_gradients.py tests/test_nuisance_spectral_device.py tests/test_query_spectral_device.py tests/test_evidence_lifecycle.py tests/test_calibration_evidence.py
@@ -247,7 +245,7 @@ jobs:
           pytest_args: ''
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-    - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+    - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa
       with:
         pixi-version: v0.82.0
     - name: Install test environment
@@ -266,10 +264,9 @@ jobs:
         heartbeat_pid=$!
         trap 'kill "$heartbeat_pid" 2>/dev/null || true' EXIT
         wait "$pytest_pid"
+# Never at a push to main (seb, 2026-12-24): tests run on CANFAR or narval first,
+# GitHub comes last, on a pull request or by hand.
 'on':
-  push:
-    branches:
-    - main
   pull_request:
     branches:
     - main

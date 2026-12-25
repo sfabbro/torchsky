@@ -571,6 +571,7 @@ class SparseHealpixMap:
     ) -> "SparseHealpixMap":
         """Build a ``SparseHealpixMap`` coverage/weight map from a 2D WCS and optional weight/mask."""
         from .moc import MOC
+        from ..wcs.core import _sky_wcs
 
         nside_i = int(nside)
         order = nside_i.bit_length() - 1
@@ -606,7 +607,7 @@ class SparseHealpixMap:
         lon_p, lat_p = _healpix.pix2ang(nside_i, pix, nest=nest, lonlat=True)
         w_t = torch.as_tensor(weight)
         H, W = int(w_t.shape[-2]), int(w_t.shape[-1])
-        x_p, y_p = wcs.world_to_pixel(lon_p, lat_p)
+        x_p, y_p = _sky_wcs(wcs).world_to_pixel(lon_p, lat_p)
         ix = torch.round(x_p).to(torch.int64)
         iy = torch.round(y_p).to(torch.int64)
         # A cell centre with no pixel pre-image (the SIP/TPV inverse did not
@@ -645,6 +646,7 @@ class SparseHealpixMap:
     ) -> "SparseHealpixMap":
         """Build a survey property ``SparseHealpixMap`` (weight, nexp, fracdet) from observations."""
         from .moc import MOC
+        from ..wcs.core import _sky_wcs
 
         nside_val = nside if nside is not None else nside_sparse
         if nside_val is None:
@@ -679,7 +681,7 @@ class SparseHealpixMap:
         sub_covered = torch.zeros((pix.numel(), 4), dtype=torch.bool, device=pix.device)
 
         for obs in observations:
-            wcs = obs.wcs if hasattr(obs, "wcs") else obs
+            wcs = _sky_wcs(obs.wcs if hasattr(obs, "wcs") else obs)
             if hasattr(obs, "data"):
                 H, W = int(obs.data.shape[-2]), int(obs.data.shape[-1])
             else:

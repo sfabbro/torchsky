@@ -11,18 +11,10 @@ SQRT2 = 1.4142135623730951
 
 
 def _hpx_parameters(
-    pv1: PVParams = None,
     pv2: PVParams = None,
 ) -> Tuple[float, float, float, float, float, float, float]:
-    h = 4.0
-    k = 3.0
-    for params in (pv1, pv2):
-        if params is None:
-            continue
-        if _pv_value(params, 1, 0.0) != 0.0:
-            h = _pv_value(params, 1, 0.0)
-        if _pv_value(params, 2, 0.0) != 0.0:
-            k = _pv_value(params, 2, 0.0)
+    h = (_pv_value(pv2, 1, 0.0) if pv2 is not None else 0.0) or 4.0
+    k = (_pv_value(pv2, 2, 0.0) if pv2 is not None else 0.0) or 3.0
     if not math.isfinite(h) or h <= 0.0 or not h.is_integer():
         raise ValueError("HPX H must be a finite positive integer")
     if not math.isfinite(k) or k <= 0.0 or not k.is_integer():
@@ -145,7 +137,7 @@ def project_allsky(
 
     elif projection_code == "HPX":
         _, K, _, eta_scale, eta_boundary, eta_pole, facet_half_width = _hpx_parameters(
-            pv1, pv2
+            pv2
         )
         inv_eta_scale = 1.0 / eta_scale
         inv_polar_denom = 1.0 / facet_half_width
@@ -277,7 +269,7 @@ def deproject_allsky(
 
     elif projection_code == "HPX":
         _, K, transition_sin, eta_scale, _, eta_pole, facet_half_width = (
-            _hpx_parameters(pv1, pv2)
+            _hpx_parameters(pv2)
         )
         phi_w = _wrap_lon180(phi)
         s_theta = torch.sin(theta * D2R)

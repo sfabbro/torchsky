@@ -209,9 +209,11 @@ writes an `(L, H, W)` tensor with a three-axis WCS through torchfits.
 
 On a grid uniform in \(\ln\lambda\), a Gaussian line-spread function of fixed
 resolving power \(R = \lambda/\Delta\lambda_\mathrm{FWHM}\) has a constant
-width in velocity, \(\sigma = c/(2.355\,R)\).
+width in velocity, \(\sigma = c/(\sqrt{8\ln 2}\,R)\).
 [`convolve_log_lambda`](../reference/log-lambda.md#torchsky.log_lambda.convolve_log_lambda)
-applies it with a unit-sum kernel, so flux is conserved away from the ends.
+applies it with a unit-sum kernel, so flux is conserved away from the ends. The width and
+the shift (`mean_kms`) are exact for a spectrum that the grid samples well, also when they
+are small against a pixel.
 
 <!-- docs: run -->
 ```python
@@ -224,7 +226,7 @@ from torchsky.log_lambda import convolve_log_lambda, sigma_R_kms
 line = torch.zeros(201, dtype=torch.float64)
 line[100] = 1.0
 dln_lambda = 1e-4 * math.log(10.0)                  # SDSS: 1e-4 in log10(lambda)
-broadened = convolve_log_lambda(line, dln_lambda=dln_lambda, sigma_kms=sigma_R_kms(2000.0), kernel_radius=20)
+broadened = convolve_log_lambda(line, dln_lambda=dln_lambda, sigma_kms=sigma_R_kms(2000.0))
 torch.testing.assert_close(broadened.sum(), torch.tensor(1.0, dtype=torch.float64))
 ```
 

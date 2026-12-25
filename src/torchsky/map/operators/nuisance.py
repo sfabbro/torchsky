@@ -19,14 +19,101 @@ from torch import Tensor
 PrecisionAction = Callable[[Tensor], Tensor]
 
 
+def _column_norms(columns: Tensor) -> Tensor:
+    """Euclidean norm of each column of a matrix, and one for an empty column.
+
+    Dividing by it makes a rank decision independent of the units of the columns.
+    The largest entry is taken out first, so that small or large units do not
+    underflow or overflow in float32.
+    """
+    if columns.shape[0] == 0:
+        return columns.new_ones(columns.shape[1])
+    peak = columns.detach().abs().amax(dim=0)
+    peak = torch.where(peak > 0, peak, torch.ones_like(peak))
+    norm = torch.linalg.vector_norm(columns.detach() / peak, dim=0)
+    return peak * torch.where(norm > 0, norm, torch.ones_like(norm))
+
+
+def _scrambled(columns: Tensor) -> Tensor:
+    """The columns of a matrix with one fixed pseudo-random sign per row.
+
+    Under independent noise ``z = _scrambled(b)`` has the information of ``b``,
+    ``z.T W z = b.T W b``. A precision that has already profiled ``b`` returns
+    round-off for ``b`` but not for ``z``, whose signs it cannot follow. The ratio
+    of the two tells a mode without information from one in small units.
+    """
+    generator = torch.Generator(device=columns.device).manual_seed(0)
+    signs = torch.randint(
+        0, 2, (columns.shape[0], 1), generator=generator, device=columns.device
+    )
+    return torch.where(signs == 1, columns, -columns)
+
+
+def _contract(left: Tensor, right: Tensor, *, chunk: int = 65536) -> Tensor:
+    """``left.T @ right`` for tall matrices, without loss of precision with length.
+
+    Blocks are multiplied in the precision of the data and added up in float64
+    where the device has it.
+    """
+    if left.shape[0] <= chunk or left.dtype not in (torch.float32, torch.complex64):
+        return left.T @ right
+    if left.device.type == "mps":
+        return left.T @ right
+    wide = torch.complex128 if left.is_complex() else torch.float64
+    total = torch.zeros(left.shape[1], right.shape[1], dtype=wide, device=left.device)
+    for a, b in zip(left.split(chunk), right.split(chunk), strict=True):
+        total = total + (a.T @ b).to(dtype=wide)
+    return total.to(dtype=left.dtype)
+
+
+def _least_squares(q: Tensor, r: Tensor, design: Tensor, target: Tensor) -> Tensor:
+    """Least-squares solution from ``design = q @ r``, refined on its residual.
+
+    One pass leaves an error in proportion to the target. Under a bright sky that
+    can exceed the noise in float32; a pass on the residual removes it.
+    """
+    solution = torch.linalg.solve_triangular(r, q.mT @ target, upper=True)
+    residual = target - design @ solution
+    return solution + torch.linalg.solve_triangular(r, q.mT @ residual, upper=True)
+
+
+def _remove_modes(
+    weighted: Tensor,
+    modes: Tensor,
+    weighted_modes: Tensor,
+    solve: Callable[[Tensor], Tensor],
+    *,
+    prior: bool,
+) -> tuple[Tensor, Tensor]:
+    """``weighted - weighted_modes @ c`` and ``c`` for the fitted coefficients.
+
+    ``c`` solves ``(modes.T weighted_modes + E) c = modes.T weighted`` with ``E``
+    the identity if ``prior`` and zero otherwise; ``solve`` applies the inverse of
+    that matrix. A bright sky cancels to a small remainder, and round-off in ``c``
+    then acts on every pixel in the same direction. Solving again for what is left
+    of the modes removes it: once in float64, twice in float32.
+    """
+    coefficients = solve(modes.T @ weighted)
+    remaining = weighted - weighted_modes @ coefficients
+    for _ in range(1 if weighted.dtype == torch.float64 else 2):
+        gradient = modes.T @ remaining
+        if prior:
+            gradient = gradient - coefficients
+        step = solve(gradient)
+        coefficients = coefficients + step
+        remaining = remaining - weighted_modes @ step
+    return remaining, coefficients
+
+
 @dataclass(frozen=True)
 class LocalGaussianQueryUncertainty:
     """Local standard errors, estimability and rank for linearized queries.
 
     `standard_error` is infinite for a query with a component outside the
-    retained row space. `null_gradient_norm` measures that component in
-    the supplied parameter coordinates. `singular_values` are those of the
-    whitened measurement Jacobian, before applying the rank cutoff.
+    retained row space. `null_gradient_norm` measures that component and
+    `singular_values` are those of the whitened measurement Jacobian before
+    the rank cutoff. Both refer to parameters rescaled to give every Jacobian
+    column unit norm, or to the supplied parameters if `rcond` was given.
     """
 
     standard_error: Tensor
@@ -51,12 +138,13 @@ def local_gaussian_query_uncertainty(
     and registration propagates their local degeneracies into each query.
 
     For an estimable gradient g, the variance is ||diag(1/s) V.T g||²
-    in the retained right-singular subspace of the Jacobian. Relative rank
-    cutoff `rcond` defaults to eps * max(matrix dimensions). Scale parameters
-    to meaningful units before interpreting singular values. A separate
-    floating-point projection tolerance tests membership in the retained
-    space. Missing constraints yield infinite standard error for affected
-    queries, including in underdetermined systems.
+    in the retained right-singular subspace of the Jacobian. By default the
+    columns are first divided by their norms and the relative rank cutoff is
+    eps * max(matrix dimensions), so the units of the parameters do not matter.
+    An explicit `rcond` applies to the singular values of the Jacobian as
+    supplied. A separate floating-point projection tolerance tests membership
+    in the retained space. Missing constraints yield infinite standard error
+    for affected queries, including in underdetermined systems.
 
     This dense diagnostic is meant for bounded blends or calibration patches
     and returns detached tensors. It assumes a fixed source list, an interior
@@ -86,6 +174,9 @@ def local_gaussian_query_uncertainty(
     eps = torch.finfo(whitened_jacobian.dtype).eps
     if rcond is None:
         rcond = eps * max(whitened_jacobian.shape)
+        norms = _column_norms(whitened_jacobian)
+        whitened_jacobian = whitened_jacobian / norms
+        query_gradients = query_gradients / norms
     if not math.isfinite(rcond) or not 0 <= rcond < 1:
         raise ValueError("rcond must be finite in [0,1)")
     device = whitened_jacobian.device
@@ -96,8 +187,10 @@ def local_gaussian_query_uncertainty(
     singular = singular.to(device)
     coordinates = query_gradients @ basis.mT
     null_norm = torch.linalg.vector_norm(query_gradients - coordinates @ basis, dim=-1)
+    if rank == jac.shape[1]:
+        null_norm = torch.zeros_like(null_norm)
     tolerance = (
-        eps * max(1, jac.shape[1]) * torch.linalg.vector_norm(query_gradients, dim=-1)
+        10 * eps * jac.shape[1] * torch.linalg.vector_norm(query_gradients, dim=-1)
     )
     estimable = null_norm <= tolerance
     error = torch.linalg.vector_norm(coordinates / singular[:rank], dim=-1)
@@ -189,7 +282,7 @@ class _NuisancePrecision:
 
     @staticmethod
     def _symmetric_gram(columns: Tensor, weighted: Tensor) -> Tensor:
-        gram = columns.T @ weighted
+        gram = _contract(columns, weighted)
         _NuisancePrecision._finite(gram, "nuisance Gram matrix")
         if gram.numel() == 0:
             return gram
@@ -225,22 +318,31 @@ class ProfiledNuisancePrecision(_NuisancePrecision):
     must already represent the precision of the observed measurements: masking
     a full-data precision does not marginalize missing observations.
 
-    ``rank_rtol`` defaults to ``n_modes * finfo(dtype).eps``; eigenvalues above
-    ``max(rank_atol, rank_rtol * max_abs_eigenvalue)`` are retained. This declared
-    numerical-rank policy never regularizes or lifts zero eigenvalues. Rank
-    depends on basis scaling: discarding a physically relevant nuisance mode
-    can leave apparent precision, so choose tolerances that resolve the declared
-    nuisance span. ``nuisance_rank`` reports the retained rank; discarded modes
-    are not certified identifiable. An unmeasured sky/background
-    gauge stays unmeasured. Negative Gram eigenvalues exceeding matrix-product
-    roundoff are rejected, independently of the chosen rank tolerance.
+    By default each column of ``B`` is first scaled to unit information, and
+    eigenvalues of ``B.T W0 B`` above ``10 * n_modes * finfo(dtype).eps`` are
+    retained. The units of a mode and the noise level where it acts then do not
+    decide whether it is profiled. The scale is measured on a copy of the column
+    with pseudo-random signs, which tells a faint mode from one that ``W0`` has
+    already removed. With an explicit ``rank_rtol`` or ``rank_atol`` the basis is
+    used as supplied, and eigenvalues above
+    ``max(rank_atol, rank_rtol * max_abs_eigenvalue)`` are retained. Discarding a
+    physically relevant nuisance mode leaves apparent precision, so choose
+    tolerances that resolve the declared nuisance span. This numerical-rank
+    policy never regularizes or lifts zero eigenvalues. ``nuisance_rank`` reports
+    the retained rank;
+    discarded modes are not certified identifiable. An unmeasured
+    sky/background gauge stays unmeasured. Negative Gram eigenvalues exceeding
+    matrix-product roundoff are rejected, independently of the chosen rank
+    tolerance.
 
     Full-rank blocks use Cholesky solves. Singular blocks use the small Hermitian
     Moore-Penrose inverse. Autograd is supported on a fixed-rank stratum; rank
     changes are not differentiable. Factors are built once, so rebuild after
     changing basis, mask, or callback parameters, and for a fresh autograd graph.
-    Storage is O(N k + k^2), construction uses k base actions and O(N k^2)
-    contractions, and each application uses one base action and O(N k + k^2).
+    Storage is O(N k + k^2), construction uses k base actions (2 k with default
+    tolerances) and O(N k^2) contractions, and each application uses one base
+    action and O(N k + k^2). The coefficients are refined, so that a sky far
+    brighter than the noise cancels to round-off of the data.
     CPU/CUDA support float32/float64; MPS requires float32. The declared
     ``spectral_device`` is CPU for MPS and the data device otherwise. Only the
     k-by-k Gram matrix and scalar roundoff bound go to that device for
@@ -265,7 +367,7 @@ class ProfiledNuisancePrecision(_NuisancePrecision):
     ) -> None:
         super().__init__(basis, apply_precision=apply_precision, valid=valid)
         self.rank_rtol = (
-            self._n_modes * torch.finfo(self.dtype).eps
+            10 * self._n_modes * torch.finfo(self.dtype).eps
             if rank_rtol is None
             else float(rank_rtol)
         )
@@ -274,6 +376,15 @@ class ProfiledNuisancePrecision(_NuisancePrecision):
             raise ValueError("rank_rtol must be finite and non-negative")
         if not math.isfinite(self.rank_atol) or self.rank_atol < 0.0:
             raise ValueError("rank_atol must be finite and non-negative")
+        # The profiled precision depends only on the span of the columns.
+        unit_information = rank_rtol is None and self.rank_atol == 0.0
+        if unit_information and self._n_modes:
+            self._flat_basis = self._flat_basis / _column_norms(self._flat_basis)
+            with torch.no_grad():
+                probe = _scrambled(self._flat_basis)
+                information = (probe * self._weighted_columns(probe)).sum(dim=0)
+                root = torch.where(information > 0, information, 1.0).sqrt()
+            self._flat_basis = self._flat_basis / root
         self._weighted_basis = self._weighted_columns(self._flat_basis)
         gram = self._symmetric_gram(self._flat_basis, self._weighted_basis)
         self._cholesky: Tensor | None = None
@@ -282,10 +393,16 @@ class ProfiledNuisancePrecision(_NuisancePrecision):
         if self._n_modes:
             spectral_gram = gram.to(device=self.spectral_device)
             eigenvalues = torch.linalg.eigvalsh(spectral_gram)
+            size = (self._flat_basis.abs().T @ self._weighted_basis.abs()).amax()
+            largest = eigenvalues.detach().abs().amax()
+            if unit_information:
+                # Modes that the base precision removed leave only round-off,
+                # which is small against one and not against itself.
+                size, largest = size.clamp_min(1.0), largest.clamp_min(1.0)
             roundoff = (
                 torch.finfo(self.dtype).eps
                 * max(math.prod(self.data_shape), self._n_modes)
-                * (self._flat_basis.abs().T @ self._weighted_basis.abs()).amax()
+                * size
             ).to(device=self.spectral_device)
             if bool((eigenvalues < -roundoff).any()):
                 raise ValueError(
@@ -293,7 +410,7 @@ class ProfiledNuisancePrecision(_NuisancePrecision):
                 )
             threshold = torch.maximum(
                 spectral_gram.new_tensor(self.rank_atol),
-                self.rank_rtol * eigenvalues.abs().amax(),
+                self.rank_rtol * largest,
             )
             if bool((eigenvalues < -torch.minimum(threshold, roundoff)).any()):
                 raise ValueError(
@@ -305,22 +422,35 @@ class ProfiledNuisancePrecision(_NuisancePrecision):
             elif self.nuisance_rank:
                 self._pseudoinverse = torch.linalg.pinv(
                     spectral_gram,
-                    atol=self.rank_atol,
-                    rtol=self.rank_rtol,
+                    atol=threshold,
+                    rtol=torch.zeros_like(threshold),
                     hermitian=True,
                 ).to(device=self.device)
 
-    def apply(self, residual: Tensor) -> Tensor:
+    def _solve(self, rhs: Tensor) -> Tensor:
+        if self._cholesky is not None:
+            return torch.cholesky_solve(rhs[:, None], self._cholesky)[:, 0]
+        assert self._pseudoinverse is not None
+        return self._pseudoinverse @ rhs
+
+    def _profile(self, residual: Tensor) -> tuple[Tensor, Tensor]:
         weighted = self._base_action(residual).reshape(-1)
         if self.nuisance_rank == 0:
-            return weighted.reshape(self.data_shape)
-        rhs = self._flat_basis.T @ weighted
-        if self._cholesky is not None:
-            coefficients = torch.cholesky_solve(rhs[:, None], self._cholesky)[:, 0]
-        else:
-            assert self._pseudoinverse is not None
-            coefficients = self._pseudoinverse @ rhs
-        return (weighted - self._weighted_basis @ coefficients).reshape(self.data_shape)
+            return weighted, weighted.new_zeros(self._n_modes)
+        return _remove_modes(
+            weighted, self._flat_basis, self._weighted_basis, self._solve, prior=False
+        )
+
+    def apply(self, residual: Tensor) -> Tensor:
+        return self._profile(residual)[0].reshape(self.data_shape)
+
+    def quadratic(self, residual: Tensor) -> Tensor:
+        """Return ``residual.T @ W @ residual``, without likelihood normalization."""
+        safe = self._data(residual, "residual").reshape(-1)
+        weighted, coefficients = self._profile(residual)
+        # The fitted modes contribute nothing; without them round-off in
+        # ``weighted`` is not multiplied by a bright sky.
+        return torch.sum((safe - self._flat_basis @ coefficients) * weighted)
 
 
 class CalibratedNuisancePrecision(_NuisancePrecision):
@@ -404,15 +534,28 @@ class CalibratedNuisancePrecision(_NuisancePrecision):
         """Subtract the calibrated additive mean, preserving valid support."""
         return self._data(data, "data") - self._mean_image
 
-    def apply(self, residual: Tensor) -> Tensor:
+    def _solve(self, rhs: Tensor) -> Tensor:
+        assert self._cholesky is not None
+        return torch.cholesky_solve(rhs[:, None], self._cholesky)[:, 0]
+
+    def _marginalize(self, residual: Tensor) -> tuple[Tensor, Tensor]:
         weighted = self._base_action(residual).reshape(-1)
         if self._cholesky is None:
-            return weighted.reshape(self.data_shape)
-        rhs = self._factor.T @ weighted
-        coefficients = torch.cholesky_solve(rhs[:, None], self._cholesky)[:, 0]
-        return (weighted - self._weighted_factor @ coefficients).reshape(
-            self.data_shape
+            return weighted, weighted.new_zeros(self._factor.shape[-1])
+        return _remove_modes(
+            weighted, self._factor, self._weighted_factor, self._solve, prior=True
         )
+
+    def apply(self, residual: Tensor) -> Tensor:
+        return self._marginalize(residual)[0].reshape(self.data_shape)
+
+    def quadratic(self, residual: Tensor) -> Tensor:
+        """Return ``residual.T @ W @ residual``, without likelihood normalization."""
+        safe = self._data(residual, "residual").reshape(-1)
+        weighted, coefficients = self._marginalize(residual)
+        # Misfit of the data plus that of the coefficients to their prior.
+        misfit = torch.sum((safe - self._factor @ coefficients) * weighted)
+        return misfit + coefficients.square().sum()
 
 
 __all__ = [

@@ -1,5 +1,6 @@
 """Quadrature and pixel-weight helpers for HEALPix map2alm."""
 
+import math
 import os
 from pathlib import Path
 
@@ -175,27 +176,50 @@ def _gal_cut_keep_mask(
     if cut < 0.0:
         raise ValueError("gal_cut must be non-negative")
     npix = _healpix.nside2npix(nside)
-    pix = torch.arange(npix, device=device, dtype=torch.int64)
-    _lon, lat = _healpix.pix2ang(nside, pix, nest=nest, lonlat=True)
-    return torch.abs(lat) >= cut
+    ring = torch.arange(1, 4 * nside)
+    ring = torch.minimum(ring, 4 * nside - ring)  # counted from the nearer pole
+    # The height of a ring is a quotient of integers. So a ring on the cut is kept
+    # whatever the last digit of the sine is.
+    whole = 3 * nside * nside
+    part = torch.where(
+        ring < nside, whole - ring * ring, 2 * nside * (2 * nside - ring)
+    )
+    least = math.sin(math.radians(cut)) - 4.0 * torch.finfo(torch.float64).eps
+    keep = part.double() / whole >= least
+    keep = keep.repeat_interleave(4 * ring.clamp(max=nside), output_size=npix)
+    if nest:
+        keep = keep[_healpix.nest2ring(nside, torch.arange(npix))]
+    return keep.to(device)
+
+
+def _unseen(rows: Tensor) -> Tensor:
+    """The pixels that hold the sentinel ``UNSEEN``, to the precision of float32."""
+    sentinel = rows.new_tensor(_healpix.UNSEEN)
+    return torch.isclose(rows, sentinel, rtol=1.0e-5, atol=0.0)
+
+
+def _measured(rows: Tensor, nside: int, gal_cut: float) -> Tensor:
+    """The pixels of RING maps that were measured and lie outside the Galactic cut."""
+    seen = ~_unseen(rows)
+    if float(gal_cut) != 0.0:
+        seen &= _gal_cut_keep_mask(
+            nside, float(gal_cut), nest=False, device=rows.device
+        )
+    return seen
 
 
 def _apply_map2alm_weights(
     rows: Tensor,
     *,
     nside: int,
-    gal_cut: float,
     use_weights: bool,
     use_pixel_weights: bool,
     datapath: str | os.PathLike[str] | None = None,
 ) -> Tensor:
-    """Apply galactic cut, RING quadrature, or HEALPix full-pixel weights."""
+    """Apply RING quadrature or HEALPix full-pixel weights."""
     if use_weights and use_pixel_weights:
         raise ValueError("use_weights and use_pixel_weights are mutually exclusive")
     out = rows
-    if float(gal_cut) > 0.0:
-        keep = _gal_cut_keep_mask(nside, float(gal_cut), nest=False, device=rows.device)
-        out = out * keep.to(dtype=out.dtype)
     if use_pixel_weights:
         corr = _to(
             _healpix_full_pixel_weight_corrections(nside, datapath),

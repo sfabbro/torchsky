@@ -12,6 +12,7 @@ from torch import Tensor
 
 from ..device import _as_tensor, resolve_device, _to
 from ..domain import DomainSpec
+from ..log_lambda import _FWHM_OVER_SIGMA
 from ..wcs.spectral import canonical_spectral_type, spectral_unit_scale
 from .observation import (
     CubeResult,
@@ -1009,7 +1010,7 @@ def plan_ifu_cube_response(
                             target_edges[nearest] - target_edges[nearest - 1]
                         )
                     else:
-                        spectral_limit = 2.5 * center.abs() / power / 2.355
+                        spectral_limit = 2.5 * center.abs() / power / _FWHM_OVER_SIGMA
                 spectral_limit = torch.broadcast_to(spectral_limit, (count,))
                 separation = _angular_distance_arcsec(
                     target_ra[None],
@@ -1020,11 +1021,13 @@ def plan_ifu_cube_response(
                 spatial_mask = separation <= spatial_limit[:, None, None]
                 spectral_distance = torch.abs(target_centers[None, :] - center[:, None])
                 spectral_mask = spectral_distance <= spectral_limit[:, None]
-                spatial_sigma = spatial_limit / 2.355
+                spatial_sigma = spatial_limit / _FWHM_OVER_SIGMA
                 spectral_sigma = (
-                    torch.broadcast_to(center.abs() / power / 2.355, (count,))
+                    torch.broadcast_to(
+                        center.abs() / power / _FWHM_OVER_SIGMA, (count,)
+                    )
                     if power is not None
-                    else spectral_limit / 2.355
+                    else spectral_limit / _FWHM_OVER_SIGMA
                 )
                 s_count_all = spatial_mask.sum(dim=(1, 2))
                 z_count_all = spectral_mask.sum(dim=1)

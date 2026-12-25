@@ -166,7 +166,7 @@ def _unit_to_radec(unit: Tensor) -> tuple[Tensor, Tensor]:
     r2d = _as_tensor(180.0 / torch.pi, dtype=torch.float64, device=unit.device)
     x, y, z = unit.unbind(dim=-1)
     ra = torch.remainder(torch.atan2(y, x) * r2d, 360.0)
-    dec = torch.asin(torch.clamp(z, -1.0, 1.0)) * r2d
+    dec = torch.atan2(z, torch.hypot(x, y)) * r2d
     return ra, dec
 
 

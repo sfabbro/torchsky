@@ -24,6 +24,21 @@ CASES = [
     ("COE", {"PV2_1": 30.0, "PV2_2": 15.0}, {"PV1_1": 10.0, "PV1_2": 40.0}),
     ("COD", {"PV2_1": 30.0, "PV2_2": 15.0}, {"PV1_1": 10.0, "PV1_2": 40.0}),
     ("COP", {"PV2_1": 45.0, "PV2_2": 10.0}, {"PV1_1": 0.0, "PV1_2": 55.0}),
+    ("SFL", {}, {"PV1_1": 5.0, "PV1_2": 20.0}),
+    ("HPX", {}, {"PV1_1": 40.0, "PV1_2": -10.0}),
+    # PV1_0 puts the origin of the plane at the fiducial point.
+    ("TAN", {}, {"PV1_0": 1.0, "PV1_1": 10.0, "PV1_2": 70.0}),
+    ("CAR", {}, {"PV1_0": 1.0, "PV1_1": 10.0, "PV1_2": 20.0}),
+    ("SFL", {}, {"PV1_0": 1.0, "PV1_1": 0.0, "PV1_2": 20.0}),
+    ("SFL", {}, {"PV1_0": 1.0, "PV1_1": 5.0, "PV1_2": -30.0}),
+    ("AIT", {}, {"PV1_0": 1.0}),
+    ("HPX", {}, {"PV1_0": 1.0, "PV1_1": 40.0, "PV1_2": -10.0}),
+    (
+        "COE",
+        {"PV2_1": 30.0, "PV2_2": 15.0},
+        {"PV1_0": 1.0, "PV1_1": 10.0, "PV1_2": 40.0},
+    ),
+    ("BON", {"PV2_1": 40.0}, {"PV1_0": 1.0, "PV1_1": 10.0, "PV1_2": 50.0}),
 ]
 
 
@@ -86,6 +101,23 @@ def test_fiducial_point_matches_astropy(proj, pv2, pv1, crval):
     qd = t.world_to_pixel_differentiable(w).detach().numpy()
     for arr in (qs, qd):
         assert np.max(np.hypot(arr[:, 0] - px, arr[:, 1] - py)) < 1e-6
+
+
+def test_offset_to_the_fiducial_point_is_a_move_of_the_reference_pixel():
+    pv1 = {"PV1_0": 1.0, "PV1_1": 10.0, "PV1_2": 20.0}
+    header = _hdr("SFL", {}, pv1, (150.0, 20.0))
+    wcs = WCS(header)
+    x, y = torch.linspace(0, 100, 11), torch.linspace(0, 80, 11)
+    once = wcs.pixel_to_world(x, y)
+    again = WCS(wcs.to_header()).pixel_to_world(x, y)
+    for a, b in zip(once, again, strict=True):
+        torch.testing.assert_close(a, b, rtol=0, atol=1e-10)
+    ra, dec = wcs.pixel_to_world(*(torch.tensor([v - 1.0]) for v in (50.0, 40.0)))
+    assert float(ra) == pytest.approx(150.0) and float(dec) == pytest.approx(20.0)
+    sip = {"A_ORDER": 2, "B_ORDER": 2, "A_2_0": 1e-6, "B_0_2": 1e-6}
+    tan = _hdr("TAN-SIP", {}, pv1, (150.0, 20.0))
+    with pytest.raises(ValueError, match="PV1_0"):
+        WCS({**tan, **sip})
 
 
 def test_fiducial_point_with_lonpole_latpole():

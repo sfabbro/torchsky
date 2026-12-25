@@ -38,6 +38,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from .adaptive_axes import AdaptiveSpatioSpectralTemporalEncoder
+from .psf import gaussian_support_radius
 from ...device import _as_tensor, _to
 
 __all__ = [
@@ -887,7 +888,7 @@ def gaussian_kernels_from_params(params: Tensor, *, size: int | None = None) -> 
     rho = _soft_limit_correlation(params[..., 2])
     if size is None:
         sigma_max = torch.max(sigma_x, sigma_y)
-        radius = max(1, int(torch.ceil(3.0 * sigma_max.max()).item()))
+        radius = max(1, gaussian_support_radius(float(sigma_max.max())))
         size = 2 * radius + 1
     elif size % 2 == 0:
         raise ValueError("kernel size must be odd")

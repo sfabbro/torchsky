@@ -96,6 +96,7 @@ set(SOURCES
     sphere_ranges.cpp
     operators/drizzle_cpu.cpp
     operators/fixed_cpu.cpp
+    operators/resample_cpu.cpp
     operators/spectral_cpu.cpp
     operators/wcs_tpv_cpu.cpp
 )

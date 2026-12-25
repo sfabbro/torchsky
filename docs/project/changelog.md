@@ -7,47 +7,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
+### Added
 
-- Crowded-field discovery now checks the refitted fluxes of existing
-  stars before limiting trial seeds. An infeasible blend can no longer
-  displace another candidate just because its residual score is higher.
+- `torchsky.experimental.defects` (experimental): `find_defects` finds cosmic rays, trails
+  of satellites and aircraft, bad columns, dead pixels and full wells on a single
+  exposure, on any device. It never changes the image. It gives quality bits, the log odds
+  of every pixel, and the light that trails and faint columns add with its variance, so
+  that a fit can leave pixels out, let them count less, or model what lies on them.
+  `link_trails` follows trails across the detectors of a camera, and `trail_light` draws
+  one with gradients. For tools that take no mask, `Defects.restored` guesses the hidden
+  pixels from the width of the stars, with an error. Guide: [Find Defects and
+  Trails](../models/find-defects.md).
 
-- `WCS` built from the stored header of a tile-compressed image HDU (a
-  binary table with `ZIMAGE = T`, as `torchfits.read_header` returns it) takes
-  its image axes from `ZNAXIS`/`ZNAXISi`. It used the table's `NAXISi`, so
-  `pixel_shape`, `array_shape`, `footprint`, `in_image` and `slice` saw a
-  wrong image size (an HSC-SSP PDR3 calexp read as 32 x 4200 pixels instead
-  of 4100 x 4100). World coordinates were not affected.
-- `WCS.pixel_to_world` is correct for headers that list latitude first
-  (`CTYPE1 = 'DEC--CAR'`, `CTYPE2 = 'RA---CAR'`) in the cylindrical,
-  pseudo-cylindrical and all-sky projections (CAR, MER, CEA, SFL, PAR, MOL,
-  AIT, ...) with a reference latitude other than zero. The rotation read
-  `CRVAL1` as the longitude whatever the axis order, so positions were wrong
-  by up to tens of degrees without a warning. Zenithal projections such as TAN
-  were not affected.
-- N-way association uses bounded hypothesis counts and log-domain residual
-  bounds in crowded fields, preserves the no-counterpart hypothesis for a
-  survey with zero completeness, and returns completeness in input order.
-- `one_plus_z_from_codes` validates each row only as its own velocity kind,
-  so a batch mixing km/s, redshift and beta rows no longer raises.
-- `torchsky.map.exposure_fit`: the EM update of the random-effect scales
-  rescales the Adam moments of the kernel codes and gains with the effects,
-  so the steps after an update no longer mix moments of two scales. The item
-  sky's raster cache key no longer reads two checksums per parameter back to
-  the host, which made every cached render wait for the device; the sky
-  optimiser marks the sky modified after each step instead, fused Adam
-  included.
-- A native extension that is installed but fails to load now raises a
-  `RuntimeWarning` naming the import error, and `torchsky._native.load_error`
-  keeps it. Torchsky used to fall back to its torch paths silently, so a
-  broken build (for example one linked by a host compiler against a newer
-  glibc than a conda or Pixi Python runs on: `GLIBC_2.35 not found`) went
-  unnoticed and ran slower. A tree without a native build and
-  `TORCHSKY_DISABLE_CPP=1` stay silent.
+### Security
+
+- The run-time C kernels (`TORCHSKY_NATIVE=1`) no longer load a shared object that
+  another user could have put in their cache. The default cache lies under the system
+  temporary directory, and any file found there was loaded, so on a shared host another
+  user could run code in the process. The cache must now be a directory of the current
+  user's (narrowed to its owner if group or others may write it), and a cached kernel a
+  regular file of theirs that no one else may write. Otherwise the kernel is refused with a
+  `RuntimeWarning` that names the file, and the torch code runs.
+
+## [0.7.0] - 2026-12-24
+
+### Highlights
+
+- **Right in any unit and precision.** A review of the package removed fixed floors that
+  changed images, fluxes, priors and errors for data in small units, and round-off that
+  grew with image size, sky brightness or `lmax`. See [Fixed](#fixed).
+- **Point sources, blends and PSFs.** Known sources are rendered at their exact position
+  and integrated over the pixels. Crowded fields can be searched and fitted on native
+  pixels, with PSFs that are measured from the stars and vary over the detector.
+- **Backgrounds.** Sky estimators follow gradients to the edges of the image, and stars,
+  blends and a shared or structured sky can be fitted together.
+- **Catalogues.** Reciprocal matching with proper motions and full covariances, angular
+  pair counts, blend-aware matching with an epoch per row, and photometric terms with
+  automatic bins.
+- **Speed.** On the CPU, image resampling is 4 to 9 times faster, forced photometry and
+  deblending 10 to 30 times, and harmonic synthesis at `lmax` 500 more than 100 times.
+- **Experimental.** Records of exposures, a learned prior for the sky and measured PSFs
+  live in `torchsky.experimental`, whose names may still change.
+
+The aliases that 0.6 deprecated are gone; see [Removed](#removed).
 
 ### Added
 
+- `SphericalBox.area`, and `inclusive` in `MOC.from_polygon` to cover the whole polygon.
+- `torchsky.redshift.cmb_redshift_from_heliocentric`: the redshift of a source in the rest
+  frame of the CMB, in which distance-redshift relations hold.
+- `torchsky.experimental.psf` (experimental): `measure_psf` measures the blur of a
+  detector from the stars on one or more of its exposures and returns it as a `Response`
+  for a record. The blur is finer than the pixels, may change over the detector, and comes
+  with its error at stars that were left out of the fit. Listed neighbours are fitted
+  along, and pairs, cosmic rays and dead pixels are left out. Guide:
+  [Measure a PSF](../models/measure-psf.md).
+- `torchsky.experimental.record` (experimental): a `Record` holds everything that
+  a set of exposures says about the sky in a few maps per filter, so that fits,
+  coadds, detections and fluxes no longer open the exposures and cost the same for
+  any number of them. `gather` sums exposures of any dither, roll, blur, mask and
+  weight, one at a time, and records add and subtract. `infer` turns a record and
+  a prior (`Positive`, `Around` or any callable) into a `Sky`, `predict` turns a sky
+  into the pixels of any exposure, and `calibrate` corrects the pointing, gain and
+  background of exposures against a sky. An exposure says how much noise each unit
+  of light adds, and every solve counts it from the sky. Fits of any length, and passes
+  about a sky in hand, stay right beside the core of a saturated star, at the edge of the
+  target, and beside pixels that weigh much less than their neighbours. `whiten` takes
+  out the noise that stays on the pixels of a detector from one exposure to the next,
+  such as that of a dark frame, and leaves alone what exposures do not share. Where
+  exposures look at one place, it raises their variance instead. `Record.coadd`,
+  `detect`, `measure`, `residual` and `change` answer the everyday questions. Guide:
+  [Records](../models/records.md).
+- `torchsky.experimental.learned` (experimental): `Learned` is a prior that public
+  exposures have taught. `infer(gather(exposures, target), Learned())` gives the
+  sky in all filters at once, with the variance of every cell, and predicts a
+  filter without exposures from the others. Its two small networks come with the
+  package and have the same weights for every place, scale, filter and telescope.
+  Guide: [The Learned Prior](../models/learned-prior.md). The new example
+  `jwst_learned_sky.py` uses it on nine JWST exposures of SMACS 0723.
 - `torchsky.map.exposure_fit.fit_sky(..., checkpoint=path)` saves the main
   fit's state every 30 minutes and at its end, and a new run with the same
   file resumes from it (registration skipped, main fit continued from the
@@ -170,29 +207,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from it, and its names may change without a deprecation period. Its first
   module is `torchsky.experimental.exposure_fit`, the exposure-fit
   experiments developed in the private lab repository, which now lives here.
-
 - `fit_crowded_companions` compares an independently fitted primary with
   fixed-position companion trials on native confirmation pixels. Failed
   companion fits preserve the primary and other viable trials.
-
 - `split_background_gain` estimates how much of a sky residual repeats
   between two measurements and adjusts the gain for their mean.
-
 - `fit_shared_response` jointly calibrates PSF modes, stellar fluxes
   and local sky templates across patches and visits. It reports linearized
   uncertainty in the calibration and each fitted scene.
-
 - `profile_crowded_field` can fit visit-dependent flux modes jointly with
   constant neighbours, sky templates and correlated noise. The optional
   covariance includes both baseline fluxes and variability coefficients.
   `fit_crowded_field` optionally searches for stars with a common temporal
   basis and fits each star's variability during centroid refinement.
   Discovery rejects negative predicted flux at observed visits by default.
-
 - Neural ePSFs can fit detector-specific trends in selected conditioning
   variables and integrate rectangular pixel grids with separate axis
   contractions. Both features retain the common core and wing flux scale.
-
 - Crowded-field discovery and fixed-position photometry can account for
   the same unresolved stellar light across dithered exposures, including
   additional correlations learned from calibration residuals. Fixed
@@ -206,7 +237,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Crowded-field detection and photometry can profile structured background
   templates across native exposures together with per-visit offsets and
   blended stellar fluxes.
-
 - Joint scene and background profiling fits overlapping sources and
   shared sky terms from the same pixels. It propagates common background
   uncertainty into correlations between the fitted sources.
@@ -236,7 +266,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and start from a calibrated Gaussian core width.
 - Opt-in split, merge and removal proposals for native-pixel crowding,
   including the discovery passes of joint spline calibration.
-
 - Bilinear detector-position spline ePSFs for native-pixel crowded-field
   calibration and rendering, and interpolation between monochromatic native
   response calibrations before wavelength integration.
@@ -252,7 +281,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Differentiable, conservative brighter-fatter reference for time-resolved
   CCD collection and an opt-in preceding-frame context for learned detector
   residuals.
-
 - Native-pixel crowded-field discovery and shared spline ePSF calibration
   across dithered exposures, with continuous centroid refinement. The PSF
   operators include explicit wavelength and shutter quadrature and local
@@ -264,7 +292,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   off-axis sources, complex focal-plane masks, and Lyot stops.
 - Differentiable angular-spectrum propagation with exact scalar Helmholtz
   phase at each sampled spatial frequency and evanescent decay.
-
 - `torchsky.catalogs` clustering: `angular_pair_counts` (exact weighted pair
   counts in angular annuli from the zone index, per region pair, differentiable
   in the weights), `angular_cross_correlation` (Davis-Peebles, randoms of the
@@ -413,7 +440,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   5e-6 at 0.5 pixels, where the covariance term is off by about 2%. Items on
   coarser pyramid levels keep the covariance term. `True`/`"variance"` stays
   the default and `False`/`"none"` point-samples.
-
 - `torchsky.catalogs.match_reciprocal_astrometric` and `ReciprocalMatchResult`:
   pairs that are each other's nearest in Mahalanobis distance within the
   astrometric gate, with no fitted model. Epochs (per-row right epochs
@@ -443,9 +469,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   candidate when it is within `blend_radius_arcsec` at that epoch.
   `blend_rate=` holds the blend rate at a given value instead of fitting it;
   `blend_rate=0` gives the model without blends.
+- `torchsky.wcs.closest_approach`: the smallest and largest separation of
+  sources with proper motion from fixed positions over a window of epochs, and
+  the epoch of the smallest. It is exact, batched and differentiable.
+- `torchsky.wcs.apply_annual_parallax`: barycentric positions as seen from the
+  Earth at each epoch, with the ERFA `epv00` ephemeris. It agrees with ERFA's
+  `pmpx` to 1e-8 arcsec.
+- `HistogramRatio.from_values` chooses the bins of a photometric term, so that
+  they hold every finite value or every colour a pair can have.
 
 ### Changed
 
+- The tests run on PyTorch 2.16. The supported range stays `torch>=2.13`.
+- Images are resampled by a native kernel on the CPU when no gradient is needed, 4 to 9
+  times as fast as before for images of 64 to 2,048 pixels on a side. A Lanczos-3 coadd of
+  four 2048 x 2048 images takes 3.2 s instead of 16 s, and a bilinear one 2.3 s instead
+  of 3.4 s.
+- Harmonic transforms of plate carrée maps and sums at single points run on the native
+  kernels on the CPU, and sum all orders at once elsewhere. At `lmax` 500, `synthesize`
+  goes from 11.7 s to 0.08 s, and `alm2lonlat` at 110 points and `lmax` 2,500 from 30 s to
+  0.4 s. Spin transforms on a GPU no longer hold the basis in memory when it is large.
+- `rotate_alm` costs `lmax**3` instead of `lmax**4`: 0.1 s at `lmax` 300 and 2 s at 767
+  for two fields on one core.
+- `synthetic_photometry` integrates spectra that share a wavelength grid at once when they
+  have different masks: 0.05 s instead of 0.8 s for 500 spectra of 4,000 pixels.
+- `convolve_log_lambda` sizes its kernel from the width, unless `kernel_radius` is given.
+- Forced photometry and deblending are faster. Forced photometry of 25, 100 and 400
+  isolated stars goes from 0.23, 2.2 and 6.0 s to 0.02, 0.07 and 0.3 s, and a parametric
+  deblending fit from 2.4 to 0.1 s. A blend of 583 stars in two bands takes 2.4 s and less
+  than 500 MB.
+- `fit_morphology_spectrum_deblending` runs up to 200 iterations and stops at a relative
+  change of 1e-5 (before: 50 and 1e-8). `step_size` is the size of the first step as a
+  fraction of the peak. `fit_forced_photometry` allows 1,000 iterations of the
+  non-negative solver, and its rank tolerances apply to the matrix scaled to a unit
+  diagonal. Its result has a new field, `modelled_pixels`.
+- The default sky mesh of a 4096 x 4096 image takes 1.1 s instead of 1.7 s, and 1.1 s
+  instead of 3.0 s with a mask. A polynomial of degree 3 on 2048 x 2048 takes half the time.
 - `native_operator` keeps a knot vector's breakpoints, the span starting at
   each and every span's power basis while the knot tensor lives and is not
   modified in place, instead of forming them at every build: an operator
@@ -468,7 +527,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `f99_a_lambda` with a single `R_V` forms the F99 knots and spline system
   once for every wavelength instead of once per wavelength: 4.4× faster at
   750k wavelengths, values and derivatives unchanged.
-
 - `torchsky.map.exposure_fit`: an exposure that the coarse registration
   cannot place now stops the fit with an error that names it (private setting
   `coarse_reg_refused="error"`, the default). It used to stay in the fit at
@@ -476,15 +534,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gives an exposure whose correlation could not decide the median shift of
   its visit, and still stops for a peak at the search boundary; `"keep"` is
   the earlier behaviour.
-- numpy 2.0 is the minimum (`numpy>=2.0`). The old `numpy>=1.20` floor was
-  wrong: the bandpass integration calls `np.trapezoid`, which numpy 1.x lacks,
-  and numpy 1.x has no Python 3.12 wheels before 1.26.
 - `MotionPrior.from_reference` accumulates its moments with pairwise updates
   (the same numbers to rounding, without the cancellation of raw sums under a
   large mean proper motion) and needs `min_count` of at least 2.
 
 ### Removed
 
+- The `zero_mean` argument of `convolve_log_lambda`, which had no effect.
+- The `index_nside` argument of `build_source_groups`, `fit_forced_photometry`,
+  `fit_parametric_deblending` and `fit_morphology_spectrum_deblending`. Blends are found
+  in pixel coordinates, without a sky index.
 - The aliases that 0.6 deprecated:
   - the modules `torchsky.map.field.native_response`,
     `torchsky.map.field.native_integrated_read`,
@@ -509,6 +568,210 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Float32 images are sampled at the exact positions. Positions used to be rounded to
+  float32, up to 0.001 pixel in an image 20,000 pixels wide. This still holds for bilinear
+  and bicubic sampling with gradients or on a GPU, which use `grid_sample`.
+- The sky estimators (`MeshSkyEstimator`, `PolynomialSkyModel`, `CrossExposureSkyCorrector`,
+  `fit_background_plane`) follow a gradient exactly, up to the edges of the image. Mesh
+  cells divide the image evenly and their values sit at their true centres; the fits
+  weigh pixels about the fitted surface instead of a constant. On a tilted sky with unit
+  noise, the error of the default mesh falls from 2.5 to 4 (r.m.s.) to 0.009. Images with
+  `NaN` pixels no longer spoil the self-mask, and medians of an even count are the mean
+  of the two middle values.
+- Coadds are the same in any unit. Floors such as `1e-8` or `1e-12` on weights, variances,
+  scales and pixel areas changed the image, its uncertainty or its outlier mask once the
+  data were in small units: from about 1e-9 for noise, as for spectra or images in
+  erg/s/cm²/Å.
+  Below about 1e-19 (1e-20 for noise, as for spectra in W/m²/Hz), where float32 cannot
+  hold an inverse variance, a coadd was blank. Such maps are now returned in float64.
+- `drizzle_point` counts a drop once when its centre lies on the edge between two tiles.
+  Each tile added it before, so a coadd in tiles had twice the weight along such edges.
+- `drizzle_gaussian`, `drizzle_lanczos2` and `drizzle_lanczos3` spread a source pixel over
+  `pixfrac` source pixels, as STScI `drizzle` does, not over `pixfrac` target pixels.
+  Their shares sum to one, so a small drop is no longer lost between pixel centres.
+- `nearest`, `drizzle_point` and `splat_point` round a position half-way between two pixels
+  up. They rounded to even, so a shift of half a pixel used every other pixel twice and
+  skipped the rest.
+- Fits with an unknown sky keep their precision in float32 when the sky is bright. In an
+  image of 1000 x 1000 pixels with a sky 100 times brighter than the noise,
+  `ProfiledNuisancePrecision` was wrong by 12 % of the information of a template, and is
+  now right to 3e-7. The same holds for `CalibratedNuisancePrecision`,
+  `LowRankCovariance` and `profile_native_star`.
+- `ProfiledNuisancePrecision` profiles every mode, whatever its unit and the noise of the
+  exposure it belongs to. A tilt in small units next to a constant was dropped without
+  notice, which left its uncertainty out of the result. `fit_linear_query` and
+  `profile_native_star` no longer report parameters in very different units as
+  degenerate. An explicit rank tolerance works as before.
+- `fit_linear_query` works in float32 behind a profiled sky. It mostly failed there with
+  "not symmetric within floating-point roundoff".
+- `NestedKernelPSF` renders a crop of a detector like the whole when pixel centres are at
+  half-integers. The coarse levels moved by a pixel between crops, a change of up to 2 %
+  of the peak.
+- Pixel areas are right below 2 milliarcseconds, where a floor replaced them.
+- Surface-brightness weights of a coadd use the ratio of the pixel areas at the source
+  pixel.
+- Harmonic sums do not lose the regions towards the poles at high degrees. The first term
+  of the recurrence left the range of floating point, so `alm2lonlat`, the plate carrée
+  transforms and spin 3 returned zeros or wrong values there: above `lmax` 2,000 in double
+  precision, and above 250 in single precision, where an `lmax` of 500 gave errors as large
+  as half the map.
+- `alm2lonlat_spin` counts all orders of the coefficients. Those above zero had half
+  their light, so polarization at given positions disagreed with `alm2map_spin`, as did
+  what is built on it: `sample_spin_alm_on_image_header_spectral`,
+  `sample_healpix_spin_map_on_image_header_harmonic` and the spin-weighted solvers and
+  scenes.
+- `spin_convention` of `CARGeometry` and `HEALPixGeometry` means what it says. `"iau"`
+  gave the U of HEALPix, which is COSMO, and `"cosmo"` that of IAU. The E and B of a round
+  trip do not change, but B, and with it the TB and EB spectra of maps from elsewhere,
+  change their sign. Swap the name to get the earlier numbers.
+- Plate carrée transforms of spin 1 and 3 are right for orders above zero. They mixed the
+  two components, and `analyze` did not invert `synthesize`.
+- Spin transforms with `lmax` below the spin return zeros instead of raising.
+- Pixels that hold `UNSEEN` count as zero in `map2alm`, `map2alm_spin`, `anafast` and the
+  smoothing functions, and stay `UNSEEN` in a smoothed map, as in healpy. Their value of
+  -1.6e30 went into the sums. `gal_cut` agrees with healpy too when `iter` is above zero,
+  and keeps a ring that lies on the cut.
+- `map2alm_lsq` returns the least-squares solution and stops when it has it. It always ran
+  to `maxiter` for a map with structure beyond `lmax`, and after 20 iterations was 2 % away
+  from the solution at `lmax = 3 * nside - 1`. A fit that took 20 iterations takes 3 to 10
+  up to `lmax = 2.5 * nside`.
+- `lmax` is inferred from `mmax` and the number of coefficients. `almxfl` refused every
+  `mmax` above 0.
+- `compat.Rotator` has the angles of healpy, `(longitude, latitude, psi)`. It read `rot` as
+  zyz Euler angles, so code from healpy got another rotation: `eulertype="Y"` is the
+  nearest to that, with the first and third angles reversed in sign. It takes `coord`,
+  `inv` and `eulertype`, rotates directions when called, and rotates I, Q and U.
+- `compat.Alm.getlm` takes `(lmax, i)` in this order and gives all pairs without `i`, as in
+  healpy. `getsize` and `getlmax` are new, and `getidx` takes tensors.
+- `compat.smoothalm` takes `fwhm`, `sigma` and `beam_window`, and `compat.alm2map` takes
+  `fwhm` and `sigma`, like those of healpy.
+- `rotate_alm` is exact at any `lmax`. Its error was 1e-6 at `lmax` 48 and grew from there.
+- Known sources are rendered exactly. Stars, templates and galaxies now sit at their true
+  position between pixel centres. `fit_forced_photometry` gave stars that are not centred
+  on a pixel 2 to 19 % too much flux for a Gaussian PSF of sigma 2.5 to 0.8 pixels, and
+  now agrees with a numerical integration to 2e-4 of the peak. The total flux of a Sérsic
+  profile that is small against the pixels was wrong by as much as a factor of 300, and is
+  now right to 1 %.
+  Sources just outside the image contribute the part of their light that falls inside, and
+  sources at a pole or across right ascension 0 are placed correctly.
+- `fit_forced_photometry` and the deblending fits work in any flux unit. With fluxes of
+  about 1e-17, as in erg/s/cm², non-negative fits returned zeros and separable sources
+  were reported as degenerate.
+- `fit_parametric_deblending` includes the errors of the fitted positions and shapes in
+  the errors of the fluxes. They were those of fixed shapes, and too small by a factor of 2
+  to 3 for galaxies.
+- `fit_forced_photometry` and the deblending fits accept an empty catalogue in several
+  bands.
+- Neighbouring blends that are fitted apart no longer bias one another: they exchange
+  their light until the fluxes settle. In a crowded field, the scatter of the fluxes in
+  units of their errors goes from 1.06 to 1.18 down to 1.00.
+- The adequacy test of a deblending fit counts only the pixels that the model covers. An
+  image with a background was always reported as inadequate.
+- `HistogramRatio.from_values` makes bins for features in any unit. Values that spread over
+  less than 1e-9, as fluxes in erg/s/cm² do, all fell into the first bin.
+- `convolve_log_lambda` broadens by the width that is asked for. The kernel stopped 8 pixels
+  from its centre whatever its width, so a sigma of 10 pixels acted as 4.7, and a sigma
+  below half a pixel was lost. It also shifted a spectrum by `-mean_kms`; a positive mean
+  now moves it to longer wavelengths, by any fraction of a pixel.
+- `sigma_R_kms` uses the exact ratio of the FWHM to sigma instead of 2.355.
+- `flux_conserving_rebin` and `relativistic_doppler_shift` are exact in single precision. A
+  bright line or a pixel with a huge variance changed the bins elsewhere, by 4 % in the
+  flux and more in the inverse variance, and edges in small units such as metres lost the
+  mask. Output edges that match the input edges to rounding no longer reach into the next
+  pixel, here and in `plan_spectral_rebin`.
+- `Spectrum1D.error` is infinite where the inverse variance is zero, and right for inverse
+  variances below 1e-30.
+- Gaussian PSFs reach 5 sigma instead of 3. The light beyond 3 sigma, 1 to 2 % of it, was
+  put back into the core, which made models of point sources that much too bright there.
+- `solve_linear_band_grid_cg` measures convergence against the data. With the first
+  estimate at zero and faint units, it returned an empty map. `solve_linear_band_grid_lsqr`
+  also stops, and reports convergence, when noisy data leave no smaller residual.
+- PSF kernels may have any positive sum. One below about 1e-8 was refused or not normalised.
+- `PipelineVarianceCalibration` adds no variance unless `variance_floor` is given. It added
+  1e-8 in the squared units of the data, more than the noise itself for images in
+  erg/s/cm²/Å.
+- `estimate_map_inverse_variance` returns the inverse variance of the product as it is, in
+  its precision. Values below 1e-6 were raised to 1e-6.
+- The harmonic priors (`build_harmonic_cl_prior_operator`, `build_teb_cls_prior_operator`)
+  give the Wiener filter of the data, checked against dense algebra. Coefficients with
+  `m > 0` had twice their variance. The T/E/B prior applied its factors the wrong way round,
+  so spectra with a TE, TB or EB term gave a wrong penalty and a gradient that did not match
+  it; `build_harmonic_dense_prior_operator` had the same wrong penalty. The priors are
+  the same in any unit: a variance of 1e-8 was added to each spectrum, more than the signal
+  of a CMB map in kelvin.
+- Field losses, image quality metrics and predicted uncertainties no longer change with the
+  unit of the data: sums of weights, r.m.s. values and variances were raised to 1e-8 or
+  1e-12.
+- `registered_image_stamps` keeps the shape of the PSF. Linear interpolation widened a
+  Gaussian of sigma 1.5 pixels by 4 % and lowered its peak by 7 %; Lanczos interpolation
+  keeps the width to 1e-4 and the peak to 0.5 %.
+- IFU cubes place wavelengths in double precision, so narrow channels no longer shift by a
+  few hundredths of a channel.
+- `SphericalEllipse` holds the pixels whose centre lies inside, like the other regions, and
+  no longer those around it.
+- `torchsky.sphere.compat` follows healpy's defaults: `map2alm` and `anafast` iterate three
+  times, and `map2alm`, `alm2map` and `smoothalm` take three rows as `(T, Q, U)` or
+  `(T, E, B)`. Pass `iter=0` and `pol=False` for what they did before.
+- Crowded-field discovery now checks the refitted fluxes of existing
+  stars before limiting trial seeds. An infeasible blend can no longer
+  displace another candidate just because its residual score is higher.
+- `WCS` built from the stored header of a tile-compressed image HDU (a
+  binary table with `ZIMAGE = T`, as `torchfits.read_header` returns it) takes
+  its image axes from `ZNAXIS`/`ZNAXISi`. It used the table's `NAXISi`, so
+  `pixel_shape`, `array_shape`, `footprint`, `in_image` and `slice` saw a
+  wrong image size (an HSC-SSP PDR3 calexp read as 32 x 4200 pixels instead
+  of 4100 x 4100). World coordinates were not affected.
+- `WCS.pixel_to_world` is correct for headers that list latitude first
+  (`CTYPE1 = 'DEC--CAR'`, `CTYPE2 = 'RA---CAR'`) in the cylindrical,
+  pseudo-cylindrical and all-sky projections (CAR, MER, CEA, SFL, PAR, MOL,
+  AIT, ...) with a reference latitude other than zero. The rotation read
+  `CRVAL1` as the longitude whatever the axis order, so positions were wrong
+  by up to tens of degrees without a warning. Zenithal projections such as TAN
+  were not affected.
+- `WCS` with both a SIP polynomial and `cpdis1`/`cpdis2` lookup tables reads the
+  tables at the same pixel as the polynomial, as astropy and the HST pipelines
+  do. It read them at the pixel that the polynomial had already moved, which
+  put positions in an ACS/WFC exposure off by up to 1 milliarcsecond.
+- N-way association uses bounded hypothesis counts and log-domain residual
+  bounds in crowded fields, preserves the no-counterpart hypothesis for a
+  survey with zero completeness, and returns completeness in input order.
+- `one_plus_z_from_codes` validates each row only as its own velocity kind,
+  so a batch mixing km/s, redshift and beta rows no longer raises.
+- `torchsky.map.exposure_fit`: the EM update of the random-effect scales
+  rescales the Adam moments of the kernel codes and gains with the effects,
+  so the steps after an update no longer mix moments of two scales. The item
+  sky's raster cache key no longer reads two checksums per parameter back to
+  the host, which made every cached render wait for the device; the sky
+  optimiser marks the sky modified after each step instead, fused Adam
+  included.
+- `torchsky.map.exposure_fit.fit_sky`: two fits with the same seed that end
+  at `steps` are equal on the CPU however fast the machine is. The learning
+  rate of the first step depended on the time since the fit had started.
+- A native extension that is installed but fails to load now raises a
+  `RuntimeWarning` naming the import error, and `torchsky._native.load_error`
+  keeps it. Torchsky used to fall back to its torch paths silently, so a
+  broken build (for example one linked by a host compiler against a newer
+  glibc than a conda or Pixi Python runs on: `GLIBC_2.35 not found`) went
+  unnoticed and ran slower. A tree without a native build and
+  `TORCHSKY_DISABLE_CPP=1` stay silent.
+- Posteriors of `associate` and `associate_many` with `exclusive=True` (the
+  default), and of `blends="pairs"`, are exact where rows compete for the same
+  counterparts. They came from belief propagation, which is exact only when the
+  candidate graph has no cycles; two left rows that share two candidates already
+  form one. In fields with about one source per search circle the posteriors of
+  competing rows were off by a few per cent on average and by up to 0.4 with two
+  catalogues, and by up to 0.98 with four, where the competition for one object
+  was counted once per catalogue. Each group of competing rows is now summed over
+  all its one-to-one assignments. Groups with more than 62 shared rows, or with
+  too many assignments, keep belief propagation, which is also still used for the
+  marginal likelihood that `completeness="em"` and `calibrate` maximise.
+- `associate_many(exclusive=True)` no longer raises "exclusive association did
+  not converge" in ordinary crowded fields. With several secondary catalogues
+  Anderson acceleration alone could cycle forever; damped updates now alternate
+  with it.
+- The best-first enumeration of `associate_many` (primaries with more than
+  `budget` combinations) no longer evaluates every hypothesis again at each check
+  of the remaining mass, so its cost no longer grows as the square of their number.
 - Fitzpatrick (1999) extinction (`fitzpatrick99`, `a_lambda(law="f99")`) no
   longer caches its spline system as a tensor per device. A first call inside
   a `torch.func` transform (nested `jvp`, say) cached a tensor of that
@@ -521,12 +784,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   search radius capped the error gate and the motion together. The gate is
   now capped first and the motion added after, and `n_capped` counts only
   gates that reach the cap.
+- `WCS` reads the reference point of `SFL` and `HPX` headers in `PV1_1` and `PV1_2`, and
+  `PV1_0`, which puts the origin of the plane there, in every projection. `SFL` ignored a
+  reference latitude other than `CRVAL2`, `HPX` took the two values for its `H` and `K`, and
+  `PV1_0` had no effect elsewhere.
+- Declinations next to a celestial pole keep their precision in float32, which is what
+  `WCS.pixel_to_world` uses on MPS. They were up to an arcminute off within an arcminute of
+  the pole. Precession and altitudes no longer lose digits at the pole and the zenith.
+- `CSC` headers give the positions of WCSLIB to the last digit again. Since 0.6 their
+  latitudes were up to 0.03 mas away.
+- Hour angles and altitudes are right on a day that ends in a leap second. UT1 ran up to a
+  second behind by the end of it, which is 15 arcsec on the sky.
+- Images whose header lists latitude first (`CTYPE1 = 'DEC--TAN'`) can be resampled, coadded,
+  projected to HEALPix, modelled and measured together with others. Coadds with them were
+  empty without a warning, and footprints failed. `WCS` itself still returns the world axes
+  in the order of the header, while `Target.wcs` and the `wcs` of a result list longitude
+  first.
+- `WCS.pixel_area_map` is right around the poles and for headers that list latitude first,
+  and uses float64 for a WCS on MPS. Computing pixel areas no longer moves such a WCS to the
+  CPU.
 - `Astrometry` rejects a covariance whose diagonal claims a proper motion,
   parallax or radial velocity block with a missing entry in that block; such
   rows used to propagate a NaN covariance. `Astrometry.validity` marks them
   and `sanitize_covariance` repairs them. `Astrometry.from_errors`,
   `from_ellipse` and `from_gaia` reject negative errors, which they used to
   square into valid variances.
+- The crossmatch queries (`match_within`, `count_within`, `match_nearest`,
+  `crossmatch_sky` and the zone index under them) no longer drop pairs whose
+  separation equals the radius to within float64 rounding; about half of such
+  pairs were lost, on both the torch and the native path. The chord prefilter
+  in front of the exact atan2 test was padded only relatively; it is now
+  padded by a few ulp of 1 as well, so the atan2 test alone decides. The native
+  `match_nearest` tested the chord alone, and now returns the separations of
+  `match_within`.
+- `cap_covering_pixels` returns every pixel whose centre lies in the cap. For a
+  cap of more than about four pixel radii it could leave out pixels at its edge,
+  and its time and memory grew eightfold with each further pixel of radius, which
+  made `HealpixIndex.query_disc` unusably slow for a wide disc.
 
 ## [0.6.0] - 2026-11-21
 

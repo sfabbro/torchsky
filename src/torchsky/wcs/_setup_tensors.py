@@ -21,7 +21,7 @@ from .cylindrical import project_cylindrical
 from .allsky import project_allsky
 from .conic import project_conic
 from .quadcube import project_quadcube
-from ..device import _as_tensor
+from ..device import _as_tensor, _to
 
 if TYPE_CHECKING:
     pass
@@ -215,13 +215,13 @@ class _SetupTensorsMixin:
         cel_theta0 = 0.0 if self._proj_code == "BON" else self._theta0
         # Native fiducial point (phi_0, theta_0) = (PV1_1, PV1_2) (Paper II 2.5,
         # WCSLIB celset): it is the native point mapped to CRVAL and fixes the
-        # Euler angles / default LONPOLE. Like WCSLIB with ``cel.offset = 0`` the
-        # projection origin (x, y) = (0, 0) is not shifted onto it.
+        # Euler angles / default LONPOLE. The projection origin (x, y) = (0, 0) is not
+        # shifted onto it here; ``_fold_fiducial_offset`` does that where PV1_0 asks.
         self._fiducial_override = False
         phi0_cel = 0.0
         theta0_cel = cel_theta0
         if self._has_celestial and not (
-            self._is_tpv or self._proj_code in ("HPX", "SFL", "GLS", "TPV")
+            self._is_tpv or self._proj_code in ("GLS", "TPV")
         ):
             if "PV1_1" in pj:
                 phi0_cel = float(pj["PV1_1"])
@@ -421,20 +421,12 @@ class _SetupTensorsMixin:
         self._cea_eta_scale = 57.29577951308232 / pv2_1
         self._sqrt2 = math.sqrt(2.0)
         self._mol_abs_eta_max = self._sqrt2 * self._r2d
-        # HPX parameters: only read PV1/PV2 when projection is HPX, so that
+        # HPX parameters: only read PV2 when projection is HPX, so that
         # AZP/SZP/AIR/conic PV2_1 (mu, theta_b, standard parallel) doesn't
-        # clobber the HPX H/K defaults.
+        # clobber the HPX H/K defaults. PV1_1 and PV1_2 are the fiducial point.
         if self._proj_code == "HPX":
-            self._hpx_h = float(
-                self._projection_params.get(
-                    "PV2_1", self._projection_params.get("PV1_1", 4.0)
-                )
-            )
-            self._hpx_k = float(
-                self._projection_params.get(
-                    "PV2_2", self._projection_params.get("PV1_2", 3.0)
-                )
-            )
+            self._hpx_h = float(self._projection_params.get("PV2_1", 4.0))
+            self._hpx_k = float(self._projection_params.get("PV2_2", 3.0))
         else:
             self._hpx_h = 4.0
             self._hpx_k = 3.0
@@ -566,16 +558,8 @@ class _SetupTensorsMixin:
         self._is_cyp = self._proj_code == "CYP"
         self._is_car = self._proj_code == "CAR"
         self._is_sfl = self._proj_code == "SFL"
-        self._is_gls = self._proj_code == "GLS" or (
-            self._proj_code == "SFL"
-            and abs(float(self._projection_params.get("PV1_0", 0.0)) - 1.0) <= 1e-12
-            and "PV1_2" in self._projection_params
-        )
-        self._gls_delta0 = (
-            float(self._projection_params["PV1_2"])
-            if (self._proj_code == "SFL" and "PV1_2" in self._projection_params)
-            else self.delta0
-        )
+        self._is_gls = self._proj_code == "GLS"
+        self._gls_delta0 = self.delta0
 
         # Detect if fast TAN is possible
         self._use_fast_tan = (
@@ -608,6 +592,45 @@ class _SetupTensorsMixin:
             and self._celestial_postrot is None
         )
         self._setup_projection_dispatch()
+
+    def _fold_fiducial_offset(self) -> None:
+        """Move ``CRPIX`` where ``PV1_0`` puts the origin of the plane at the fiducial point.
+
+        With ``PV1_0`` not zero, ``(x, y)`` are measured from the projection of
+        ``(phi_0, theta_0)`` (Paper II 2.5). A shift of the reference pixel is the same
+        mapping, so the header is rewritten to it and ``PV1_0`` is set to zero.
+        """
+        params = self._projection_params
+        if (
+            not self._has_celestial
+            or self._is_tpv
+            or self._proj_code in ("GLS", "TPV")
+            or float(params.get("PV1_0", 0.0)) == 0.0
+        ):
+            return
+        if self.sip is not None or self._is_tnx or self._is_zpx:
+            raise ValueError("PV1_0 is not supported with SIP, TNX or ZPX distortion")
+        if self._fiducial_override:
+            # The fiducial point lies at CRVAL.
+            alpha, delta = (
+                torch.tensor([angle], dtype=torch.float64, device=self.device)
+                for angle in (self.alpha0, self.delta0)
+            )
+            plane = torch.stack(
+                self._world_to_pixel_2d_core(alpha, delta, 1.0, intermediate_only=True)
+            )
+            offset = torch.zeros(self.naxis, dtype=torch.float64)
+            offset[self._celestial_lon_axis] = plane[0].item()
+            offset[self._celestial_lat_axis] = plane[1].item()
+            if not bool(torch.isfinite(offset).all()):
+                raise ValueError("the projection cannot show its fiducial point")
+            shift = torch.linalg.solve(_to(self.cd_full, "cpu", torch.float64), offset)
+            for axis, value in enumerate(shift.tolist(), start=1):
+                key = f"CRPIX{axis}"
+                self.wcs_params[key] = float(self.wcs_params.get(key, 0.0)) - value
+        self.wcs_params[f"PV{self._celestial_lon_axis + 1}_0"] = 0.0
+        self._setup_projection_params()
+        self._setup_tensors()
 
     @staticmethod
     def _validate_zpn_coefficients(coeffs: Sequence[float]) -> None:

@@ -842,6 +842,46 @@ def test_pair_colour_term_resolves_blends() -> None:
     assert purity(colour) > 0.9
 
 
+@pytest.mark.parametrize("unit", [1e-20, 1.0, 1e18])
+def test_histogram_ratio_from_values_bins_in_any_unit(unit: float) -> None:
+    flux = torch.linspace(1.0, 3.0, 100, dtype=torch.float64)
+    ratio = HistogramRatio.from_values(unit * flux, bins=10)
+    counts = torch.histogram(unit * flux, ratio.edges[0]).hist
+    assert counts.sum() == 100 and counts.min() >= 9
+    # A feature that takes one value has one occupied bin.
+    constant = torch.full((5,), unit, dtype=torch.float64)
+    edges = HistogramRatio.from_values(constant).edges[0]
+    assert torch.histogram(constant, edges).hist[0] == 5
+
+
+def test_histogram_ratio_from_values_bins_every_finite_value() -> None:
+    g = _gen(12)
+    right = torch.cat(
+        (18.0 + 4.0 * torch.rand(900, dtype=D, generator=g), torch.tensor([torch.nan]))
+    )
+    left = 15.0 + torch.rand(400, dtype=D, generator=g)
+    magnitude = HistogramRatio.from_values(right)
+    assert magnitude.edges[0].numel() == 31  # sqrt(900) bins
+    assert (
+        magnitude._bin(right)[:-1].min() == 0 and magnitude._bin(right)[:-1].max() == 29
+    )
+    assert magnitude._bin(right)[-1] == -1
+    colour = HistogramRatio.from_values(right, left_values=left, bins=10)
+    pairs = (right[:-1, None] - left[None, :]).reshape(-1)
+    assert colour.edges[0].numel() == 11 and bool((colour._bin(pairs) >= 0).all())
+    for bins in (0, 2.5, True):
+        with pytest.raises(ValueError, match="bins must be a positive int"):
+            HistogramRatio.from_values(right, bins=bins)  # type: ignore[arg-type]
+    both = HistogramRatio.from_values(torch.stack((right, 2.0 * right), 1), bins=4)
+    assert both._bin(torch.stack((right, 2.0 * right), 1)).max() == 15
+    constant = HistogramRatio.from_values(torch.full((30,), 20.0, dtype=D))
+    assert bool((constant._bin(torch.tensor([20.0], dtype=D)) >= 0).all())
+    with pytest.raises(ValueError, match="without finite values"):
+        HistogramRatio.from_values(torch.tensor([torch.nan]))
+    with pytest.raises(ValueError, match="same dimensions"):
+        HistogramRatio.from_values(right, left_values=torch.stack((left, left), 1))
+
+
 @pytest.mark.parametrize("with_terms", [False, True])
 def test_nway_per_row_epoch_catalogue_recovers_fast_mover(with_terms: bool) -> None:
     from torchsky.catalogs import associate_many
@@ -1003,6 +1043,133 @@ def test_exclusive_marginals_exact_on_trees_and_bounded_on_loops() -> None:
     assert worst_loop < 0.15
 
 
+def _brute_force_choices(owner, log_weight, source, n_owner):
+    """Marginals over every joint choice in which no source is used twice."""
+    import itertools
+
+    hyps = [torch.nonzero(owner == i).flatten().tolist() for i in range(n_owner)]
+    used = [{int(s) for s in row if s >= 0} for row in source]
+    mass = [0.0] * int(owner.numel())
+    total = 0.0
+    for combo in itertools.product(*hyps):
+        if sum(len(used[h]) for h in combo) != len(
+            set().union(*(used[h] for h in combo))
+        ):
+            continue
+        w = math.exp(sum(float(log_weight[h]) for h in combo))
+        total += w
+        for h in combo:
+            mass[h] += w
+    return torch.tensor(mass, dtype=D) / total
+
+
+def _random_choices(g: torch.Generator, n_owner: int, n_cat: int, n_src: int):
+    """Every combination of ``n_src`` sources per catalogue, or none, shuffled."""
+    import itertools
+
+    combos = list(itertools.product(range(-1, n_src), repeat=n_cat))
+    source = torch.tensor(combos * n_owner, dtype=torch.int64)
+    source = torch.where(source >= 0, source + n_src * torch.arange(n_cat), -1)
+    owner = torch.repeat_interleave(torch.arange(n_owner), len(combos))
+    log_weight = 4.0 * torch.randn(len(owner), generator=g, dtype=D)
+    perm = torch.randperm(len(owner), generator=g)
+    return owner[perm], log_weight[perm], source[perm]
+
+
+def _choice_posterior(owner, log_weight, log_rho, n_owner):
+    w = torch.exp(log_weight + log_rho)
+    return w / torch.zeros(n_owner, dtype=D).index_add(0, owner, w)[owner]
+
+
+@pytest.mark.parametrize(
+    ("n_owner", "n_cat", "n_src"), [(2, 1, 2), (4, 1, 3), (3, 2, 2), (2, 3, 2)]
+)
+def test_exact_exclusive_marginals_match_brute_force(n_owner, n_cat, n_src) -> None:
+    """Loops are exact too: several owners compete for the same sources."""
+    from torchsky.catalogs._exclusive_exact import exact_log_rho
+
+    g = _gen(101 + n_owner * n_cat)
+    for _ in range(6):
+        owner, logw, source = _random_choices(g, n_owner, n_cat, n_src)
+        rho, solved = exact_log_rho(owner, logw, source, n_owner)
+        assert bool(solved.all()) and float(rho.max()) <= 0.0
+        torch.testing.assert_close(
+            _choice_posterior(owner, logw, rho, n_owner),
+            _brute_force_choices(owner, logw, source, n_owner),
+            rtol=0,
+            atol=1e-12,
+        )
+
+
+def test_exact_exclusive_marginals_leave_out_only_the_groups_too_large() -> None:
+    from torchsky.catalogs._exclusive_exact import exact_log_rho
+
+    g = _gen(102)
+    big = _random_choices(g, 4, 1, 3)
+    # A second group of two owners, one owner on its own, and one without rows.
+    owner = torch.cat((big[0], torch.tensor([4, 4, 5, 5, 6, 6])))
+    source = torch.cat((big[2], torch.tensor([[-1], [7], [-1], [7], [-1], [9]])))
+    logw = torch.cat((big[1], torch.randn(6, generator=g, dtype=D)))
+    full, solved = exact_log_rho(owner, logw, source, 8)
+    assert bool(solved.all())
+    part, solved = exact_log_rho(owner, logw, source, 8, max_edges=4)
+    assert solved.tolist() == [False] * 4 + [True] * 4
+    torch.testing.assert_close(part[-6:], full[-6:])
+    assert float(part[:-6].abs().max()) == 0.0
+    # Not one group can be started.
+    none, solved = exact_log_rho(owner, logw, source, 8, max_edges=1)
+    assert solved.tolist() == [False] * 6 + [True] * 2
+    assert float(none.abs().max()) == 0.0
+    # An owner that must take a contested source has no reference weight.
+    _, solved = exact_log_rho(owner[-6:-2] - 4, logw[-6:-2], source[-6:-2].abs(), 2)
+    assert solved.tolist() == [False, False]
+
+
+def test_exact_exclusive_gradient_matches_finite_differences() -> None:
+    from torchsky.catalogs._exclusive_exact import exact_log_rho
+
+    owner, logw, source = _random_choices(_gen(103), 3, 2, 2)
+
+    def f(log_weight):
+        rho, _ = exact_log_rho(owner, log_weight, source, 3)
+        return _choice_posterior(owner, log_weight, rho, 3)
+
+    x = (0.5 * logw).requires_grad_(True)
+    assert torch.autograd.gradcheck(f, (x,), eps=1e-6, atol=1e-6, rtol=1e-4)
+
+
+def test_associate_posteriors_are_exact_where_rows_compete() -> None:
+    """Two rows that share two candidates already make belief propagation
+    inexact; the reported posteriors are the sums over all matchings."""
+    asec = 1.0 / 3600.0
+    left_x = torch.tensor([0.0, 0.7, 0.3, 60.0, 60.5], dtype=D) * asec
+    right_x = torch.tensor([0.2, 0.6, 0.9, 60.1, 60.4], dtype=D) * asec
+
+    def cat(x, mas):
+        err = torch.full((len(x),), mas, dtype=D)
+        return Catalog(
+            lon=10.0 + x,
+            lat=torch.zeros(len(x), dtype=D),
+            epoch=2016.0,
+            astrometry=Astrometry.from_errors(err, err, torch.zeros(len(x), dtype=D)),
+        )
+
+    out = associate(
+        cat(left_x, 300.0),
+        cat(right_x, 100.0),
+        completeness=0.8,
+        epoch=None,
+        assign="none",
+        max_radius_arcsec=5.0,
+    )
+    li, rj = out.left_index, out.right_index
+    assert int(torch.bincount(rj).max()) >= 3
+    log_w = torch.log(out.prior)[li] + out.log_lr
+    ref, ref_none = _exact_matching_marginals(li, rj, log_w, torch.log1p(-out.prior))
+    torch.testing.assert_close(out.posterior, ref, rtol=0, atol=1e-12)
+    torch.testing.assert_close(out.p_none, ref_none, rtol=0, atol=1e-12)
+
+
 def test_exclusive_without_shared_rows_is_the_independent_posterior() -> None:
     from torchsky.catalogs._exclusive import pairwise_exclusive
 
@@ -1116,6 +1283,46 @@ def test_nway_exclusive_shares_no_source_mass() -> None:
     )
     total = torch.zeros(len(cats[0]), dtype=D).index_add(0, prim, res.posterior)
     torch.testing.assert_close(total, torch.ones(len(cats[0]), dtype=D))
+
+
+def _four_catalogues(seed: int, n: int = 240, per_circle: float = 1.0):
+    """One field in four catalogues, ``per_circle`` sources per 3 arcsec circle."""
+    g = _gen(seed)
+    side = math.sqrt(n * math.pi * 9.0 / per_circle) / 3600.0
+    x, y = torch.rand(2, n, generator=g, dtype=D) * side
+    cats = []
+    for sigma in (1000.0, 300.0, 300.0, 300.0):  # mas
+        seen = torch.rand(n, generator=g) < 0.9
+        noise = torch.randn(2, n, generator=g, dtype=D) * sigma / 3.6e6 / 2**0.5
+        err = torch.full((int(seen.sum()),), sigma / 2**0.5, dtype=D)
+        astrometry = Astrometry.from_errors(err, err, torch.zeros_like(err))
+        lon, lat = 10.0 + (x + noise[0])[seen], (y + noise[1])[seen]
+        cats.append(Catalog(lon=lon, lat=lat, epoch=2016.0, astrometry=astrometry))
+    return cats
+
+
+def test_nway_belief_propagation_settles_in_crowded_fields(monkeypatch) -> None:
+    """Anderson acceleration alone cycles forever on this field."""
+    from torchsky.catalogs import associate_many, association
+
+    def no_group(owner, log_weight, hyp_source, n_owner):
+        return torch.zeros_like(log_weight), torch.zeros(n_owner, dtype=torch.bool)
+
+    cats = _four_catalogues(8)
+    kw = dict(max_radius_arcsec=3.0, completeness=[0.9] * 3)
+    exact = associate_many(cats, **kw)
+    monkeypatch.setattr(association, "exact_log_rho", no_group)
+    approximate = associate_many(cats, **kw)
+    for res in (exact, approximate):
+        for c in (1, 2, 3):
+            on = res.members[:, c] >= 0
+            mass = torch.zeros(len(cats[c]), dtype=D).index_add(
+                0, res.members[on, c], res.posterior[on]
+            )
+            assert float(mass.max()) <= 1.0 + 1e-9
+    # Close to the exact sums, but not equal: the candidate graph has loops.
+    err = (exact.posterior - approximate.posterior).abs()
+    assert 1e-3 < float(err.max()) and float(err.mean()) < 0.02
 
 
 def test_native_segment_lse_matches_torch_reference() -> None:

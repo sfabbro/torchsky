@@ -778,12 +778,12 @@ class FieldObservation:
             raise ValueError(
                 "certified FieldObservation is missing " + ", ".join(missing)
             )
-        from ...wcs import WCS
+        from ...wcs.core import _sky_wcs
 
         height, width = self.image.shape
         centre = self.image.new_tensor([(width - 1) * 0.5])
         centre_y = self.image.new_tensor([(height - 1) * 0.5])
-        ra, dec = WCS(self.header).pixel_to_world(centre, centre_y)
+        ra, dec = _sky_wcs(self.header).pixel_to_world(centre, centre_y)
         if not bool(torch.isfinite(ra).all() & torch.isfinite(dec).all()):
             raise ValueError("certified observation WCS is not finite at image centre")
         return self

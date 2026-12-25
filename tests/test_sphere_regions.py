@@ -1,9 +1,12 @@
+import math
 from typing import cast
 
 import numpy as np
 import pytest
 import torch
 
+from torchsky.sphere import MOC
+from torchsky.sphere import healpix as hp
 from torchsky.sphere.geom import (
     PixelizedRegion,
     SphericalBooleanRegion,
@@ -180,3 +183,45 @@ def test_spherical_ellipse_contains_center_not_antipode() -> None:
     ellipse = SphericalEllipse(23.0, -11.0, 89.0, 20.0, pa_deg=37.0)
     assert bool(ellipse.contains(23.0, -11.0))
     assert not bool(ellipse.contains(203.0, 11.0))
+
+
+@pytest.mark.parametrize(
+    "region",
+    [
+        SphericalCap(20.0, 88.0, 7.0),
+        SphericalBox(352.0, 9.0, -4.0, 6.0),
+        SphericalEllipse(359.0, 40.0, 9.0, 3.0, pa_deg=30.0),
+        SphericalPolygon(
+            torch.tensor([355.0, 12.0, 4.0, 9.0], dtype=torch.float64),
+            torch.tensor([-3.0, 1.0, 4.0, 15.0], dtype=torch.float64),
+        ),
+    ],
+)
+def test_region_pixels_are_those_whose_centre_lies_inside(region) -> None:
+    nside = 64
+    lon, lat = hp.pix2ang(nside, torch.arange(hp.nside2npix(nside)), lonlat=True)
+    expected = torch.nonzero(region.contains(lon, lat))[:, 0]
+    pixels = region.query_pixels(nside)
+    torch.testing.assert_close(pixels.sort().values, expected)
+    moc = MOC.from_region(region, max_order=6)
+    assert moc.area == pytest.approx(expected.numel() * hp.nside2pixarea(nside))
+
+
+def test_box_area_and_inclusive_polygon_moc() -> None:
+    box = SphericalBox(350.0, 10.0, -5.0, 5.0)
+    exact = math.radians(20.0) * 2.0 * math.sin(math.radians(5.0))
+    assert box.area() == pytest.approx(exact)
+    assert box.area(degrees=True) == pytest.approx(exact * math.degrees(1.0) ** 2)
+    assert SphericalBox(0.0, 360.0, -90.0, 90.0).area() == pytest.approx(4 * math.pi)
+
+    lon = torch.tensor([5.0, 30.0, 28.0, 15.0, 8.0], dtype=torch.float64)
+    lat = torch.tensor([0.0, 2.0, 20.0, 10.0, 22.0], dtype=torch.float64)
+    generator = torch.Generator().manual_seed(3)
+    points = torch.rand(2, 50_000, generator=generator, dtype=torch.float64)
+    p_lon, p_lat = 40.0 * points[0], 30.0 * points[1] - 5.0
+    inside = SphericalPolygon(lon, lat).contains(p_lon, p_lat)
+    covering = MOC.from_polygon(lon, lat, max_order=5, inclusive=True)
+    assert bool(covering.contains(p_lon, p_lat)[inside].all())
+    assert not bool(
+        MOC.from_polygon(lon, lat, max_order=5).contains(p_lon, p_lat)[inside].all()
+    )

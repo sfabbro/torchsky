@@ -27,6 +27,7 @@ from torchsky.redshift import _require_one_plus_z
 
 from ..operators.bundle import ObservationOperatorBundle
 from .core import render_field_observation
+from .losses import _nonzero
 from .observation_ops import observation_support_mask
 from .types import FieldObservation, ForwardContext
 from ...device import _to
@@ -207,7 +208,7 @@ def observation_charbonnier_loss(
         else _to(observation.weight, device=prediction.device, dtype=rho.dtype)
     )
     effective_weight = torch.where(valid, w.clamp_min(0.0), torch.zeros_like(w))
-    return (rho * effective_weight).sum() / effective_weight.sum().clamp_min(1.0e-8)
+    return (rho * effective_weight).sum() / _nonzero(effective_weight.sum())
 
 
 def multi_survey_charbonnier_loss(

@@ -8,7 +8,7 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from ...wcs import WCS
+from ...wcs.core import _sky_wcs
 from ..image_plane_projection import (
     _forward_project_weighted_to_target,
     _resample_weighted_to_target,
@@ -30,7 +30,7 @@ from .image_grid import (
     validate_image_plane_2d,
 )
 from .mask_weight import load_image_observation_weight_map
-from .pixel_area import pixel_area_sr_map
+from .pixel_area import pixel_area_arcsec2_map
 from ...device import _to
 
 
@@ -65,8 +65,8 @@ def bind_image_plane_target_operator(
     def _forward_scene_tensor(scene_tensor: Tensor) -> Tensor:
         scene_image = validate_image_plane_2d(torch.as_tensor(scene_tensor))
         device = scene_image.device
-        source_wcs = WCS(scene_target.header).to(device)
-        obs_wcs = WCS(header).to(device)
+        source_wcs = _sky_wcs(scene_target.header).to(device)
+        obs_wcs = _sky_wcs(header).to(device)
         obs_shape = target_shape_from_header(
             header,
             fallback=image_shape_hw(scene_target.shape),
@@ -89,7 +89,7 @@ def bind_image_plane_target_operator(
             resampling_kernel=validate_map_resampling_kernel(kernel),
             value_semantics=validate_map_value_semantics(semantics),
             drizzle_pixfrac=float(drizzle_pixfrac),
-            pixel_area_sr_map_fn=pixel_area_sr_map,
+            pixel_area_map_fn=pixel_area_arcsec2_map,
             chunk_pixels=int(chunk_pixels),
             resample_weighted_to_target_fn=_resample_weighted_to_target,
             forward_project_weighted_to_target_fn=_forward_project_weighted_to_target,
@@ -99,7 +99,7 @@ def bind_image_plane_target_operator(
             projected_weight,
             stacking_method="mean",
             value_semantics=semantics,
-            pixel_area_sr=prepared_observation.pixel_area_sr,
+            pixel_area=prepared_observation.pixel_area,
         )
         return predicted
 

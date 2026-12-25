@@ -39,6 +39,7 @@ _LEGACY_CREDIT = (
     "Legacy Surveys DR10 (Dey et al. 2019), public data; acknowledge the Legacy "
     "Surveys, DECam/DES and NOIRLab per legacysurvey.org/acknowledgment"
 )
+_STDPSF = "https://www.stsci.edu/~jayander/JWST1PASS/LIB/PSFs/STDPSFs"
 _PLA = "https://irsa.ipac.caltech.edu/data/Planck/release_2/all-sky-maps/maps/component-maps"
 # Pinned query snapshots: a synchronous TAP / SkyServer GET whose ORDER BY makes
 # the CSV byte-stable for an immutable release, so its sha256 can be pinned.
@@ -536,6 +537,35 @@ SAMPLES: dict[str, dict[str, Any]] = {
                 "z",
                 4937,
                 "c5e6ab3c3806b0a058bfb97bd4758a4b30ade19096e3085231edf1a2ddbba96e",
+            ),
+        )
+    },
+    **{
+        f"jwst_blur_nrcbl_{band}": {
+            "url": f"{_STDPSF}/NIRCam/LWC/STDPSF_NRCBL_{band.upper()}.fits",
+            "bytes": 1025280,
+            "sha256": digest,
+            "magic": _FITS,
+            "suffix": ".fits",
+            "large": False,
+            "description": (
+                f"Blur of JWST NIRCam's long-wave detector of module B in {band.upper()}, "
+                "at 5 x 5 places of the detector, four samples per pixel along each axis."
+            ),
+            "license": "public STDPSF library of STScI (J. Anderson, JWST1PASS)",
+        }
+        for band, digest in (
+            (
+                "f277w",
+                "2e022476d25e10c0d0c494bef603508784f6d93686949edb952ffa3557293ea9",
+            ),
+            (
+                "f356w",
+                "727525d7f3d536e481cb247665e078126a800a168b6396a87c69649382dc63fe",
+            ),
+            (
+                "f444w",
+                "c11334dd3f18063bb83ae1b2f6feb7b1ce4a137902092c0737e433ea205d7eee",
             ),
         )
     },

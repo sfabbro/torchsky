@@ -160,6 +160,8 @@ namespace `torchsky.wcs` unless the group text says otherwise.
     options:
       members:
         - CelestialFrameBiasWarning
+        - ClosestApproach
+        - closest_approach
         - convert_celestial
         - ecliptic_of_date_to_icrs
         - ecliptic_to_icrs
@@ -218,6 +220,7 @@ namespace `torchsky.wcs` unless the group text says otherwise.
 ::: torchsky.wcs
     options:
       members:
+        - apply_annual_parallax
         - apply_dcr
         - apply_ephemeris_offset
         - apply_refraction

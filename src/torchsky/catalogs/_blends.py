@@ -60,9 +60,10 @@ monomer-dimer models converges to a unique fixed point). One sweep is
 gated pair hypotheses and in the primary pairs within the blend radius: the
 pair search runs in chunks of primary pairs and keeps only pairs whose
 centroid passes the chi^2 gate.
-An exact solve on small connected components was not chosen: in crowded
-fields the components percolate (one component spans the field), so a
-per-component enumeration has no useful bound.
+The posteriors reported at the end are summed exactly
+(:mod:`._exclusive_exact`) in every group of secondaries that is small
+enough. In crowded fields the groups percolate (one spans the field) and
+belief propagation remains the answer there.
 """
 
 from __future__ import annotations
@@ -80,6 +81,7 @@ from ._exclusive import (
     _anderson,
     _segment_lse,
 )
+from ._exclusive_exact import exact_log_rho
 
 _F64 = torch.float64
 _LOG_2PI = math.log(2.0 * math.pi)
@@ -404,6 +406,43 @@ class _BlendGraph:
         log_den = _lse_slack(r, self.edge_primary, self.n_primary, self.zero_p)
         p_e = torch.exp(r - log_den[self.edge_primary])
         return p_h, p_bg, p_e, torch.exp(-log_den)
+
+    def exact_marginals(
+        self, approximate: tuple[Tensor, Tensor, Tensor, Tensor], logw: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """:meth:`marginals` summed exactly, in every group that can be.
+
+        ``approximate`` (belief propagation) stays in the other groups.
+        """
+        p_h, p_bg, p_e, p_free = approximate
+        dev, n_hyp = logw.device, int(self.hyp_owner.numel())
+        owner = torch.cat((self.hyp_owner, torch.arange(self.n_owner, device=dev)))
+        weight = torch.cat((logw, self.owner_slack))
+        source = torch.full(
+            (n_hyp + self.n_owner, 2), -1, dtype=torch.int64, device=dev
+        )
+        source[:n_hyp, 0] = self.edge_primary[self.e1]
+        second = torch.where(self.has2, self.edge_primary[self.e2c], -1)
+        source[:n_hyp, 1] = second
+        rho, solved = exact_log_rho(owner, weight, source, self.n_owner)
+        u = weight + rho
+        p = torch.exp(u - _segment_lse(u, owner, self.n_owner)[owner])
+        edge = torch.zeros(self.n_edge, dtype=_F64, device=dev).index_add(
+            0, self.inc_e, p[self.inc_h]
+        )
+        free = 1.0 - torch.zeros(self.n_primary, dtype=_F64, device=dev).index_add(
+            0, self.edge_primary, edge
+        )
+        solved_e = solved[self.edge_owner]
+        # The owners of a primary's edges are in one group.
+        solved_p = torch.ones(self.n_primary, dtype=torch.bool, device=dev)
+        solved_p[self.edge_primary[~solved_e]] = False
+        return (
+            torch.where(solved[self.hyp_owner], p[:n_hyp], p_h),
+            torch.where(solved, p[n_hyp:], p_bg),
+            torch.where(solved_e, edge, p_e),
+            torch.where(solved_p, free.clamp(min=0.0), p_free),
+        )
 
     def log_partition(self, x: Tensor, logw: Tensor) -> Tensor:
         """Bethe ``log Z`` at messages ``x`` (held fixed: envelope gradients).
@@ -843,12 +882,12 @@ def associate_blends(
             lw, _, _, ls, lp, fbar = weights(pi_c, sc, fl, lnu, state["extra"])
             x = graph.messages(lw, state.get("x"))
             state["x"] = x.detach()
-            return graph.marginals(x, lw), ls, lp, fbar
+            return graph.marginals(x, lw), ls, lp, fbar, lw
 
         fit_cal = calibrate != "none"
         own = None
         if fit_cal and n_bins > 1:
-            (p_h0, _, _, _), _, _, _ = posterior(pi_c, scale, floor, log_nu_cell)
+            (p_h0, _, _, _), *_ = posterior(pi_c, scale, floor, log_nu_cell)
             mass = torch.zeros(n_bins, dtype=_F64, device=dev).index_add(
                 0, rbin[torch.cat((rj, pj))], p_h0.detach()
             )
@@ -888,9 +927,7 @@ def associate_blends(
         )
         logit_eta = state["extra"]
         prev_state = state
-        (p_h, p_bg, p_e, p_free), ls, lp, fbar = posterior(
-            pi_c, scale, floor, log_nu_cell
-        )
+        marginals, ls, lp, fbar, lw = posterior(pi_c, scale, floor, log_nu_cell)
         prev = (edge_i, edge_j, state["x"])
         if not fit_cal:
             break
@@ -900,6 +937,7 @@ def associate_blends(
         if moved_by < 1e-4 or rejected:
             break
 
+    p_h, p_bg, p_e, p_free = graph.exact_marginals(marginals, lw)
     # Per edge: single-hypothesis metric at the final calibration.
     xe, ce = epochs.left_at(edge_i, edge_j)
     delta_e, tl_e, tr_e, psi_e = A.pair_frame(xe, rx[edge_j])

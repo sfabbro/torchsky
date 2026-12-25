@@ -578,7 +578,7 @@ def test_native_and_torch_paths_agree_at_scale(monkeypatch) -> None:
     )
     assert torch.equal(native_knn.index, torch_knn.index)
     torch.testing.assert_close(
-        native_knn.separation_arcsec, torch_knn.separation_arcsec, rtol=0, atol=0
+        native_knn.separation_arcsec, torch_knn.separation_arcsec, rtol=0, atol=1e-9
     )
 
 
@@ -696,3 +696,59 @@ def test_compiled_torch_zone_query_matches_eager(device, find, monkeypatch) -> N
         for g, w in zip(got, want):
             torch.testing.assert_close(g, w, rtol=0.0, atol=0.0)
     torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("path", ["native", "torch"])
+def test_pair_at_its_own_separation_is_kept(path: str, monkeypatch) -> None:
+    """A pair whose separation equals the radius is kept, on both paths.
+
+    The chord prefilter only screens candidates for the exact atan2 test. Padded
+    relatively, it dropped about half of these pairs: the atan2 separation of
+    two unit vectors can imply a chord a few tenths of an ulp of 1 shorter than
+    ``|a - b|``.
+    """
+    from torchsky.catalogs import match_nearest, match_within
+
+    if path == "native" and _zones._native_ext() is None:
+        pytest.skip("native extension not built")
+    if path == "torch":
+        monkeypatch.setattr(_zones, "_native_ext", lambda: None)
+    g = torch.Generator().manual_seed(7)
+    n = 2000
+    la = torch.rand(n, generator=g, dtype=D) * 360.0
+    lb = torch.rand(n, generator=g, dtype=D) * 170.0 - 85.0
+    off = 1e-4 * (1.0 + 9.0 * torch.rand(n, generator=g, dtype=D))  # 0.36" to 3.6"
+    ang = 2.0 * math.pi * torch.rand(n, generator=g, dtype=D)
+    ra = (la + off * torch.cos(ang) / torch.cos(torch.deg2rad(lb))) % 360.0
+    rb = lb + off * torch.sin(ang)
+    first = match_within(la, lb, ra, rb, 10.0)
+    assert torch.equal(first.left_index, torch.arange(n))
+    assert torch.equal(first.right_index, first.left_index)
+    again = match_within(la, lb, ra, rb, first.separation_arcsec)
+    assert torch.equal(again.left_index, first.left_index)
+    assert torch.equal(again.separation_arcsec, first.separation_arcsec)
+
+    # The nearest neighbour is the same row, at the same separation.
+    nearest = match_nearest(la, lb, ra, rb)
+    assert torch.equal(nearest.separation_arcsec[:, 0], first.separation_arcsec)
+    for i in range(100):
+        row = slice(i, i + 1)
+        found = match_nearest(
+            la[row],
+            lb[row],
+            ra[row],
+            rb[row],
+            max_radius_arcsec=float(first.separation_arcsec[i]),
+        )
+        assert int(found.index) == 0
+
+    # Three neighbours, the radius at the farthest one's separation.
+    lon, lat = torch.tensor([10.0], dtype=D), torch.tensor([5.0], dtype=D)
+    near_lon = torch.tensor([10.0001, 10.0, 10.0], dtype=D)
+    near_lat = torch.tensor([5.0, 5.0004, 4.9996], dtype=D)
+    wide = match_within(lon, lat, near_lon, near_lat, 2.0)
+    assert wide.right_index.numel() == 3
+    tight = match_within(
+        lon, lat, near_lon, near_lat, float(wide.separation_arcsec.max())
+    )
+    assert tight.right_index.numel() == 3

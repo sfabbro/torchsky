@@ -11,7 +11,7 @@ from torch import Tensor
 
 from ..spectral import DataCube, SpectralAxis
 from ..sphere.moc import MOC
-from ..wcs import WCS
+from ..wcs.core import WCS, _sky_wcs
 from .operators.config import (
     MapResamplingKernel,
     MapStackingMethod,
@@ -315,7 +315,7 @@ class MapResult:
 
     @property
     def wcs(self) -> WCS:
-        return WCS(self.header)
+        return _sky_wcs(self.header)
 
     @property
     def quality(self) -> QualityProduct | None:
@@ -445,7 +445,7 @@ class PlannedImagePlaneTarget:
 
     @property
     def wcs(self) -> WCS:
-        return WCS(self.header)
+        return _sky_wcs(self.header)
 
 
 Target = PlannedImagePlaneTarget
@@ -517,7 +517,7 @@ class CubeTarget:
             wcs = spatial_wcs.wcs
             target_shape = spatial_wcs.shape
         else:
-            wcs = spatial_wcs if isinstance(spatial_wcs, WCS) else WCS(spatial_wcs)
+            wcs = _sky_wcs(spatial_wcs)
             inferred = wcs.array_shape
             if shape is None and inferred is None:
                 raise ValueError(

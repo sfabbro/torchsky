@@ -391,3 +391,96 @@ def test_query_device_first_second_ad_matches_dense_shared_covariance(device):
         rtol=4e-4,
         atol=4e-5,
     )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_units_of_the_parameters_do_not_matter(dtype):
+    templates = _blend(dtype=dtype)
+    true = torch.tensor([8.0, -1.3], dtype=dtype)
+    data = (templates * true[:, None, None]).sum(0)
+    units = torch.tensor([1e-12, 1e7], dtype=dtype)
+    system = _system(data, lambda value: 3.0 * value)
+    reference = fit_linear_query(system, (templates,))
+    scaled = fit_linear_query(system, (templates * units[:, None, None],))
+    assert reference.data_rank == scaled.data_rank == 2
+    torch.testing.assert_close(scaled.coefficients * units, true)
+    torch.testing.assert_close(
+        scaled.sampling_covariance * units * units[:, None],
+        reference.sampling_covariance,
+    )
+    torch.testing.assert_close(
+        scaled.information / units / units[:, None], reference.information
+    )
+    torch.testing.assert_close(
+        scaled.information_eigenvalues, reference.information_eigenvalues
+    )
+
+
+def test_strong_penalty_on_a_weak_template_keeps_the_other_measurable():
+    templates = torch.tensor([[1.0, 0.0], [0.0, 1e-5]], dtype=torch.float32)
+    penalty = torch.diag(torch.tensor([0.0, 1.0]))
+    result = fit_linear_query(
+        _system(torch.tensor([3.0, 2.0]), lambda value: value),
+        (templates,),
+        penalty_precision=penalty,
+    )
+    torch.testing.assert_close(result.coefficients, torch.tensor([3.0, 2e-5]))
+    torch.testing.assert_close(
+        result.mean_response, torch.diag(torch.tensor([1, 1e-10]))
+    )
+    torch.testing.assert_close(result.penalty_precision, penalty)
+
+
+@pytest.mark.parametrize("unit", [1e-6, 1.0, 1e6])
+def test_template_inside_the_profiled_sky_stays_unidentifiable(unit):
+    y = torch.linspace(-1.0, 1.0, 60, dtype=torch.float32)
+    profile = ProfiledNuisancePrecision(
+        torch.stack((torch.ones_like(y), y), -1), apply_precision=lambda value: value
+    )
+    system = _system(
+        y.square(),
+        profile.apply,
+        nuisance_treatment="profiled",
+        eliminated_nuisance_ids=("sky",),
+    )
+    templates = torch.stack((y.square(), unit * (0.3 + y)))
+    with pytest.raises(RuntimeError, match="unidentifiable"):
+        fit_linear_query(system, (templates,))
+
+
+def test_single_precision_query_behind_a_profiled_sky():
+    generator = torch.Generator().manual_seed(5)
+    y, x = torch.meshgrid(
+        torch.linspace(-1, 1, 300), torch.linspace(-1, 1, 300), indexing="ij"
+    )
+    sky = torch.stack((torch.ones_like(x), x, y), dim=-1)
+    templates = torch.rand(3, 300, 300, generator=generator)
+    true = torch.tensor([2.0, -1.0, 0.5])
+    weights = torch.rand(300, 300, generator=generator) + 0.5
+    data = (templates * true[:, None, None]).sum(0) + 300.0 + 20.0 * x
+    results = []
+    for dtype in (torch.float32, torch.float64):
+        weight = weights.to(dtype)
+        profile = ProfiledNuisancePrecision(
+            sky.to(dtype), apply_precision=lambda value, w=weight: w * value
+        )
+        system = _system(
+            data.to(dtype),
+            profile.apply,
+            nuisance_treatment="profiled",
+            eliminated_nuisance_ids=("sky",),
+        )
+        results.append(fit_linear_query(system, (templates.to(dtype),)))
+    single, double = results
+    assert single.data_rank == 3
+    torch.testing.assert_close(double.coefficients, true.double(), rtol=2e-6, atol=0)
+    # Round-off stays far below the noise, on any processor.
+    variance = double.sampling_covariance.diagonal()
+    error = single.coefficients.double() - double.coefficients
+    assert bool((error.abs() < 2e-3 * variance.sqrt()).all())
+    torch.testing.assert_close(
+        single.sampling_covariance.double(),
+        double.sampling_covariance,
+        rtol=0,
+        atol=1e-3 * float(variance.min()),
+    )

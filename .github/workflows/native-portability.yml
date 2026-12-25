@@ -1,9 +1,8 @@
 name: Native Portability
 
+# Never at a push to main (seb, 2026-12-24): tests run on CANFAR or narval first,
+# GitHub comes last, on a pull request or by hand.
 'on':
-  push:
-    branches:
-      - main
   pull_request:
     branches:
       - main
@@ -138,7 +137,7 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa
         with:
           pixi-version: v0.82.0
           run-install: false

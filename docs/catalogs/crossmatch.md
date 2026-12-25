@@ -328,11 +328,13 @@ background density:
    of at most one left row. Each likelihood ratio is discounted by the
    probability \(\rho_{ij}\) that no competing left row takes the right row:
    \(P_{ij} = \pi\,\mathrm{LR}_{ij}\rho_{ij} / ((1-\pi) + \pi \sum_k \mathrm{LR}_{ik}\rho_{ik})\).
-   \(\rho\) comes from belief propagation on the candidate graph (the Bethe
-   approximation of the one-to-one model). It is exact when the graph has no
-   cycles, and \(\rho = 1\) when no right row is shared, so isolated pairs keep
-   the classic Sutherland & Saunders posterior. `exclusive=False` gives the
-   independent posteriors of nway.
+   \(\rho = 1\) when no right row is shared, so isolated pairs keep the
+   classic Sutherland & Saunders posterior. Left rows that compete for the same
+   right rows form a group, and the posteriors are the exact sums over all
+   one-to-one assignments of the group. A group too large for that (more than 62
+   shared right rows, or too many assignments) gets the belief-propagation
+   (Bethe) approximation. `exclusive=False` gives the independent posteriors of
+   nway.
 5. **Assignment.** `assign="optimal"` gives the exact one-to-one assignment that
    maximises \(\sum \log(P_{ij}/P_{i0})\).
 
@@ -358,7 +360,7 @@ once. On an injected crowded field (0.6 Gaia-like sources per arcsec\(^2\),
 15 % with a counterpart whose published errors are half the true ones) it
 recovers the completeness (0.150 vs 0.151) and the error scale (1.92 vs 2),
 with 30 % more correct matches at higher purity than the independent model.
-On CPU the belief-propagation solve is one native call. With calibration,
+The fit uses the belief-propagation likelihood, one native call on CPU. With calibration,
 the calibration rounds first settle with the independent model and the
 exclusive fit starts from there, so on a crowded synthetic field it costs
 about 2.5 times the independent one.
@@ -405,8 +407,8 @@ rows closer than `r` (the right catalog's resolution) observed at
   right row's epoch, and two left rows are a candidate blend when they are
   within `r` of each other there.
 - **Solver.** The same belief propagation as the exclusive model, with each
-  right row choosing among its hypotheses. It is exact on cycle-free candidate
-  graphs. Without pair sources it equals `exclusive=True`. Cost and memory are
+  right row choosing among its hypotheses, and the same exact sums for the
+  reported posteriors. Without pair sources it equals `exclusive=True`. Cost and memory are
   linear in the candidates and in the left pairs within `r`, which are
   searched in chunks and kept only when their centroid passes the
   \(\chi^2_2\) gate.
@@ -526,7 +528,9 @@ combinations are enumerated best-first by an upper bound, and the posterior
 mass left out is certified (`residual_mass` \(\le\) `mass_tol`). Nothing is
 truncated silently. With `exclusive=True` the model counts each source of
 any catalog as part of at most one primary's counterpart set, and the
-posteriors account for that competition across primaries. The MAP
+posteriors account for that competition across primaries, exactly in every
+group of competing primaries that is small enough to sum (as in `associate`).
+The MAP
 hypothesis (`best`) is still chosen per primary, not by a joint one-to-one
 assignment.
 
@@ -543,7 +547,9 @@ three-catalog field with about one background source per gate, position
 alone gets 87 % of the MAP triples right; right magnitudes or a colour
 against the primary raise that to 98 %. The ratios are learnt
 from the population, so they need many primaries; the given `HistogramRatio`
-objects hold the learnt ratios afterwards.
+objects hold the learnt ratios afterwards. `HistogramRatio.from_values(values)`
+chooses equal bins that hold every finite magnitude (or, with `left_values`,
+every colour a pair can have), so that only missing values are marginalised.
 
 <!-- docs: run -->
 ```python

@@ -50,7 +50,11 @@ Legendre recurrence: cost \(O(N_\mathrm{side}^3)\) instead of
   torchfits from `datapath` or `TORCHSKY_HEALPIX_DATAPATH`) improve the
   quadrature instead; missing weight files raise.
   [`map2alm_lsq`](../reference/sphere.md#torchsky.sphere.map2alm_lsq) iterates
-  to a residual tolerance and returns `(alm, rel_res, n_iter)` as a diagnostic.
+  to the least-squares solution by conjugate gradients and returns
+  `(alm, rel_res, n_iter)`.
+- **Gaps.** Pixels that hold `UNSEEN`, and those inside `gal_cut`, count as zero, as in
+  healpy, and `smoothmap` leaves `UNSEEN` where it was. `map2alm_lsq` leaves them out of
+  the fit instead.
 - **Ordering.** Coefficients use the healpy layout: complex, \(m \ge 0\) only,
   in blocks of constant \(m\); `alm_index(ell, m, lmax)` and `alm_size(lmax)`
   are the contract for indexing them. Real maps imply
@@ -222,7 +226,13 @@ Polarization \(Q \pm iU\) has spin \(\pm 2\); its transform yields gradient
 on the coordinate frame. `map2alm(iqu, pol=True)` returns `(3, nalm)`
 coefficients in `(T, E, B)` order.
 `map2alm_spin(qu, spin=2)` works on a `(2, npix)` Q/U pair and returns the
-(E, B) pair; `alm2map_spin` goes back. Spins must be non-negative integers.
+(E, B) pair; `alm2map_spin` goes back, and `alm2lonlat_spin` gives Q and U at any
+positions. Spins must be non-negative integers.
+
+These functions use the COSMO convention of HEALPix, in which Q and U refer to axes that
+point south and east. U has the opposite sign in the IAU convention, whose axes point
+north and east: change the sign of U in a map with `POLCCONV = 'IAU'`, or B comes out
+with the wrong sign. The geometries below take either, as `spin_convention`.
 
 <!-- docs: run -->
 ```python

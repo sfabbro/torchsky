@@ -245,7 +245,7 @@ def test_fit_field_model_uses_full_exposure_structured_noise_likelihood() -> Non
         spectral_max=5500.0,
     )
     noise = StructuredDetectorNoise(num_amplifiers=4)
-    initial_floor = noise.variance_calibration.raw_variance_floor.detach().clone()
+    initial_scale = noise.variance_calibration.raw_err_scale.detach().clone()
     bundle = ObservationOperatorBundle(noise=StructuredNoiseOp(noise, frozen=True))
 
     result = fit_field_model(
@@ -258,9 +258,7 @@ def test_fit_field_model_uses_full_exposure_structured_noise_likelihood() -> Non
     )
 
     assert result.final_loss < result.initial_loss
-    torch.testing.assert_close(
-        noise.variance_calibration.raw_variance_floor, initial_floor
-    )
+    torch.testing.assert_close(noise.variance_calibration.raw_err_scale, initial_scale)
 
 
 def test_structured_likelihood_rejects_pixel_subsampling() -> None:

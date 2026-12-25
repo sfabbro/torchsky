@@ -8,7 +8,8 @@ new run straight to the held-out stage.
 """
 
 import dataclasses
-from types import MappingProxyType
+import itertools
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 import torch
@@ -116,6 +117,19 @@ def test_a_resumed_fit_equals_an_uninterrupted_one(tmp_path, boxes):
         torch.nan_to_num(predict_exposure(got, o).model),
         torch.nan_to_num(predict_exposure(ref, o).model),
     )
+
+
+def test_a_slow_clock_does_not_change_a_fit_limited_by_its_steps(monkeypatch):
+    """The time a machine takes to reach the first step must not set its learning rate."""
+    from torchsky.map.exposure_fit import _fit as fitmod
+
+    obs = [to_observation(e) for e in tiny_field()]
+    ref = _fit(obs, 4)
+    calls = itertools.count()
+    # every look at the clock is half a second after the one before
+    clock = SimpleNamespace(perf_counter=lambda: 0.5 * next(calls))
+    monkeypatch.setattr(fitmod, "time", clock)
+    _same_fit(ref, _fit(obs, 4))
 
 
 def test_a_finished_checkpoint_goes_straight_to_the_held_out_stage(tmp_path):

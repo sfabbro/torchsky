@@ -26,8 +26,10 @@ Pipeline of :func:`associate` (left = primary, right = candidate catalogue):
    ``P_ij = pi LR_ij / ((1 - pi) + pi sum_k LR_ik)``, ``P_i0 = 1 - sum_j P_ij``.
    Exclusive model (default): a right row is the counterpart of at most one
    left row, and ``LR_ij`` is discounted by ``rho_ij``, the probability that no
-   competing left row takes ``j``, from belief propagation (Bethe marginals,
-   :mod:`._exclusive`); ``rho = 1`` where ``j`` is not shared.
+   competing left row takes ``j``; ``rho = 1`` where ``j`` is not shared.
+   The sum over all one-to-one configurations is exact in every group of
+   competing rows small enough for it (:mod:`._exclusive_exact`), and by
+   belief propagation (Bethe marginals, :mod:`._exclusive`) in larger ones.
    ``completeness="em"``, ``calibrate`` and (exclusive) the background density
    maximise the marginal likelihood directly (L-BFGS on the exact or Bethe
    log partition function). :class:`HistogramRatio` terms ``rho = q(m) / n(m)``
@@ -64,7 +66,8 @@ from ._zones import (
     zone_query,
 )
 from ._blends import BlendAssociation
-from ._exclusive import exclusive_log_rho, pairwise_exclusive
+from ._exclusive import _segment_lse, exclusive_log_rho, pairwise_exclusive
+from ._exclusive_exact import exact_log_rho
 from .astrometry import Astrometry, MotionPrior, propagate_astrometry
 from .catalog import Catalog
 
@@ -202,6 +205,62 @@ class HistogramRatio:
     _n: Tensor | None = field(default=None, init=False, repr=False)
     _q: Tensor | None = field(default=None, init=False, repr=False)
     _size: int = field(default=0, init=False, repr=False)
+
+    @classmethod
+    def from_values(
+        cls,
+        right_values: Tensor,
+        *,
+        left_values: Tensor | None = None,
+        bins: int | None = None,
+        pseudocount: float = 1.0,
+    ) -> HistogramRatio:
+        """The term with equal bins that hold every finite value.
+
+        The edges of each dimension span the finite ``right_values`` or, with
+        ``left_values``, every difference ``right_values[j] - left_values[i]`` a pair can
+        have, so no pair of finite values is marginalised. ``bins`` is the number per
+        dimension; by default the square root of the number of finite values (the smaller
+        number of the two catalogues), at most 50. A dimension without a finite value
+        cannot be binned and raises ``ValueError``.
+        """
+        if bins is not None and (
+            isinstance(bins, bool) or not isinstance(bins, int) or bins < 1
+        ):
+            raise ValueError("bins must be a positive int")
+
+        def finite(values: Tensor) -> list[Tensor]:
+            columns = torch.as_tensor(values, dtype=_F64)
+            columns = columns[:, None] if columns.ndim == 1 else columns
+            found = [column[torch.isfinite(column)] for column in columns.unbind(1)]
+            if not all(int(column.numel()) for column in found):
+                raise ValueError("a feature without finite values has no bins")
+            return found
+
+        right = finite(right_values)
+        left = right if left_values is None else finite(left_values)
+        if len(left) != len(right):
+            raise ValueError("left_values and right_values need the same dimensions")
+        edges = []
+        for r, x in zip(right, left):
+            low, high = r.min(), r.max()
+            if left_values is not None:
+                low, high = low - x.max(), high - x.min()
+            count = bins or min(50, math.isqrt(min(int(r.numel()), int(x.numel()))))
+            width = (high - low) / count
+            # Equal values share the first bin, whatever the width; it must only
+            # be wide enough to tell the edges apart.
+            size = torch.maximum(low.abs(), high.abs())
+            narrow = torch.where(size > 0, 1e-9 * size, 1.0)
+            width = torch.where(width > 1e-12 * size, width, narrow)
+            # The last edge is open: the highest value lies just below it.
+            edge = low + width * torch.arange(count + 1, dtype=_F64, device=low.device)
+            top = torch.maximum(edge[-1], high)
+            edge[-1] = torch.nextafter(top, torch.full_like(top, math.inf))
+            edges.append(edge)
+        return cls(
+            right_values, edges, left_values=left_values, pseudocount=pseudocount
+        )
 
     def _bin(self, v: Tensor) -> Tensor:
         v = v[:, None] if v.ndim == 1 else v
@@ -961,12 +1020,15 @@ def associate(
     them.
 
     **Crowding.** With ``exclusive=True`` (default) a right row is the
-    counterpart of at most one left row. Posteriors are then the Bethe
-    (belief-propagation) marginals of that one-to-one model: each pair's
-    likelihood ratio is discounted by the probability that its right row is
-    not taken by a competing left row. They are exact when the candidate graph
-    has no cycles and equal to the independent posteriors (``exclusive=False``,
-    as nway and Sutherland & Saunders) when no right row is shared. In crowded
+    counterpart of at most one left row. Posteriors are then the marginals of
+    that one-to-one model: each pair's likelihood ratio is discounted by the
+    probability that its right row is not taken by a competing left row. They
+    equal the independent posteriors (``exclusive=False``, as nway and
+    Sutherland & Saunders) when no right row is shared. They are summed
+    exactly in each group of left rows that compete for the same right rows.
+    A group with more than 62 shared right rows, or too many ways to assign
+    them, gets the belief-propagation (Bethe) approximation instead; fields
+    crowded enough form groups that span them. In crowded
     fields, where one right source lies in the gates of many left rows, the
     independent model hands it to all of them; completeness, photometric terms
     and error calibration then learn from that multiple counting.
@@ -1335,6 +1397,8 @@ def associate(
             continue
         if moved_by < 1e-4 or rejected:
             break
+    if use_excl:
+        post, p_none = _exact_posterior(li, rj, post, p_none, log_lr, pi)
     match = _assign(li, rj, post, p_none, n_left, int(rlon.numel()), assign)
     return Association(
         left_index=li,
@@ -1723,9 +1787,10 @@ def associate_many(
     :class:`HistogramRatio` objects hold the learnt ``q`` afterwards.
 
     With ``exclusive=True`` (default) each secondary source is the counterpart
-    of at most one primary. Hypothesis posteriors are then the Bethe
-    (belief-propagation) marginals of that constraint across all primaries and
-    catalogues (see :func:`associate`); ``log_weight`` stays the unconstrained
+    of at most one primary. Hypothesis posteriors are then the marginals of
+    that constraint across all primaries and catalogues, exact in each group
+    of competing primaries small enough to sum and from belief propagation in
+    larger ones (see :func:`associate`); ``log_weight`` stays the unconstrained
     weight, and the background densities ``nu_c`` are the EM-fitted ones of the
     pairwise associations. ``exclusive=False`` gives nway's independent
     per-primary posteriors.
@@ -2083,10 +2148,10 @@ def associate_many(
         order_h = torch.argsort(pr, stable=True)
         return sl[order_h], pr[order_h], geo[order_h]
 
-    def posterior_of(pr: Tensor, sl: Tensor, lw: Tensor):
+    def posterior_of(pr: Tensor, sl: Tensor, lw: Tensor, *, exact: bool = True):
         u = lw
         if exclusive and k > 1:
-            u = lw + _nway_exclusive_rho(pr, lw, sl, pairs, cats, n0, k)
+            u = lw + _nway_exclusive_rho(pr, lw, sl, pairs, cats, n0, k, exact)
         mx_ = torch.full((n0,), -math.inf, dtype=_F64, device=dev).scatter_reduce(
             0, pr, u, "amax"
         )
@@ -2104,7 +2169,11 @@ def associate_many(
         # pairwise fits, which learnt the terms pairwise.
         prev = None
         for _ in range(max_iter):
-            post, _, _ = posterior_of(prim, slots, geo + term_weights(slots))
+            # As in associate, the terms are fitted by belief propagation and
+            # the posteriors reported at the end are exact.
+            post, _, _ = posterior_of(
+                prim, slots, geo + term_weights(slots), exact=False
+            )
             if prev is not None and (
                 post.numel() == 0 or float((post - prev).abs().max()) < tol
             ):
@@ -2187,8 +2256,14 @@ def _nway_exclusive_rho(
     cats,
     n0: int,
     k: int,
+    exact: bool,
 ) -> Tensor:
-    """Sum of exclusivity log messages over each hypothesis' members."""
+    """Log weight factor of each hypothesis under exclusivity.
+
+    With ``exact``, exact in every group of primaries that
+    :func:`exact_log_rho` can sum. Elsewhere, the sum of belief-propagation
+    messages over the hypothesis' members.
+    """
     dev = prim.device
     n_pairs = [int(pairs[c][0].numel()) for c in range(1, k)]
     pair_off = [0]
@@ -2219,6 +2294,14 @@ def _nway_exclusive_rho(
     off = torch.tensor(pair_off[:-1], dtype=torch.int64, device=dev)
     absent = n_present + prim[:, None] * (k - 1) + cat_ids[None, :]
     hyp_slot = torch.where(slots >= 0, slots + off[None, :], absent)
+    solved = torch.zeros(n0, dtype=torch.bool, device=dev)
+    summed = torch.zeros_like(logw)
+    if exact:
+        summed, solved = exact_log_rho(prim, logw, slot_source[hyp_slot], n0)
+        if bool(solved.all()):
+            return summed
+        # Groups share no source, so the solved ones only leave the graph.
+        slot_source = torch.where(solved[slot_owner], -1, slot_source)
     rho = exclusive_log_rho(
         prim,
         logw,
@@ -2227,7 +2310,30 @@ def _nway_exclusive_rho(
         slot_group,
         slot_source,
     )
-    return rho[hyp_slot].sum(-1)
+    return torch.where(solved[prim], summed, rho[hyp_slot].sum(-1))
+
+
+def _exact_posterior(
+    li: Tensor, rj: Tensor, post: Tensor, p_none: Tensor, log_lr: Tensor, pi: Tensor
+) -> tuple[Tensor, Tensor]:
+    """``(posterior [K], p_none [N])`` of the exclusive model, summed exactly.
+
+    ``post`` and ``p_none`` (belief propagation) stay for the left rows whose
+    group is too large to sum.
+    """
+    n_left, n_pair = int(pi.numel()), int(li.numel())
+    dev = post.device
+    owner = torch.cat((li, torch.arange(n_left, device=dev)))
+    logw = torch.cat((torch.log(pi)[li] + log_lr, torch.log1p(-pi)))
+    source = torch.cat((rj, torch.full((n_left,), -1, dtype=torch.int64, device=dev)))
+    rho, solved = exact_log_rho(owner, logw, source[:, None], n_left)
+    u = logw + rho
+    z = _segment_lse(u, owner, n_left)
+    exact = torch.exp(u - z[owner])
+    return (
+        torch.where(solved[li], exact[:n_pair], post),
+        torch.where(solved, exact[n_pair:], p_none),
+    )
 
 
 def _cov_only(pos_cov: Tensor) -> Astrometry:
@@ -2295,7 +2401,13 @@ def _best_first(
     start = tuple(0 for _ in options)
     heap = [(-sum(o[0][0] for o in options), start)]
     seen = {start}
-    chosen, bounds = [], []
+    slots_done: list[Tensor] = []
+    weights_done: list[Tensor] = []
+    chosen, bounds = [], []  # popped since the last evaluation
+    n_done = 0
+    # Bounds come out in decreasing order, so the first is their largest.
+    top = -heap[0][0]
+    bound_sum = 0.0
     # The loop runs at least once and sets both before any exit.
     log_exact = log_rem = -math.inf
     while heap:
@@ -2312,28 +2424,38 @@ def _best_first(
                     heapq.heappush(
                         heap, (-sum(options[cc][jj][0] for cc, jj in enumerate(t)), t)
                     )
-        if len(chosen) % 64 == 0 or not heap:
+        if len(chosen) == 64 or not heap:
             sl = torch.tensor(chosen, dtype=torch.int64, device=dev)
             prim = torch.full((len(chosen),), i, dtype=torch.int64, device=dev)
             w = weights(prim, sl)
-            log_exact = float(torch.logsumexp(w, dim=0))
+            slots_done.append(sl)
+            weights_done.append(w)
+            n_done += len(chosen)
+            bound_sum = math.fsum([bound_sum, *(math.exp(b - top) for b in bounds)])
+            chosen, bounds = [], []
+            log_exact = float(
+                torch.logsumexp(
+                    torch.stack((w.new_tensor(log_exact), torch.logsumexp(w, 0))), 0
+                )
+            )
             log_rem = -math.inf
             if heap:
                 upper_total = math.nextafter(log_total, math.inf)
-                delta = math.nextafter(logsumexp(bounds), -math.inf) - upper_total
+                enumerated = math.nextafter(top + math.log(bound_sum), -math.inf)
+                delta = enumerated - upper_total
                 log_rem = upper_total
                 if delta < 0:
                     log_rem = max(
                         upper_total + math.log(-math.expm1(delta)), -heap[0][0]
                     )
-            if log_rem <= log_tol + log_exact or len(chosen) >= 64 * budget:
+            if log_rem <= log_tol + log_exact or n_done >= 64 * budget:
                 break
     odds = math.exp(-abs(log_rem - log_exact))
     residual = (1.0 if log_rem > log_exact else odds) / (1.0 + odds)
     return (
-        sl,
-        prim,
-        w,
+        torch.cat(slots_done),
+        torch.full((n_done,), i, dtype=torch.int64, device=dev),
+        torch.cat(weights_done),
         residual,
         log_rem,
     )

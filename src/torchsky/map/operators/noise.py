@@ -174,9 +174,7 @@ def pipeline_variance(
     If no component plane is available, ``err`` is interpreted as a standard
     deviation and the result is ``err_scale**2 * err**2 + floor``. Missing
     component planes contribute zero. ``floor`` is an additive *variance*
-    floor, not a standard-deviation floor; zero is allowed by this functional
-    form, while :class:`PipelineVarianceCalibration` enforces a positive floor
-    by default.
+    floor, not a standard-deviation floor, in the squared units of the data.
     """
     if floor is not None:
         if variance_floor != 0.0:
@@ -274,7 +272,8 @@ class PipelineVarianceCalibration(nn.Module):
     Parameters are stored in unconstrained softplus coordinates. Their
     leading dimensions are preserved, allowing scalar factors, per-exposure
     factors, or per-exposure/per-amplifier factors without introducing a
-    detector-pixel variance image.
+    detector-pixel variance image. ``variance_floor`` starts a learned additive
+    variance, in the squared units of the data; without it there is none.
     """
 
     def __init__(
@@ -284,9 +283,9 @@ class PipelineVarianceCalibration(nn.Module):
         rnoise_scale: Tensor | float = 1.0,
         flat_scale: Tensor | float = 1.0,
         err_scale: Tensor | float = 1.0,
-        variance_floor: Tensor | float = 1.0e-8,
+        variance_floor: Tensor | float | None = None,
         min_scale: float = 1.0e-6,
-        min_floor: float = 1.0e-12,
+        min_floor: float = 0.0,
     ) -> None:
         super().__init__()
         if not math.isfinite(float(min_scale)) or min_scale <= 0.0:
@@ -331,8 +330,12 @@ class PipelineVarianceCalibration(nn.Module):
         self.raw_err_scale = parameter(
             err_scale, name="err_scale", minimum=self.min_scale
         )
-        self.raw_variance_floor = parameter(
-            variance_floor, name="variance_floor", minimum=self.min_floor
+        self.raw_variance_floor = (
+            None
+            if variance_floor is None
+            else parameter(
+                variance_floor, name="variance_floor", minimum=self.min_floor
+            )
         )
 
     @property
@@ -353,6 +356,8 @@ class PipelineVarianceCalibration(nn.Module):
 
     @property
     def variance_floor(self) -> Tensor:
+        if self.raw_variance_floor is None:
+            return torch.zeros_like(self.raw_err_scale)
         return _positive_parameter(self.raw_variance_floor, self.min_floor)
 
     def forward(

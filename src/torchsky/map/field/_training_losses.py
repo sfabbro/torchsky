@@ -19,7 +19,11 @@ from ..operators.noise import StructuredDetectorNoise, StructuredNoiseOp
 from .bandpass import (
     mixture_importance_weights as _mixture_importance_weights,
 )
-from .losses import _field_gradient_residual_weighted_loss, _field_residual_loss
+from .losses import (
+    _field_gradient_residual_weighted_loss,
+    _field_residual_loss,
+    _nonzero,
+)
 from .observation_ops import (
     observation_support_mask as _observation_support_mask,
 )
@@ -237,10 +241,10 @@ def _compute_full_observation_losses(
                 charbonnier_eps=charbonnier_eps,
                 huber_delta=huber_delta,
             )
-            grad_loss = grad_num / torch.clamp(grad_den, min=1.0e-8)
+            grad_loss = grad_num / _nonzero(grad_den)
             weighted_loss = weighted_loss + gradient_weight * weight_sum * grad_loss
         if loss_reduction == "per_observation":
-            denom = torch.clamp(weight_sum, min=1.0e-8)
+            denom = _nonzero(weight_sum)
             losses.append(float(weighted_loss / denom))
         elif loss_reduction == "per_band":
             band_key = (
@@ -301,23 +305,19 @@ def _compute_full_observation_losses(
             raise ValueError(f"unsupported loss_reduction {loss_reduction!r}")
     if loss_reduction == "global":
         assert global_weighted_loss is not None and global_weight_sum is not None
-        losses = [
-            float(global_weighted_loss / torch.clamp(global_weight_sum, min=1.0e-8))
-        ]
+        losses = [float(global_weighted_loss / _nonzero(global_weight_sum))]
     elif loss_reduction == "per_band":
         losses = [
-            float(weighted / torch.clamp(band_weight_sum[band_key], min=1.0e-8))
+            float(weighted / _nonzero(band_weight_sum[band_key]))
             for band_key, weighted in band_weighted_loss.items()
         ]
     elif loss_reduction == "band_global_mix":
         assert global_weighted_loss is not None and global_weight_sum is not None
         band_losses = [
-            float(weighted / torch.clamp(band_weight_sum[band_key], min=1.0e-8))
+            float(weighted / _nonzero(band_weight_sum[band_key]))
             for band_key, weighted in band_weighted_loss.items()
         ]
-        global_loss = float(
-            global_weighted_loss / torch.clamp(global_weight_sum, min=1.0e-8)
-        )
+        global_loss = float(global_weighted_loss / _nonzero(global_weight_sum))
         losses = [0.5 * (sum(band_losses) + global_loss)]
     return float(sum(losses)) if losses else 0.0
 

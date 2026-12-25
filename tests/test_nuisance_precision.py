@@ -3,6 +3,7 @@
 import pytest
 import torch
 
+from torchsky.map.operators.covariance import LowRankCovariance
 from torchsky.map.operators.nuisance import (
     CalibratedNuisancePrecision,
     ProfiledNuisancePrecision,
@@ -451,6 +452,92 @@ def test_matrix_free_construction_only_calls_base_on_data_vectors():
         return x * 2.0
 
     operator = ProfiledNuisancePrecision(basis, apply_precision=base)
-    assert calls == [(4096,), (4096,)]
+    assert calls == [(4096,)] * 4
     operator(torch.ones(4096, dtype=DTYPE))
-    assert calls == [(4096,)] * 3
+    assert calls == [(4096,)] * 5
+    calls.clear()
+    ProfiledNuisancePrecision(basis, apply_precision=base, rank_rtol=1e-12)
+    assert calls == [(4096,)] * 2
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("unit", [1e-20, 1e-4, 1e6])
+def test_units_of_a_nuisance_mode_do_not_decide_whether_it_is_profiled(dtype, unit):
+    level = torch.ones(50, dtype=dtype)
+    slope = torch.linspace(-1.0, 1.0, 50, dtype=dtype)
+    weights = torch.linspace(0.5, 2.0, 50, dtype=dtype)
+    basis = torch.stack((level, unit * slope), dim=-1)
+    operator = ProfiledNuisancePrecision(basis, apply_precision=lambda x: weights * x)
+    assert operator.nuisance_rank == 2
+    # A pure tilt carries no information once the tilt is unknown.
+    tolerance = 100 * torch.finfo(dtype).eps
+    assert abs(float(operator.quadratic(slope))) < tolerance * float(
+        (weights * slope.square()).sum()
+    )
+    # An explicit tolerance still refers to the basis as supplied.
+    if unit == 1e-4:
+        strict = ProfiledNuisancePrecision(
+            basis, apply_precision=lambda x: weights * x, rank_rtol=1e-6
+        )
+        assert strict.nuisance_rank == 1
+
+
+def test_mode_removed_by_the_base_precision_is_not_profiled_again():
+    slope = torch.linspace(-1.0, 1.0, 50, dtype=torch.float32)
+    base = ProfiledNuisancePrecision(slope[:, None], apply_precision=lambda x: x)
+    basis = torch.stack((torch.ones_like(slope), 1e-5 * slope), dim=-1)
+    operator = ProfiledNuisancePrecision(basis, apply_precision=base.apply)
+    assert operator.nuisance_rank == 1
+
+
+def test_noise_level_of_an_exposure_does_not_decide_whether_its_sky_is_profiled():
+    first = torch.arange(80) < 40
+    weights = torch.where(first, 1e8, 1e-8).to(torch.float32)
+    basis = torch.stack((first, ~first), dim=-1).to(torch.float32)
+    operator = ProfiledNuisancePrecision(basis, apply_precision=lambda x: weights * x)
+    assert operator.nuisance_rank == 2
+    for exposure in (first, ~first):
+        sky = torch.where(exposure, 1.0, 0.0)
+        assert float(operator(sky).abs().max()) <= 1e-6 * float(weights[exposure].max())
+
+
+@pytest.mark.parametrize("treatment", ["profiled", "calibrated", "low_rank"])
+def test_bright_sky_cancels_in_single_precision(treatment):
+    generator = torch.Generator().manual_seed(2)
+    side = 200
+    y, x = torch.meshgrid(
+        torch.linspace(-1, 1, side), torch.linspace(-1, 1, side), indexing="ij"
+    )
+    basis = torch.stack((torch.ones_like(x), x, y), dim=-1)
+    weights = torch.rand(side, side, generator=generator) + 0.5
+    image = 1e4 + 50 * x + torch.randn(side, side, generator=generator)
+
+    def build(dtype):
+        w = weights.to(dtype)
+        spread = 1e4 * torch.eye(3, dtype=dtype)
+        if treatment == "low_rank":
+            return LowRankCovariance(1 / w, basis.to(dtype) @ spread).apply_precision
+        if treatment == "calibrated":
+            return CalibratedNuisancePrecision(
+                basis.to(dtype),
+                apply_precision=lambda v: w * v,
+                covariance_factor=spread,
+            )
+        return ProfiledNuisancePrecision(
+            basis.to(dtype), apply_precision=lambda v: w * v
+        )
+
+    single, double = build(torch.float32), build(DTYPE)
+    expected = double(image.double())
+    actual = single(image)
+    # The data themselves are rounded at 1e4 * eps = 1.2e-3.
+    assert float((actual.double() - expected).abs().max()) < 5e-3
+    # Round-off must not add up over the image.
+    assert abs(float((actual.double() - expected).mean())) < 5e-5
+    if treatment != "low_rank":
+        torch.testing.assert_close(
+            single.quadratic(image).double(),
+            double.quadratic(image.double()),
+            rtol=1e-4,
+            atol=0,
+        )

@@ -19,7 +19,7 @@ from torchsky.map.operators import (
     gaussian_blur,
     polynomial_background,
     project_image_observation_geometry,
-    pixel_area_sr_map,
+    pixel_area_arcsec2_map,
 )
 from torchsky.map.operators.radiometry import apply_image_observation_calibration
 from torchsky.map.windowing import _prepare_target
@@ -52,6 +52,24 @@ def _simple_header(
         "CDELT1": cdelt1,
         "CDELT2": cdelt2,
     }
+
+
+@pytest.fixture(autouse=True)
+def _seed() -> None:
+    torch.manual_seed(0)
+
+
+def _assert_adjoint(x: torch.Tensor, ax: torch.Tensor) -> None:
+    """``<A x, y> == <x, A^T y>`` for a random ``y``, to the round-off of float32.
+
+    The terms of both sums have random signs, so a sum can come out far smaller than its
+    round-off. That is a part of ``|A x| |y|``, not of the sum.
+    """
+    y = torch.randn_like(ax)
+    (adjoint,) = torch.autograd.grad(ax, x, y)
+    ax, x, y, adjoint = (v.detach().double() for v in (ax, x, y, adjoint))
+    error = (ax * y).sum() - (x * adjoint).sum()
+    assert float(error.abs() / (ax.norm() * y.norm())) < 1e-6
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -93,7 +111,7 @@ def test_interpolation_resampler_adjoint(
         resampling_kernel=kernel_name,
         value_semantics=value_semantics,
         drizzle_pixfrac=1.0,
-        pixel_area_sr_map_fn=pixel_area_sr_map,
+        pixel_area_map_fn=pixel_area_arcsec2_map,
         chunk_pixels=256,
         resample_weighted_to_target_fn=_resample_weighted_to_target,
         forward_project_weighted_to_target_fn=_forward_project_weighted_to_target,
@@ -104,20 +122,7 @@ def test_interpolation_resampler_adjoint(
         f"y_pred is completely zero for {kernel_name} ({value_semantics})"
     )
 
-    # y is a random target-space dual vector
-    y = torch.randn_like(y_pred)
-
-    # Dot product in target space: <A(x), y>
-    val1 = torch.sum(y_pred * y)
-
-    # Compute gradient (adjoint): A^T(y)
-    val1.backward()
-
-    # x.grad is A^T(y). Dot product in source space: <x, A^T(y)>
-    val2 = torch.sum(x * x.grad)
-
-    # Verify <A(x), y> == <x, A^T(y)>
-    torch.testing.assert_close(val1, val2, rtol=1e-4, atol=1e-4)
+    _assert_adjoint(x, y_pred)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -156,7 +161,7 @@ def test_conservative_polygon_remapper_adjoint(
         resampling_kernel="conservative_polygon",
         value_semantics=value_semantics,
         drizzle_pixfrac=1.0,
-        pixel_area_sr_map_fn=pixel_area_sr_map,
+        pixel_area_map_fn=pixel_area_arcsec2_map,
         chunk_pixels=256,
         resample_weighted_to_target_fn=_resample_weighted_to_target,
         forward_project_weighted_to_target_fn=_forward_project_weighted_to_target,
@@ -166,13 +171,7 @@ def test_conservative_polygon_remapper_adjoint(
         f"y_pred is completely zero for conservative_polygon ({value_semantics})"
     )
 
-    y = torch.randn_like(y_pred)
-    val1 = torch.sum(y_pred * y)
-    val1.backward()
-
-    val2 = torch.sum(x * x.grad)
-
-    torch.testing.assert_close(val1, val2, rtol=1e-4, atol=1e-4)
+    _assert_adjoint(x, y_pred)
 
 
 def _project_and_assert_adjoint(
@@ -213,7 +212,7 @@ def _project_and_assert_adjoint(
         resampling_kernel=resampling_kernel,
         value_semantics=value_semantics,
         drizzle_pixfrac=1.0,
-        pixel_area_sr_map_fn=pixel_area_sr_map,
+        pixel_area_map_fn=pixel_area_arcsec2_map,
         chunk_pixels=256,
         resample_weighted_to_target_fn=_resample_weighted_to_target,
         forward_project_weighted_to_target_fn=_forward_project_weighted_to_target,
@@ -223,11 +222,7 @@ def _project_and_assert_adjoint(
         f"y_pred is completely zero for {type(geometry).__name__}/{resampling_kernel} ({value_semantics})"
     )
 
-    y = torch.randn_like(y_pred)
-    val1 = torch.sum(y_pred * y)
-    val1.backward()
-    val2 = torch.sum(x * x.grad)
-    torch.testing.assert_close(val1, val2, rtol=1e-4, atol=1e-4)
+    _assert_adjoint(x, y_pred)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -546,7 +541,7 @@ def test_learned_lowrank_kernel_gauges() -> None:
         LowRankChromaticPSF,
         gaussian_kernels_from_params,
     )
-    from torchsky.map.operators.psf import psf_support_radius
+    from torchsky.map.operators.psf import gaussian_support_radius, psf_support_radius
     from torchsky.map.field.types import PSFSpec
 
     model = LowRankChromaticPSF(base_sigma_pix=2.3)
@@ -568,7 +563,7 @@ def test_learned_lowrank_kernel_gauges() -> None:
     assert torch.stack([centroid_x, centroid_y], dim=-1).norm(dim=-1).max() < 1e-3
 
     spec = PSFSpec.learned(model, base_sigma_pix=2.3)
-    radius = max(1, round(3.0 * 2.3))
+    radius = gaussian_support_radius(2.3)
     assert psf_support_radius(spec) == (2 * radius, 2 * radius)
 
 

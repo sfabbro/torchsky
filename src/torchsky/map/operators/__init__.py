@@ -242,6 +242,7 @@ from .psf import (
 )
 from .pixel_area import (
     pixel_area_sr_at,
+    pixel_area_arcsec2_map,
     pixel_area_sr_map,
     representative_pixel_area_sr,
     wrapped_delta_ra_deg,
@@ -522,6 +523,7 @@ __all__ = [
     "polynomial_background",
     "operator_calibration_score_report",
     "pixel_area_sr_at",
+    "pixel_area_arcsec2_map",
     "pixel_area_sr_map",
     "plan_fingerprint",
     "pipeline_variance",

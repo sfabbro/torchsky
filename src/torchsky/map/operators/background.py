@@ -14,6 +14,8 @@ from torch import Tensor, nn
 from .adaptive_axes import AdaptiveSpatioSpectralTemporalEncoder
 from .base import BackgroundOp
 from .learned_kernel import SpatioSpectralTemporalEncoder
+from ..._dtype import work_dtype
+from ..._robust import nan_median_and_sigma
 from ...device import _to
 
 
@@ -472,6 +474,46 @@ def observation_background_components(
     return {"sky": sky, "instrument": instrument, "detector": detector}
 
 
+def _weighted_plane(values: Tensor, weight: Tensor) -> Tensor:
+    """Weighted least-squares ``[slope_x, slope_y, intercept]`` in pixel units.
+
+    The sums separate into rows and columns, so no pixels-by-terms design matrix
+    is formed. The minimum-norm solution is returned when the weighted pixels do
+    not determine a plane.
+    """
+    work = work_dtype(values.device)
+    height, width = values.shape
+    y_center, x_center = 0.5 * (height - 1), 0.5 * (width - 1)
+    y_scale, x_scale = max(y_center, 1.0), max(x_center, 1.0)
+    y = (torch.arange(height, dtype=work, device=values.device) - y_center) / y_scale
+    x = (torch.arange(width, dtype=work, device=values.device) - x_center) / x_scale
+    rows = torch.stack((torch.ones_like(y), y, y.square()), dim=1)
+    columns = torch.stack((torch.ones_like(x), x, x.square()), dim=1)
+    weight = weight.to(work)
+    weight = weight / weight.amax()
+    moments = rows.T @ (weight @ columns)
+    rhs = rows[:, :2].T @ ((weight * values) @ columns[:, :2])
+    # Basis (x, y, 1) as powers of the row and column coordinates.
+    i = torch.tensor([0, 1, 0], device=values.device)
+    j = torch.tensor([1, 0, 0], device=values.device)
+    normal = moments[i[:, None] + i, j[:, None] + j]
+    inverse = torch.linalg.pinv(normal.cpu(), hermitian=True).to(normal)
+    slope_x, slope_y, level = (inverse @ rhs[i, j]).unbind()
+    slope_x, slope_y = slope_x / x_scale, slope_y / y_scale
+    return torch.stack(
+        (slope_x, slope_y, level - slope_x * x_center - slope_y * y_center)
+    )
+
+
+def _rms(values: Tensor) -> float:
+    """Root mean square, scaled by the peak so that squares cannot underflow."""
+    values = values.detach()
+    peak = float(values.abs().amax())
+    if peak == 0.0:
+        return 0.0
+    return peak * float((values / peak).square().mean().sqrt())
+
+
 def fit_background_plane(
     residual: Tensor,
     mask: Tensor,
@@ -480,8 +522,15 @@ def fit_background_plane(
     sigma_clip: float | None = None,
     max_iterations: int = 3,
 ) -> BackgroundFitSummary:
-    """Fit an optionally weighted, sigma-clipped plane to supported residuals."""
-    residual = residual.to(dtype=torch.float32)
+    """Fit an optionally weighted, sigma-clipped plane to supported residuals.
+
+    ``coeffs`` holds ``(slope_x, slope_y, intercept)`` in pixel units. The clip
+    threshold follows the units of *residual*; its only floor is the rounding
+    error of the data. Results are float64 for float64 input and float32
+    otherwise.
+    """
+    if residual.dtype != torch.float64:
+        residual = residual.to(dtype=torch.float32)
     mask = _to(mask, device=residual.device, dtype=torch.bool)
     if residual.ndim != 2 or mask.shape != residual.shape:
         raise ValueError("fit_background_plane expects 2D residual and matching mask")
@@ -492,71 +541,50 @@ def fit_background_plane(
     if weight is None:
         weight = torch.ones_like(residual)
     else:
-        weight = _to(weight, device=residual.device, dtype=torch.float32)
+        weight = _to(weight, device=residual.device, dtype=residual.dtype)
         if weight.shape != residual.shape:
             raise ValueError("background weight must match residual shape")
     mask = mask & torch.isfinite(residual) & torch.isfinite(weight) & (weight > 0)
     if not bool(mask.any()):
-        zeros = torch.zeros_like(residual)
         return BackgroundFitSummary(
-            model=zeros,
-            coeffs=torch.zeros(3, dtype=torch.float32, device=residual.device),
+            model=torch.zeros_like(residual),
+            coeffs=residual.new_zeros(3),
             model_rms=0.0,
             detrended_rms=0.0,
             residual_bias=0.0,
             leakage_fraction=0.0,
         )
-    yy, xx = torch.meshgrid(
-        torch.arange(residual.shape[0], dtype=torch.float32, device=residual.device),
-        torch.arange(residual.shape[1], dtype=torch.float32, device=residual.device),
-        indexing="ij",
-    )
+    height, width = residual.shape
+    x = torch.arange(width, dtype=residual.dtype, device=residual.device)
+    y = torch.arange(height, dtype=residual.dtype, device=residual.device)
+    values = torch.where(mask, residual, 0.0)
+    rounding = 32.0 * torch.finfo(residual.dtype).eps * values.abs().amax()
     support = mask
     for iteration in range(max_iterations + 1):
-        design = torch.stack(
-            [
-                xx[support].to(dtype=torch.float64),
-                yy[support].to(dtype=torch.float64),
-                torch.ones_like(xx[support], dtype=torch.float64),
-            ],
-            dim=1,
+        coeffs = _weighted_plane(values, torch.where(support, weight, 0.0)).to(
+            residual.dtype
         )
-        response = residual[support].to(dtype=torch.float64)
-        sqrt_weight = torch.sqrt(weight[support].to(dtype=torch.float64))
-        coeffs, *_ = torch.linalg.lstsq(
-            design * sqrt_weight[:, None],
-            (response * sqrt_weight).unsqueeze(1),
-        )
-        coeffs = coeffs[:, 0].to(dtype=torch.float32)
-        model = coeffs[0] * xx + coeffs[1] * yy + coeffs[2]
+        model = coeffs[0] * x + coeffs[1] * y[:, None] + coeffs[2]
         if sigma_clip is None or iteration == max_iterations:
             break
-        detrended = residual - model
-        center = torch.median(detrended[support])
-        robust_sigma = 1.4826 * torch.median(torch.abs(detrended[support] - center))
-        tolerance = max(
-            float(sigma_clip * robust_sigma),
-            32.0 * torch.finfo(residual.dtype).eps,
-        )
-        clipped = mask & (torch.abs(detrended - center) <= tolerance)
+        detrended = values - model
+        center, sigma = nan_median_and_sigma(detrended[support])
+        tolerance = torch.maximum(sigma_clip * sigma, rounding)
+        clipped = mask & ((detrended - center).abs() <= tolerance)
         if int(clipped.sum()) < 3 or torch.equal(clipped, support):
             break
         support = clipped
     supported_model = model[support]
     supported_residual = residual[support]
     detrended = supported_residual - supported_model
-    residual_rms = torch.sqrt(torch.mean(torch.square(supported_residual)))
-    model_rms = torch.sqrt(torch.mean(torch.square(supported_model)))
-    detrended_rms = torch.sqrt(torch.mean(torch.square(detrended)))
+    residual_rms, model_rms = _rms(supported_residual), _rms(supported_model)
     return BackgroundFitSummary(
         model=model,
         coeffs=coeffs,
-        model_rms=float(model_rms.item()),
-        detrended_rms=float(detrended_rms.item()),
-        residual_bias=float(torch.mean(supported_residual).item()),
-        leakage_fraction=float(
-            (model_rms / torch.clamp(residual_rms, min=1.0e-8)).item()
-        ),
+        model_rms=model_rms,
+        detrended_rms=_rms(detrended),
+        residual_bias=float(supported_residual.mean()),
+        leakage_fraction=model_rms / residual_rms if residual_rms > 0.0 else 0.0,
     )
 
 

@@ -133,6 +133,17 @@ def _fft_convolve_same(z: Tensor, kernel: Tensor) -> Tensor:
     return full[ky // 2 : ky // 2 + ny, kx // 2 : kx // 2 + nx]
 
 
+def _lattice_origin(coordinate: float) -> int:
+    """Nearest integer pixel, with halves always taken down.
+
+    Every tile of one detector must use the same offset between its coordinates and
+    the integer lattice.  Rounding halves to even would shift the lattice by one
+    pixel between tiles whose pixel centres are at half-integers.  The margin keeps
+    round-off in a coordinate from changing the side.
+    """
+    return math.ceil(coordinate - 0.5 - 1e-3)
+
+
 def _node_positions(lo: float, hi: float, count: int) -> list[float]:
     if count == 1:
         return [0.5 * (lo + hi)]
@@ -485,7 +496,7 @@ class NestedKernelPSF(nn.Module):
                     "spatial_x and spatial_y must be a unit-pitch detector grid: "
                     "x = x0 + column, y = y0 + row"
                 )
-        ix0, iy0 = round(float(xs[0])), round(float(ys[0]))
+        ix0, iy0 = _lattice_origin(float(xs[0])), _lattice_origin(float(ys[0]))
         reach = _INTERPOLATION_REACH[self.interpolation]
         frames = []
         for level in self._levels:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 import torch
 
 from torchsky.map.healpix_image_plane import sample_healpix_map_on_image_header
@@ -144,19 +145,20 @@ def test_sample_alm_on_image_header_spectral_matches_harmonic_map_bridge() -> No
     torch.testing.assert_close(direct, harmonic, atol=2e-2, rtol=5e-2)
 
 
-def test_alm2lonlat_spin_matches_alm2map_spin_at_healpix_pixel_centers() -> None:
+@pytest.mark.parametrize("spin", [1, 2, 3])
+def test_alm2lonlat_spin_matches_alm2map_spin_at_healpix_pixel_centers(spin) -> None:
     nside = 8
     lmax = 6
-    a_e = torch.zeros(alm_size(lmax), dtype=torch.complex128)
-    a_b = torch.zeros(alm_size(lmax), dtype=torch.complex128)
-    a_e[2] = 0.07 + 0.03j
-    a_b[5] = -0.04 + 0.02j
-    qu = alm2map_spin((a_e, a_b), nside=nside, spin=2, lmax=lmax).to(torch.float64)
+    generator = torch.Generator().manual_seed(spin)
+    parts = torch.randn(2, 2, alm_size(lmax), dtype=torch.float64, generator=generator)
+    parts[1, :, : lmax + 1] = 0.0  # the order zero of a real field is real
+    a_e, a_b = torch.complex(parts[0], parts[1])
+    qu = alm2map_spin((a_e, a_b), nside=nside, spin=spin, lmax=lmax)
     npix = hp.nside2npix(nside)
     ipix = torch.arange(npix, dtype=torch.int64)
     lon, lat = hp.pix2ang(nside, ipix, nest=False, lonlat=True)
-    direct = alm2lonlat_spin((a_e, a_b), 2, lon, lat, lmax=lmax)
-    torch.testing.assert_close(direct, qu, atol=8e-3, rtol=3e-2)
+    direct = alm2lonlat_spin((a_e, a_b), spin, lon, lat, lmax=lmax)
+    torch.testing.assert_close(direct, qu, atol=1e-12, rtol=1e-12)
 
 
 def test_sample_spin_alm_on_image_header_spectral_matches_spin_harmonic_bridge() -> (

@@ -17,6 +17,7 @@ from torch import Tensor
 
 from .evidence import EvidenceSnapshot, _GuardedEvidence
 from .likelihood import GaussianLikelihoodSystem, NuisanceTreatment
+from .operators.nuisance import _contract, _scrambled
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,8 @@ class LinearQueryResult(_GuardedEvidence):
     A finite covariance after regularization does not identify an unsupported
     mode. ``data_rank``, ``rank_cutoff`` and the transfer retain that distinction.
     ``information_eigenvalues`` records the spectrum before any roundoff repair.
+    It and ``rank_cutoff`` refer to templates scaled to unit information, or to
+    the supplied templates if the fit was given a rank tolerance.
     No uncertainty in the fixed templates/complement or selection is inferred.
     """
 
@@ -67,15 +70,45 @@ def _real_scalar(value: float, *, name: str) -> float:
     return result
 
 
+def _template_norms(templates: tuple[Tensor, ...]) -> Tensor:
+    """Euclidean norm of each template over all factors, and one for a zero template.
+
+    The largest entry is taken out first: the squares of small or large units
+    can underflow or overflow in float32.
+    """
+    flat = [template.detach().flatten(1).abs() for template in templates]
+    flat = [values for values in flat if values.shape[1]]
+    if not flat:
+        return templates[0].real.new_ones(templates[0].shape[0])
+    peak = torch.stack([values.amax(dim=1) for values in flat]).amax(dim=0)
+    peak = torch.where(peak > 0, peak, torch.ones_like(peak))
+    squares = [(values / peak[:, None]).square().sum(dim=1) for values in flat]
+    norm = torch.stack(squares).sum(dim=0).sqrt()
+    return peak * torch.where(norm > 0, norm, torch.ones_like(norm))
+
+
 def _symmetric_psd(
-    matrix: Tensor, *, name: str, rtol: float, atol: float
+    matrix: Tensor,
+    *,
+    name: str,
+    rtol: float,
+    atol: float,
+    terms: int = 0,
+    size: float = 0.0,
 ) -> tuple[Tensor, Tensor, Tensor]:
+    """Symmetric matrix, its eigenvalues and the rank cutoff.
+
+    ``terms`` is the number of measurements added up in an element, whose round-off
+    grows as the square root of it. ``size`` is the size of an element before any
+    cancellation, if that is known.
+    """
     # MPS lacks SVD/Hermitian spectra: analyze only the compact query matrix
     # on CPU, while measurement contractions and Cholesky solves stay native.
     analysis = matrix.to(device="cpu") if matrix.device.type == "mps" else matrix
-    scale = torch.linalg.matrix_norm(analysis, ord=2)
+    scale = torch.linalg.matrix_norm(analysis, ord=2).clamp_min(size)
     cutoff = scale * rtol + atol
-    roundoff = scale * matrix.shape[0] * torch.finfo(matrix.dtype).eps
+    growth = max(float(matrix.shape[0]), math.sqrt(terms))
+    roundoff = scale * growth * torch.finfo(matrix.dtype).eps
     if bool(torch.linalg.matrix_norm(analysis - analysis.T, ord=2) > roundoff):
         raise ValueError(f"{name} is not symmetric within floating-point roundoff")
     symmetric = (matrix + matrix.T) * 0.5
@@ -124,13 +157,17 @@ def fit_linear_query(
 
     A numerically deficient solve raises; a supplied penalty may resolve the
     solve while leaving ``data_rank < n_parameters``. The numerical rank cutoff
-    is ``rank_atol + rank_rtol ||matrix||_2``; default relative tolerance is
-    ``n_parameters * eps``. This is not a scientific identifiability threshold.
+    is ``rank_atol + rank_rtol ||matrix||_2``. By default every template is first
+    scaled to unit information and the cutoff is ``10 * n_parameters * eps``. The
+    scale is measured on a copy of the template with pseudo-random signs, so the
+    units of a parameter do not matter and a template inside an eliminated
+    nuisance is still recognised. An explicit tolerance applies to the matrix of
+    the templates as supplied. This is not a scientific identifiability threshold.
     Cholesky is used, without jitter or a matrix inverse. Symmetry/PSD validation
     uses an independent floating-point allowance, not the chosen rank cutoff;
     negative eigenvalues within that allowance alone are repaired to zero.
-    Per factor, use p+1 precision actions and O(N p^2) contractions, then an
-    O(p^3) small factorization. Callback costs may be superlinear in N. Supply
+    Per factor, use p+1 precision actions (2p+1 with default tolerances) and
+    O(N p^2) contractions, then an O(p^3) small factorization. Callback costs may be superlinear in N. Supply
     bounded stamp/blend templates rather than dense whole-survey ones.
 
     MPS Float32 uses CPU only for compact query-matrix spectral norms,
@@ -182,11 +219,7 @@ def fit_linear_query(
 
     atol = _real_scalar(rank_atol, name="rank_atol")
     parameter_count: int | None = None
-    information: Tensor | None = None
-    data_rhs: Tensor | None = None
-    for index, (factor, template) in enumerate(
-        zip(system.factors, templates, strict=True)
-    ):
+    for factor, template in zip(system.factors, templates, strict=True):
         if not isinstance(template, Tensor) or (
             template.ndim != factor.data.ndim + 1
             or template.shape[1:] != factor.data.shape
@@ -201,13 +234,27 @@ def fit_linear_query(
             parameter_count = template.shape[0]
         if template.shape[0] != parameter_count:
             raise ValueError("all templates must use the same parameter count")
-        if information is not None and (
-            information.dtype != template.real.dtype
-            or information.device != template.device
+        if (
+            template.real.dtype != templates[0].real.dtype
+            or template.device != templates[0].device
         ):
             raise ValueError(
                 "factors must share real dtype and device for a joint query"
             )
+    assert parameter_count is not None
+    # Solve for coefficients of templates with unit information, which decides
+    # the rank without reference to the units of the parameters.
+    unit_templates = rank_rtol is None and atol == 0.0
+    scale = _template_norms(templates)
+    if not unit_templates:
+        scale = torch.ones_like(scale)
+    information: Tensor | None = None
+    data_rhs: Tensor | None = None
+    uncancelled = torch.zeros_like(scale)
+    for index, (factor, supplied) in enumerate(
+        zip(system.factors, templates, strict=True)
+    ):
+        template = supplied / scale.reshape((-1,) + (1,) * (supplied.ndim - 1))
         residual = factor.data
         if offset_predictions is not None:
             offset = offset_predictions[index]
@@ -223,26 +270,46 @@ def fit_linear_query(
             residual = residual - offset
         weighted_residual = factor.precision(residual).reshape(-1)
         weighted = torch.stack(
-            [factor.precision(column).reshape(-1) for column in template]
+            [factor.precision(column).reshape(-1) for column in template], dim=-1
         )
-        flattened = template.reshape(parameter_count, -1)
-        contribution = (flattened.conj() @ weighted.T).real
-        rhs = (flattened.conj() @ weighted_residual).real
+        flattened = template.reshape(parameter_count, -1).T
+        contribution = _contract(flattened.conj(), weighted).real
+        rhs = _contract(flattened.conj(), weighted_residual[:, None])[:, 0].real
+        if unit_templates:
+            with torch.no_grad():
+                for column, probe in enumerate(_scrambled(flattened).unbind(dim=-1)):
+                    action = factor.precision(probe.reshape(factor.data.shape))
+                    uncancelled[column] += (
+                        probe.conj() * action.reshape(-1)
+                    ).real.sum()
         information = (
             contribution if information is None else information + contribution
         )
         data_rhs = rhs if data_rhs is None else data_rhs + rhs
     assert information is not None and data_rhs is not None
-    assert parameter_count is not None
+    if unit_templates:
+        root = torch.where(
+            uncancelled > 0, uncancelled, torch.ones_like(uncancelled)
+        ).sqrt()
+        scale = scale * root
+        information = information / root[:, None] / root
+        data_rhs = data_rhs / root
+    terms = sum(factor.data.numel() for factor in system.factors)
+    size = 1.0 if unit_templates else 0.0
     rtol = (
-        parameter_count * torch.finfo(information.dtype).eps
+        10 * parameter_count * torch.finfo(information.dtype).eps
         if rank_rtol is None
         else _real_scalar(rank_rtol, name="rank_rtol")
     )
     if not bool(torch.isfinite(information).all() and torch.isfinite(data_rhs).all()):
         raise RuntimeError("query accumulation produced non-finite information")
     information, eigenvalues, cutoff = _symmetric_psd(
-        information, name="query information", rtol=rtol, atol=atol
+        information,
+        name="query information",
+        rtol=rtol,
+        atol=atol,
+        terms=terms,
+        size=size,
     )
     data_rank = int((eigenvalues > cutoff).sum().item())
     penalty = torch.zeros_like(information)
@@ -257,18 +324,35 @@ def fit_linear_query(
         penalty, _, _ = _symmetric_psd(
             penalty_precision, name="penalty_precision", rtol=rtol, atol=atol
         )
+    solve_scale = torch.ones_like(scale)
+    if unit_templates:
+        # A strongly penalized parameter must not hide the others.
+        solve_scale = (1.0 + penalty.detach().diagonal() / scale.square()).sqrt()
+    total_scale = scale * solve_scale
+    scaled_information = information / solve_scale[:, None] / solve_scale
     system_matrix, system_eigenvalues, system_cutoff = _symmetric_psd(
-        information + penalty, name="query system", rtol=rtol, atol=atol
+        scaled_information + penalty / total_scale[:, None] / total_scale,
+        name="query system",
+        rtol=rtol,
+        atol=atol,
+        terms=terms,
+        size=size,
     )
     if int((system_eigenvalues > system_cutoff).sum().item()) != parameter_count:
         raise RuntimeError("query is numerically unidentifiable; no automatic ridge")
     cholesky, info = torch.linalg.cholesky_ex(system_matrix)
     if int(info.item()) != 0:
         raise RuntimeError("query system Cholesky failed; no automatic jitter")
-    coefficients = torch.cholesky_solve(data_rhs[:, None], cholesky)[:, 0]
-    transfer = torch.cholesky_solve(information, cholesky)
+    coefficients = torch.cholesky_solve((data_rhs / solve_scale)[:, None], cholesky)
+    coefficients = coefficients[:, 0] / total_scale
+    transfer = torch.cholesky_solve(scaled_information, cholesky)
     covariance = torch.cholesky_solve(transfer.T, cholesky)
     covariance = (covariance + covariance.T) * 0.5
+    # Back to the units of the supplied templates.
+    covariance = covariance / total_scale[:, None] / total_scale
+    transfer = transfer / total_scale[:, None] * total_scale
+    information = information * scale[:, None] * scale
+    data_rhs = data_rhs * scale
     if not bool(
         torch.isfinite(coefficients).all()
         and torch.isfinite(covariance).all()

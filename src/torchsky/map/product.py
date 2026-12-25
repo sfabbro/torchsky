@@ -1093,43 +1093,50 @@ def estimate_map_inverse_variance(
     mode: MapUncertaintyMode = "native_inverse_variance",
     support_weight: Tensor | None = None,
     kernel_size: int = 9,
-    min_inverse_variance: float = 1.0e-6,
+    min_inverse_variance: float | None = None,
 ) -> Tensor:
-    if min_inverse_variance <= 0.0:
+    """Inverse variance of a map product, in the units of the map.
+
+    ``"native_inverse_variance"`` returns what the product carries, zero where nothing
+    was observed. ``"support_density_proxy"`` is a relative confidence between zero and
+    one, from the support of the map. ``min_inverse_variance`` is an optional floor; the
+    proxy has one of 1e-6 by default.
+    """
+    if min_inverse_variance is not None and min_inverse_variance <= 0.0:
         raise ValueError("min_inverse_variance must be positive")
     if isinstance(result, ProductResult):
         # A coadd weight is not an inverse variance (relative weights, flux
         # area factors, and resampling make them differ), so the propagated
         # uncertainty wins whenever the product carries one.
         if mode == "native_inverse_variance" and result.uncertainty is not None:
-            weight = _as_cube(result.uncertainty.inverse_variance).to(
-                dtype=torch.float32
-            )
+            weight = _as_cube(result.uncertainty.inverse_variance)
         elif result.weight is not None:
-            weight = _as_cube(result.weight).to(dtype=torch.float32)
+            weight = _as_cube(result.weight)
         elif mode == "support_density_proxy" and support_weight is not None:
-            weight = _as_cube(support_weight).to(dtype=torch.float32)
+            weight = _as_cube(support_weight)
         else:
             raise ValueError(
                 "map inverse variance is unavailable; supply an uncertainty "
                 "product or opt into support_density_proxy with support_weight"
             )
     else:
-        weight = _as_cube(result).to(dtype=torch.float32)
+        weight = _as_cube(result)
+    if not weight.is_floating_point():
+        weight = weight.to(dtype=torch.float32)
     if mode == "native_inverse_variance":
-        return torch.clamp(weight, min=float(min_inverse_variance))
+        return weight.clamp_min(min_inverse_variance or 0.0)
     if mode != "support_density_proxy":
         raise ValueError(f"unsupported uncertainty mode {mode!r}")
     reference = _to(
         _as_cube(support_weight if support_weight is not None else weight),
-        dtype=torch.float32,
+        dtype=weight.dtype,
         device=weight.device,
     )
     if reference.shape != weight.shape:
         raise ValueError("support_weight must match the product weight shape")
     support_mask = reference > 0.0
     local_support = _mean_pool_cube(
-        support_mask.to(dtype=torch.float32),
+        support_mask.to(dtype=weight.dtype),
         kernel_size=kernel_size,
     )
     positive = support_mask.to(dtype=torch.bool)
@@ -1137,10 +1144,10 @@ def estimate_map_inverse_variance(
         ref_max = torch.max(reference[positive])
     else:
         ref_max = torch.tensor(1.0, dtype=reference.dtype, device=reference.device)
-    normalized_reference = reference / torch.clamp(ref_max, min=1.0e-8)
+    normalized_reference = reference / ref_max
     local_reference = _mean_pool_cube(
         normalized_reference,
         kernel_size=kernel_size,
     )
     inverse_variance = local_support * (0.25 + 0.75 * local_reference)
-    return torch.clamp(inverse_variance, min=float(min_inverse_variance))
+    return inverse_variance.clamp_min(min_inverse_variance or 1.0e-6)

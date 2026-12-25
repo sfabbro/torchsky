@@ -23,7 +23,7 @@ from .bandpass import (
     bandpass_response as _bandpass_response,
 )
 from .hashgrid import sample_feature_plane
-from .losses import soft_bound_logvar
+from .losses import _nonzero, soft_bound_logvar
 from .networks import (
     ResidualStack,
 )
@@ -296,7 +296,7 @@ class SkyLambdaKPlanesField(_BaseFieldModel):
             hidden_planes.append(hidden)
         stacked_hidden = torch.stack(hidden_planes, dim=0)
         norm_weights = weights.to(dtype=stacked_hidden.dtype)
-        norm_weights = norm_weights / torch.clamp(norm_weights.sum(), min=1.0e-8)
+        norm_weights = norm_weights / _nonzero(norm_weights.sum())
         mixed_hidden = torch.sum(
             stacked_hidden * norm_weights.view(-1, *([1] * (stacked_hidden.ndim - 1))),
             dim=0,
@@ -573,7 +573,7 @@ class SkyLambdaFeatureField(_BaseFieldModel):
             - float(self.domain.wavelength_center)
         ) / float(self.domain.wavelength_scale)
         norm_weights = weights.to(dtype=self.base_output.weight.dtype)
-        norm_weights = norm_weights / torch.clamp(norm_weights.sum(), min=1.0e-8)
+        norm_weights = norm_weights / _nonzero(norm_weights.sum())
         mean = torch.sum(norm_weights * lam)
         centered = lam - mean
         # Element-wise multiplication is faster than torch.square or **2
@@ -712,7 +712,7 @@ class SkyLambdaFeatureField(_BaseFieldModel):
                 global_hiddens.append(global_hidden)
         stacked_hidden = torch.stack(hidden_planes, dim=0)
         norm_weights = weights.to(dtype=stacked_hidden.dtype)
-        norm_weights = norm_weights / torch.clamp(norm_weights.sum(), min=1.0e-8)
+        norm_weights = norm_weights / _nonzero(norm_weights.sum())
         mixed_hidden = self._aggregate_hidden_stack(stacked_hidden, norm_weights)
         bandpass_latent = self.bandpass_context(
             self._bandpass_features(wavelengths, weights)
@@ -778,7 +778,7 @@ class SkyLambdaFeatureField(_BaseFieldModel):
                 global_hiddens.append(global_hidden)
         stacked_hidden = torch.stack(hidden_planes, dim=0)
         norm_weights = weights.to(dtype=stacked_hidden.dtype)
-        norm_weights = norm_weights / torch.clamp(norm_weights.sum(), min=1.0e-8)
+        norm_weights = norm_weights / _nonzero(norm_weights.sum())
         mixed_hidden = self._aggregate_hidden_stack(stacked_hidden, norm_weights)
         bandpass_latent = self.bandpass_context(
             self._bandpass_features(wavelengths, weights)
@@ -1237,7 +1237,7 @@ class OperatorConstrainedFeatureField(_BaseFieldModel):
             shape=wavelengths.shape,
         )
         norm_weights = weights.to(dtype=self.base_output.weight.dtype)
-        norm_weights = norm_weights / torch.clamp(norm_weights.sum(), min=1.0e-8)
+        norm_weights = norm_weights / _nonzero(norm_weights.sum())
         mean = torch.sum(norm_weights * lam)
         centered = lam - mean
         # Element-wise multiplication is faster than torch.square or **2
@@ -1272,7 +1272,7 @@ class OperatorConstrainedFeatureField(_BaseFieldModel):
             shape=wavelengths.shape,
         )
         norm_weights = weights.to(dtype=lam.dtype)
-        norm_weights = norm_weights / torch.clamp(norm_weights.sum(), min=1.0e-8)
+        norm_weights = norm_weights / _nonzero(norm_weights.sum())
         mean = torch.sum(norm_weights * lam)
         # ⚡ Bolt: Element-wise multiplication is faster than torch.square or **2
         lam_diff = lam - mean
@@ -1402,7 +1402,7 @@ class OperatorConstrainedFeatureField(_BaseFieldModel):
             ra_deg, dec_deg
         )
         norm_weights = weights.to(dtype=shared_hidden.dtype)
-        norm_weights = norm_weights / torch.clamp(norm_weights.sum(), min=1.0e-8)
+        norm_weights = norm_weights / _nonzero(norm_weights.sum())
         basis_stack = torch.stack(
             [
                 self._spectral_basis(
@@ -1467,7 +1467,7 @@ class OperatorConstrainedFeatureField(_BaseFieldModel):
         responses = []
         for observation in observations:
             response = _bandpass_response(observation, wavelengths)
-            response = response / torch.clamp(response.sum(), min=1.0e-8)
+            response = response / _nonzero(response.sum())
             responses.append(torch.sum(response.unsqueeze(-1) * basis, dim=0))
         response_matrix = torch.stack(responses, dim=0)
         # ⚡ Bolt: Element-wise multiplication is faster than torch.square or **2
@@ -1680,7 +1680,7 @@ class SkyLambdaAtlasField(_BaseFieldModel):
         norm_weights = weights.to(
             dtype=self._typed_experts()[0].base_output.weight.dtype
         )
-        norm_weights = norm_weights / torch.clamp(norm_weights.sum(), min=1.0e-8)
+        norm_weights = norm_weights / _nonzero(norm_weights.sum())
         spatial_raw = self._spatial_coords(
             ra_deg,
             dec_deg,
@@ -1879,7 +1879,7 @@ class SkyLambdaFeatureAtlasField(_BaseFieldModel):
                 global_hiddens.append(global_hidden)
         stacked_hidden = torch.stack(hidden_planes, dim=0)
         norm_weights = weights.to(dtype=stacked_hidden.dtype)
-        norm_weights = norm_weights / torch.clamp(norm_weights.sum(), min=1.0e-8)
+        norm_weights = norm_weights / _nonzero(norm_weights.sum())
         mixed_hidden = expert._aggregate_hidden_stack(stacked_hidden, norm_weights)
         bandpass_latent = expert.bandpass_context(
             expert._bandpass_features(wavelengths, weights)

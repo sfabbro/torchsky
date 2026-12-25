@@ -10,7 +10,7 @@ from typing import Any
 
 import torch
 
-from ..wcs import WCS
+from ..wcs.core import WCS, _sky_wcs
 
 # Header probe for area scaling: recoverable failures when reading metadata only.
 from .observation import (
@@ -293,7 +293,7 @@ def _observation_footprint_from_header(
         shape = (int(header.get("NAXIS2", 0)), int(header.get("NAXIS1", 0)))
         if shape[0] <= 0 or shape[1] <= 0:
             return None
-        return _obs_target_footprint(WCS(header), shape, full_target_wcs)
+        return _obs_target_footprint(_sky_wcs(header), shape, full_target_wcs)
     except Exception:  # noqa: BLE001 - an unreadable header disables the skip test
         return None
 

@@ -216,16 +216,18 @@ def build_state_component_mixture_operator(
         raise ValueError("components must select at least one latent component")
     if int(component_idx.min()) < 0 or int(component_idx.max()) >= int(state.shape[0]):
         raise ValueError("components are out of bounds for the reference_state")
+    exact = state.is_complex() or state.is_floating_point()
+    weight_dtype = state.dtype if exact else torch.float32
     weights_t = (
         torch.ones(
             int(component_idx.numel()),
-            dtype=state.dtype if state.is_complex() else torch.float32,
+            dtype=weight_dtype,
             device=state.device,
         )
         if weights is None
         else _as_tensor(
             weights,
-            dtype=state.dtype if state.is_complex() else torch.float32,
+            dtype=weight_dtype,
             device=state.device,
         ).reshape(-1)
     )

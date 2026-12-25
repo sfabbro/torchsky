@@ -1,0 +1,413 @@
+# Records
+
+!!! warning "Experimental surface"
+    `torchsky.experimental.record` is under test. Names, signatures and
+    behaviour may change or disappear without a deprecation period, and no
+    stable namespace re-exports it.
+
+A **record** is everything that a set of exposures says about the sky, kept as a
+few maps. You gather it once. After that a fit, a coadd, a search for sources or
+a joint flux no longer opens the exposures, and costs the same for ten of them
+and for ten thousand.
+
+A coadd loses information: it averages sharp exposures with poor ones, and its noise
+is correlated between pixels. A record loses nothing that matters to a fit. Its
+chi-square is that of the original pixels for any sky you try, to the
+[accuracy below](#accuracy).
+
+## How It Works
+
+Value \(i\) of an exposure is the sky \(s\) seen through the instrument, plus
+noise: \(d_i = (K * s)(x_i) + n_i\). Here \(K\) is the blur with the pixel
+included, \(x_i\) is where the value points, and \(w_i\) is its inverse variance.
+Up to a constant, the chi-square of all exposures is then
+
+\[
+\chi^2(s) = \langle W, (K * s)^2 \rangle - 2\,\langle D, K * s \rangle,
+\qquad D = \sum_i w_i d_i\, \delta_{x_i}, \quad W = \sum_i w_i\, \delta_{x_i} .
+\]
+
+The sums \(D\) and \(W\) are the record. A telescope passes no detail finer than
+\(\lambda / D_{\rm tel}\), so only the smooth part of both sums can matter, and it
+fits on a regular grid. This holds for any dither, rotation, distortion, mask,
+weight and undersampling.
+
+A blur that changes over the detector, or from one exposure to the next, is
+written as a few fixed kernels with coefficients that change. The record then
+keeps one pair of sums per kernel and pair of kernels.
+
+```mermaid
+flowchart LR
+    E["Exposure<br/>values, variance, WCS, Response"] -->|gather| R["Record<br/>a few maps"]
+    R -->|"infer(prior)"| S["Sky<br/>mean, variance"]
+    S -->|predict| E
+    S -->|"calibrate, whiten"| E
+    R --> Q["coadd · detect · measure<br/>residual · change"]
+```
+
+## The Names
+
+| Name | What it is |
+|---|---|
+| [`Exposure`](../reference/experimental-record.md#torchsky.experimental.record.Exposure) | Calibrated values, their variance, where they point, the filter, and the blur |
+| [`Response`](../reference/experimental-record.md#torchsky.experimental.record.Response) | The blur, in the instrument's own pixels |
+| [`Record`](../reference/experimental-record.md#torchsky.experimental.record.Record) | The sums of many exposures, per filter |
+| [`Sky`](../reference/experimental-record.md#torchsky.experimental.record.Sky) | An estimate of the sky as the telescope passes it, with its variance |
+| [`gather`](../reference/experimental-record.md#torchsky.experimental.record.gather) | From exposures to a record |
+| [`infer`](../reference/experimental-record.md#torchsky.experimental.record.infer) | From a record and a prior to a sky |
+| [`predict`](../reference/experimental-record.md#torchsky.experimental.record.predict) | From a sky to the pixels of any exposure |
+| [`calibrate`](../reference/experimental-record.md#torchsky.experimental.record.calibrate) | From exposures and a sky to better pointings, gains and backgrounds |
+| [`whiten`](../reference/experimental-record.md#torchsky.experimental.record.whiten) | From exposures and a sky to exposures without the noise that they share |
+
+Records add and subtract. `record + gather(tonight, target)` is the record of all
+nights, and `record - gather([bad], target)` takes one exposure out again.
+
+## A First Record
+
+Six exposures of two blended stars, each moved and turned, go into one record.
+The record then finds the stars, solves their fluxes together, makes an image,
+and predicts an exposure that it has not seen.
+
+<!-- docs: run -->
+```python
+import math
+
+import torch
+
+from torchsky.experimental.record import Exposure, Positive, Response, gather, infer, predict
+from torchsky.experimental.render import PSFModes
+from torchsky.map import plan
+from torchsky.wcs import WCS
+
+PIXEL, SIGMA, NOISE = 0.06, 0.9, 0.4  # arcsec; width of the blur in pixels; noise of a value
+ra = torch.tensor([150.0, 150.0 + 0.15 / 3600], dtype=torch.float64)
+dec = torch.tensor([2.0, 2.0], dtype=torch.float64)
+flux = torch.tensor([0.40, 0.15], dtype=torch.float64)  # in MJy/sr times arcsec^2
+
+
+def expose(i):
+    """A detector of 48 x 48 pixels, moved and turned for every exposure."""
+    c, s = (PIXEL / 3600 * f(math.radians(15.0 * i)) for f in (math.cos, math.sin))
+    header = {
+        "NAXIS": 2, "NAXIS1": 48, "NAXIS2": 48,
+        "CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN",
+        "CRPIX1": 24.5, "CRPIX2": 24.5,
+        "CRVAL1": 150.0 + 7e-6 * i, "CRVAL2": 2.0 - 5e-6 * i,
+        "CD1_1": -c, "CD1_2": s, "CD2_1": s, "CD2_2": c,
+    }
+    noise = torch.randn(48, 48, generator=torch.Generator().manual_seed(i))
+    data = NOISE * noise.double()
+    x, y = WCS(header).world_to_pixel(ra, dec)
+    edges = torch.arange(49, dtype=torch.float64) - 0.5
+    for f, u, v in zip(flux, x, y, strict=True):  # each star, integrated over every pixel
+        a, b = (torch.special.ndtr((edges - p) / SIGMA).diff() for p in (v, u))
+        data += f / PIXEL**2 * a[:, None] * b
+    blur = Response(PSFModes.gaussian(SIGMA, oversample=4))
+    return Exposure(data, torch.full_like(data, NOISE**2), header, blur, "F277W")
+
+
+exposures = [expose(i) for i in range(6)]
+target = plan(exposures, pixel_scale_arcsec=0.03)
+record = gather(exposures, target)
+assert record.read_error("F277W") < 1e-3  # the cells are small enough for this blur
+
+found = record.detect("F277W", snr=10)  # the matched filter over all exposures together
+assert found["snr"].numel() == 1  # the stars are too close to be two peaks
+stars = record.measure("F277W", ra, dec)  # but solved together, both fluxes are right
+assert torch.all((stars.flux - flux).abs() < 4 * stars.error)
+
+sky = infer(record, Positive())  # an image of the sky that is never negative
+new = expose(7)
+left = (new.data - predict(sky, new)) / NOISE  # an exposure that the record has not seen
+assert 0.9 < float(left.std()) < 1.1
+
+longer = record + gather([new], target)  # the old exposures are not opened again
+assert longer.count == (7,)
+```
+
+`gather` reads the exposures one at a time. A generator that opens files keeps
+one exposure in memory, however many there are.
+
+## Open Real Exposures
+
+A record takes tensors, so any reader works. This opens a calibrated JWST NIRCam
+exposure with [torchfits](https://github.com/astroai/torchfits), with the public
+[library of blur tables](https://www.stsci.edu/~jayander/JWST1PASS/LIB/PSFs/STDPSFs/)
+for its detector.
+
+```python
+# fragment: needs JWST files; `files` lists *_cal.fits exposures and `table` a STDPSF file
+import torch
+import torchfits
+
+from torchsky.experimental.record import Exposure, Response, gather
+from torchsky.experimental.render import PSFModes
+from torchsky.map import plan
+
+blur = Response(
+    PSFModes(torchfits.read(table).float().mean(0, keepdim=True), oversample=4, pixel_integrated=True)
+)
+
+
+def open_exposure(path):
+    data, flags, photons, reads = (torchfits.read(path, hdu=i) for i in (1, 3, 5, 6))
+    keep = ((flags.long() & 1) == 0) & torch.isfinite(data) & torch.isfinite(photons) & (reads > 0)
+    level, light = data[keep].median(), photons[keep].median()  # of a blank pixel: value, photon noise
+    header = dict(torchfits.read_header(path, 1))
+    return Exposure(
+        data.float() - level, reads.float() + light, header, blur, "F277W", keep, photon=light / level
+    )
+
+
+target = plan([open_exposure(f) for f in files], pixel_scale_arcsec=0.032)
+record = gather((open_exposure(f) for f in files), target)
+```
+
+The variance is that of a pixel without a source, and `photon` is what each unit of light
+adds to it. A prior that knows a sky, and `calibrate`, count this photon noise from the
+sky. Never take it from the value itself: one that happens to be low would get a small
+variance, and faint fluxes would come out too low.
+
+[An example](../published-examples/jwst_learned_sky.py) fetches nine such exposures of
+SMACS 0723 in three filters, and turns them into one sky.
+
+## Recipes
+
+### Choose a Prior
+
+A prior is any callable that takes a record and returns a mean and a variance.
+
+| Prior | Use it when |
+|---|---|
+| [`Learned`](learned-prior.md) | You want the least error, in all filters at once, with its size. Two small networks know what skies look like. |
+| [`Positive`](../reference/experimental-record.md#torchsky.experimental.record.Positive) | You want the data alone to speak. The sky is never negative; it has no variance. |
+| [`Around`](../reference/experimental-record.md#torchsky.experimental.record.Around) | You have a sky with a variance: a fitted model, last year's, or a smooth guess. The data correct it where they know better. |
+| Your own | You have another model or network that turns the sums into a sky. |
+
+The steps that `Positive` needs grow with the light. Its default of 40 is for light up to
+about ten times the noise over one blur. Take `Positive(320)` up to a ratio of 50, and 640
+to 2,560 steps for brighter stars. More steps change nothing at faint light.
+
+A second pass removes most of what the first one approximated. Use it when
+sources are brighter than about a hundred times their noise. The record knows the sky
+that it was gathered about, so the prior stays the same.
+
+```python
+# fragment: `exposures` and `target` as above; `old` is a Sky with a variance
+from torchsky.experimental.record import Around, gather, infer
+
+new = infer(gather(exposures, target, sky=old), Around(old))
+new = infer(gather(exposures, target, sky=new), Around(old))
+```
+
+### Measure Fluxes Under a Model
+
+`measure` solves all blends together. Pass a sky that describes everything that is
+not in your list, such as the galaxy under your stars. The fluxes are then measured
+on what this sky leaves, and the data correct its errors to first order.
+
+```python
+# fragment: `record` as above; `model` is a Sky without the listed sources
+stars = record.measure("F277W", ra, dec, sky=model)
+print(stars.flux, stars.error)  # an infinite error: the data cannot tell this source apart
+```
+
+The errors count the photon noise of the light that the record knows. Gather it about a sky
+that has your sources, `gather(exposures, target, sky=sky)`, so that their own light counts.
+
+### Fix Pointing, Gain and Background
+
+`calibrate` compares each exposure with a sky and corrects four numbers: the shift
+along both axes, the gain, and the background.
+
+```python
+# fragment: `exposures`, `target` and `sky` as above
+from torchsky.experimental.record import calibrate, gather
+
+exposures, table = calibrate(exposures, sky, gain_error=0.02, reject=5.0)
+print(table["dx_arcsec"], table["dx_arcsec_error"], table["rejected"])
+record = gather(exposures, target, sky=sky)
+```
+
+### Take Out Noise That Stays on the Detector
+
+A part of the noise can stay on the pixels of a detector from one exposure to the next,
+such as the noise of the dark frame that was subtracted from all of them. A record takes
+it for new noise each time. Exposures that look at one place with the same pixels then
+agree on light that is not there.
+
+`whiten` finds this part where the same pixels look at different places, and takes from
+each exposure what the others tell about it.
+
+<!-- docs: run -->
+```python
+from dataclasses import replace
+
+import torch
+
+from torchsky.experimental.record import Exposure, Positive, Response, gather, infer, whiten
+from torchsky.experimental.render import PSFModes
+from torchsky.map import plan
+
+NEW, KEPT = 0.4, 0.3  # noise that is new in every exposure, and noise that stays on the pixels
+blur = Response(PSFModes.gaussian(0.9, oversample=4))
+chance = torch.Generator().manual_seed(0)
+pattern = KEPT * torch.randn(128, 128, generator=chance)
+
+
+def expose(i):
+    """A blank sky, half an arcsecond further on in every exposure."""
+    header = {
+        "NAXIS": 2, "NAXIS1": 128, "NAXIS2": 128,
+        "CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN",
+        "CRPIX1": 64.5, "CRPIX2": 64.5, "CRVAL1": 150.0, "CRVAL2": 2.0 + 0.5 / 3600 * i,
+        "CD1_1": -0.06 / 3600, "CD1_2": 0.0, "CD2_1": 0.0, "CD2_2": 0.06 / 3600,
+    }
+    data = pattern + NEW * torch.randn(128, 128, generator=chance)
+    return Exposure(data, torch.full_like(data, NEW**2), header, blur, "F277W")
+
+
+exposures = [expose(i) for i in range(6)]
+target = plan(exposures, pixel_scale_arcsec=0.03)
+sky = infer(gather(exposures, target), Positive())
+better, share = whiten(exposures, sky)
+
+part = KEPT**2 / (NEW**2 + KEPT**2)  # 0.36 of the variance is not new
+assert abs(float(share.diagonal().mean()) - part) < 0.05
+before, after = (torch.stack([e.data for e in es]).std() for es in (exposures, better))
+assert float(after) < 0.9 * float(before)
+```
+
+How much it is depends on the filter and the exposure time. JWST saw each of two star
+fields seven or eight times per filter. All these exposures tell the pattern, three of them
+make the sky, and others check it:
+
+| Exposures | Share of the variance that is not new | Squared error of the sky, with `whiten` over without it |
+|---|---|---|
+| Long, F277W | 36 to 37% | 0.64 to 0.97 |
+| Long, F444W | 24 to 25% | 0.75 to 1.03 |
+| Shorter, F300M and F360M | 13 to 14% | 0.91 to 0.99 |
+| Shorter, F444W | 6 to 7% | 0.98 to 1.02 |
+| Below 2.4 micrometres | 1 to 4% | Not measured |
+
+The last column runs over six classes of brightness. The gain is largest at a signal-to-noise
+ratio between 3 and 10. It fades at bright sources, whose own photons make most of the noise.
+
+- **Give all exposures of a detector**, of every filter and field that one sky covers. What
+  they do not share stays as it is, so filters and detectors can be mixed.
+- **Every array must begin at the same pixel of the detector.** For cutouts, fill the rest
+  with values that the mask leaves out.
+- **Give the exposures as they came.** The second time, `whiten` would find only what the
+  first call could not tell.
+- **Dither.** What exposures of one filter share at one place looks like light, so
+  `whiten` leaves it in. It raises their variance instead, so that their sum does not claim
+  more than it knows. How much they share shows at the highest frequencies of the pixels,
+  where the blur lets almost no light through. Two such exposures alone give 37% for F277W
+  and 24% for F444W in the first star field, as all eight do in the table.
+
+### Find What Changed
+
+Two epochs rarely sample the sky at the same places, so subtracting their images
+leaves artefacts at every bright source. `change` compares what one sky leaves
+in both records instead, even through two different blurs. The noise of both adds up,
+with the photon noise of the light of this sky.
+
+```python
+# fragment: `before` and `after` are lists of exposures; `sky` was fitted to both together
+from torchsky.experimental.record import gather
+
+early, late = (gather(e, target, sky=sky) for e in (before, after))
+change = late.change(early, sky)
+appeared = change.detect("F277W", snr=6)
+vanished = change.detect("F277W", snr=6, negative=True)
+```
+
+An error of this sky, however small, can pass for a change beside a very bright source:
+in simulated fields a few appear at 6 to 18 sigma, all within about five cells of a
+source that is itself measured at 1,000 sigma or more. Look twice at what is found there.
+
+### A Blur That Changes Over the Detector
+
+Give the blur as several tables and a function that returns their coefficients at
+any pixel. Table 0 is the blur itself, the others change its shape.
+
+```python
+# fragment: `tables` has shape (3, M, M), four samples per pixel
+import torch
+
+from torchsky.experimental.record import Response
+from torchsky.experimental.render import PSFModes
+
+
+def coefficients(x, y):
+    return torch.stack([torch.ones_like(x), x / 1024 - 1, y / 1024 - 1], -1)
+
+
+blur = Response(PSFModes(tables, oversample=4, pixel_integrated=True), coefficients)
+```
+
+Exposures of one filter may each bring their own blur, for example because the
+telescope rolled between visits. The record writes them all with as few kernels as
+reproduce every blur to 0.1%.
+
+A sky can only predict an exposure whose blur went into its record. To compare a new
+visit with the sky of an older one, gather its exposures too and mask all their values:
+
+```python
+# fragment: `old` and `new` are the exposures of two visits
+from dataclasses import replace
+
+import torch
+
+from torchsky.experimental.record import Positive, calibrate, gather, infer
+
+blurs = [replace(e, mask=torch.zeros_like(e.data, dtype=torch.bool)) for e in new]
+sky = infer(gather([*old, *blurs], target), Positive())
+new, table = calibrate(new, sky)
+```
+
+## Accuracy
+
+| Step | Error | What to do |
+|---|---|---|
+| Reading a sky between cells | 0.05% with three cells across the blur; [`read_error`](../reference/experimental-record.md#torchsky.experimental.record.Record.read_error) gives it for yours | Plan smaller cells |
+| Adding values to the sums | About 1% of a source | Gather a second time with `sky=`; the error then acts only on the difference from this sky |
+| Adding variances that hold the photon noise of a bright source, which change fast from pixel to pixel | The stated error of its flux is up to 7% too small with 3.2 cells across the blur, 2% with 4.5 | Tell this noise as `photon`, or plan smaller cells |
+| Writing blurs with shared kernels | At most 0.1% (root sum of squares) | None |
+| Turning and scaling the blur at one point of the detector | The change of pixel scale over the detector, often below 1% | Add tables with coefficients |
+
+## Tests on Real Exposures
+
+Nine JWST NIRCam exposures of the galaxy cluster SMACS 0723 in F277W went into a
+record with cells of 0.032 arcsec, gathered about its own first sky for the three
+chi-square tests. The scripts are in campaign `sky_record` of
+[torchsky-harness](https://github.com/astroai/torchsky-harness).
+
+| Test | Result |
+|---|---|
+| Change of chi-square when 200 sources of signal-to-noise near 40 are added, record against pixels | 334,722 against 334,738: 0.005% apart |
+| The same from moving the whole sky by 0.6 milliarcsec | 12,393 against 12,794: 3% apart |
+| The same from a ripple of 1% in the light of every source | 684 against 696: 2% apart |
+| Fluxes of 18 sources, against [`profile_crowded_field`](../reference/catalogs.md#torchsky.catalogs.profile_crowded_field) on the pixels | 0.05 standard deviations apart in the median, with a scatter of 0.23 |
+| The same for 137 sources in the crowded middle of the cluster | 0.08 standard deviations apart in the median, with a scatter of 0.22 |
+
+## Pitfalls
+
+- **Raw values only.** The noise must be independent between values. Gather
+  calibrated exposures, not images that were resampled before. For noise that stays on the
+  pixels of the detector there is [`whiten`](#take-out-noise-that-stays-on-the-detector).
+- **Leave room.** Values near the border of the target are left out. Plan a target
+  that reaches beyond your area by half the width of the blur.
+- **A coadd is for looking.** [`Record.coadd`](../reference/experimental-record.md#torchsky.experimental.record.Record.coadd)
+  gives an image, but its neighbouring cells have correlated noise. Fit the record.
+- **A fit is only as good as its blur.** A table that ends too early leaves the
+  light of its wings to the neighbours. In crowded places this can matter more than
+  the noise.
+
+## See Also
+
+- [Scenes](scenes.md): operators, and a sky of points and Gaussians fitted to many
+  exposures.
+- [PSF conventions](psf-conventions.md): how blur tables are oriented and normalised.
+- [Coadds](../maps/coadds.md): weighted images from resampled exposures.
+- Reference: [`torchsky.experimental.record`](../reference/experimental-record.md).

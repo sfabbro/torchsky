@@ -9,6 +9,7 @@ import torch
 from torch import Tensor
 
 from torchfits import read
+from ..._robust import nan_median_and_sigma
 from ...quality import QualityBit
 from ..quality import DQPolicy
 from .base import MaskWeightOp
@@ -21,6 +22,24 @@ from ...device import _to
 class ExplicitMaskWeightOp(MaskWeightOp):
     def __init__(self, *, name: str = "explicit_mask_weight") -> None:
         super().__init__(name=name, learned=False)
+
+
+def _full_precision(plane: Tensor, device: torch.device) -> Tensor:
+    """A float32 or float64 plane on ``device`` in its own precision.
+
+    A weight or variance can leave the range of float32 before its image is calibrated.
+    """
+    if plane.dtype != torch.float64:
+        return _to(plane, device=device, dtype=torch.float32)
+    if device.type != "mps":
+        return plane.to(device=device)
+    narrow = plane.to(dtype=torch.float32)
+    if bool((torch.isfinite(plane) & ~torch.isfinite(narrow)).any()):
+        raise ValueError(
+            "MPS has no float64, and a weight or variance is outside the range of "
+            "float32; give the data in another unit"
+        )
+    return narrow.to(device=device)
 
 
 def _load_or_validate_aux_plane(
@@ -43,7 +62,7 @@ def _load_or_validate_aux_plane(
         raise ValueError(f"{label} shape must match the observation image shape")
     if preserve_integer and not plane.is_floating_point():
         return plane.to(device=device)
-    return _to(plane, device=device, dtype=torch.float32)
+    return _full_precision(plane, device)
 
 
 def load_image_observation_dq(
@@ -72,11 +91,7 @@ def load_image_observation_dq(
     for name in ("var_poisson", "var_rnoise", "var_flat"):
         component = getattr(obs, name, None)
         if isinstance(component, Tensor):
-            component_t = _to(
-                validate_image_plane_2d(component),
-                device=device,
-                dtype=torch.float32,
-            )
+            component_t = _full_precision(validate_image_plane_2d(component), device)
             if tuple(component_t.shape) != image_shape:
                 raise ValueError(
                     "Variance component shape must match the observation image shape"
@@ -146,10 +161,8 @@ def load_image_observation_weight_map(
             total_var = torch.zeros(image_shape, dtype=torch.float32, device=device)
             valid_var = torch.ones(image_shape, dtype=torch.bool, device=device)
             for vp in var_planes:
-                vp_t = _to(
-                    validate_image_plane_2d(torch.as_tensor(vp)),
-                    device=device,
-                    dtype=torch.float32,
+                vp_t = _full_precision(
+                    validate_image_plane_2d(torch.as_tensor(vp)), device
                 )
                 if tuple(vp_t.shape) != image_shape:
                     raise ValueError(
@@ -209,12 +222,12 @@ def load_image_observation_weight_map(
             factor = exptime_f * exptime_f if weight_type == "expsq" else exptime_f
             weight_map = weight_map * float(factor)
     elif weight_type == "background":
-        finite_vals = image[torch.isfinite(image)].to(dtype=torch.float32)
+        finite_vals = _full_precision(image[torch.isfinite(image)], device)
         if finite_vals.numel() >= 2:
-            med = torch.median(finite_vals)
-            mad = torch.median(torch.abs(finite_vals - med))
-            sigma = float(mad.item()) * 1.482602218505602
-            if math.isfinite(sigma) and sigma > 1e-12:
+            sigma = float(nan_median_and_sigma(finite_vals)[1])
+            if math.isfinite(sigma) and sigma > 0.0:
+                if device.type != "mps":
+                    weight_map = weight_map.to(dtype=torch.float64)
                 weight_map = weight_map * float(1.0 / (sigma * sigma))
 
     mask = _load_or_validate_aux_plane(

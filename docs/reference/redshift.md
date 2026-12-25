@@ -27,6 +27,7 @@ namespace `torchsky.redshift` unless the group text says otherwise.
         - apply_redshift
         - apply_redshift_f_lambda
         - beta_from_redshift
+        - cmb_redshift_from_heliocentric
         - compose_rapidities
         - convert_velocity_kind
         - dimming_f_lambda

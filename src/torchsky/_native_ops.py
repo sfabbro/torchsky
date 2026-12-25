@@ -63,6 +63,10 @@ _SCHEMAS: dict[str, str] = {
         "Tensor(a!) out_numer, Tensor(b!) out_weight, Tensor(c!) out_variance_weight, "
         "bool with_variance) -> int"
     ),
+    "separable_sample": (
+        "(Tensor planes, Tensor variance, Tensor x, Tensor y, int kernel, float b=0.0, "
+        "float c=0.0) -> Tensor"
+    ),
 }
 
 _PYTHON_SCHEMAS: dict[str, str] = {

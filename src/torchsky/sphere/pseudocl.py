@@ -15,7 +15,8 @@ import torch
 from torch import Tensor
 
 from . import spectral as _spectral
-from .sht import CARGeometry, SHTBackend, _wigner_sequence, analyze, synthesize
+from ._modes import wigner_d_sequence
+from .sht import CARGeometry, SHTBackend, analyze, synthesize
 from ..device import _as_tensor, _to
 
 
@@ -703,13 +704,8 @@ def _wigner_values(
     )
     ell_min = max(abs(first_spin), abs(second_spin))
     if ell_min <= lmax:
-        values[ell_min:] = _wigner_sequence(
-            ell_min,
-            lmax,
-            first_spin,
-            second_spin,
-            torch.acos(nodes),
-        )
+        theta = torch.acos(nodes)
+        values[ell_min:] = wigner_d_sequence(lmax, first_spin, second_spin, theta)
     return values
 
 

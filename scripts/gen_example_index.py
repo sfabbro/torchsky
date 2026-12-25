@@ -131,7 +131,11 @@ REAL_SCENARIOS: list[tuple[str, str, list[tuple[str, str]]]] = [
             (
                 "jwst_smacs0723_coadd",
                 "Four SMACS 0723 dithers coadded with Lanczos3 and drizzle, checked against MAST",
-            )
+            ),
+            (
+                "jwst_learned_sky",
+                "SMACS 0723 in three filters: one sky from nine exposures, with its error",
+            ),
         ],
     ),
     (
@@ -445,10 +449,11 @@ def make_thumbnails(only: list[str] | None = None) -> int:
                         (THUMB_WIDTH, height), Image.Resampling.LANCZOS
                     )
                 target = THUMBS / f"{name}.png"
-                for colors in (128, 64, 32):
-                    image.quantize(colors=colors, dither=Image.Dither.NONE).save(
-                        target, optimize=True
-                    )
+                for colors in (256, 128, 64, 32):
+                    # rare colours keep their place, and dithering hides steps in a smooth sky
+                    palette = image.quantize(colors, Image.Quantize.FASTOCTREE)
+                    small = image.quantize(colors, palette=palette)
+                    small.save(target, optimize=True)
                     if target.stat().st_size < THUMB_MAX_BYTES:
                         break
             print(

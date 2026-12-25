@@ -2413,9 +2413,8 @@ def band_readout(
     )
     sig = sigma_maps(samp, phi, pitch, scales) if samp is not None else circ
     s_star, alpha = supported_resolution(sig, scales, alpha_max)
-    s_med = (
-        float(np.nanmedian(s_star[cov].numpy())) if bool(cov.any()) else float("nan")
-    )
+    native = s_star[cov & torch.isfinite(s_star)]
+    s_med = float(np.median(native.numpy())) if native.numel() else float("nan")
     s_use = s_med if resolution == "auto" else float(resolution)
     sm = Smoother(N, pitch, s_use, dtype=torch.float64)
     A_fit = op.A_fit.cpu().double()

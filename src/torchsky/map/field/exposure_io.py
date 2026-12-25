@@ -27,7 +27,7 @@ import torchfits
 from torch import Tensor
 
 from ...device import _to
-from ...wcs import WCS
+from ...wcs.core import _sky_wcs
 from ..quality import DQPolicy
 from .observation_ops import copy_header_with_crop
 from .types import (
@@ -548,7 +548,7 @@ def _world_function(header: dict, detector_to_sky: DetectorToSkyTransform | None
     """Zero-based full-detector ``(x, y)`` to ``(lon, lat)`` degrees, float64 on the CPU."""
     if detector_to_sky is not None:
         return detector_to_sky.pixel_to_world
-    wcs = WCS(header)
+    wcs = _sky_wcs(header)
     return wcs.pixel_to_world
 
 

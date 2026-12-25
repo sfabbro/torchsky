@@ -121,10 +121,10 @@ def test_item_gradients_against_finite_differences():
             h = 1e-6
             with torch.no_grad():
                 par.data.reshape(-1)[j] += h
-            fp = float(val())
+            fp = float(val().detach())
             with torch.no_grad():
                 par.data.reshape(-1)[j] -= 2 * h
-            fm = float(val())
+            fm = float(val().detach())
             with torch.no_grad():
                 par.data.reshape(-1)[j] += h
             fd = (fp - fm) / (2 * h)

@@ -16,12 +16,60 @@ import torch
 from torch import Tensor
 
 from ...sphere.spectral import _alm_ell_array
+from ...sphere._spectral_layout import _alm_m_array
 from ..operators.bundle import ObservationOperatorBundle
 from ..scenes import (
     SceneRepresentation,
 )
 from ..target import TargetRenderSpec
 from ...device import _as_tensor, _to
+
+
+def _coefficient_multiplicity(lmax: int, mmax: int) -> Tensor:
+    """1 for ``m = 0`` and 2 for ``m > 0``, in alm order.
+
+    The coefficients of a real sky have ``E|a_lm|^2 = C_l``. That is one real
+    number of variance ``C_l`` at ``m = 0``, and a real and an imaginary part of
+    variance ``C_l / 2`` each at ``m > 0``: ``-2 ln p`` is ``|a|^2 / C_l`` and
+    ``2 |a|^2 / C_l``.
+    """
+    return 1.0 + (_alm_m_array(lmax, mmax) > 0).to(dtype=torch.float64)
+
+
+def _variance_floor(variances: Tensor, min_variance: float | None) -> float:
+    """``min_variance``, or the smallest variance float64 tells from zero next to the largest."""
+    if min_variance is not None:
+        floor = float(min_variance)
+        if not floor >= 0.0:
+            raise ValueError("min_variance must be non-negative")
+        return floor
+    largest = float(variances.max())
+    if not largest > 0.0:
+        raise ValueError(
+            "the prior spectrum has no positive power; pass min_variance to hold "
+            "every coefficient near zero"
+        )
+    return torch.finfo(torch.float64).eps * largest
+
+
+def _whitening_factor(covariance: Tensor, *, name: str) -> Tensor:
+    """``W`` with ``W^H W = covariance^-1``, for one matrix or a stack of them.
+
+    ``W`` is the inverse of the lower Cholesky factor, taken after the rows and
+    columns are divided by the standard deviations, so the unit does not matter.
+    """
+    std = torch.diagonal(covariance, dim1=-2, dim2=-1).real.sqrt()
+    if not bool((torch.isfinite(std) & (std > 0)).all()):
+        raise ValueError(f"{name} must have a positive diagonal")
+    correlation = covariance / (std[..., :, None] * std[..., None, :])
+    factor, info = torch.linalg.cholesky_ex(correlation)
+    if bool((info != 0).any()):
+        raise ValueError(f"{name} is not positive definite; add variance with jitter")
+    eye = torch.eye(
+        covariance.shape[-1], dtype=covariance.dtype, device=covariance.device
+    ).expand_as(covariance)
+    inverse = torch.linalg.solve_triangular(factor, eye, upper=False)
+    return inverse / std[..., None, :]
 
 
 def harmonic_degree_diagonal(
@@ -64,11 +112,12 @@ def build_harmonic_degree_prior_operator(
     include_monopole: bool = True,
     apply_noise: ApplyNoiseFn | None = None,
 ) -> BoundObservationOperator:
-    """Bind a power-law harmonic prior ``amplitude * (l + ell_offset) ** -power``.
+    """Bind a power-law penalty on spherical-harmonic coefficients.
 
-    Whitens spherical-harmonic coefficients by the inverse square root of the
-    degree-dependent variance. ``reference_state`` fixes the coefficient layout
-    and dtype; ``include_monopole`` controls the ``l = 0`` mode.
+    The operator multiplies the coefficients of degree ``l`` by ``amplitude *
+    (l + ell_offset) ** power``, so a positive ``power`` prefers a smooth map.
+    ``reference_state`` fixes the coefficient layout and dtype. The ``l = 0``
+    coefficient has weight 1 with ``include_monopole``, else 0 (no penalty).
     """
     state = torch.as_tensor(reference_state)
     if state.ndim == 1:
@@ -118,8 +167,9 @@ def harmonic_dense_covariance(
     """Dense squared-exponential covariance over harmonic coefficient index.
 
     Entries are ``amplitude * exp(-0.5 * (dl / ell_correlation_length) ** 2)``
-    plus ``diagonal_jitter`` on the diagonal, for coefficients up to ``lmax``
-    and ``mmax``. Returns a ``(nalm, nalm)`` tensor.
+    for coefficients up to ``lmax`` and ``mmax``, and the diagonal is raised by
+    the fraction ``diagonal_jitter`` of ``amplitude``. Returns a ``(nalm,
+    nalm)`` tensor.
     """
     ll = int(lmax)
     mm = int(ll if mmax is None else mmax)
@@ -134,7 +184,7 @@ def harmonic_dense_covariance(
     cov = float(amplitude) * torch.exp(
         -0.5 * torch.square(delta / float(ell_correlation_length))
     )
-    cov = cov + float(diagonal_jitter) * torch.eye(
+    cov = cov + float(amplitude) * float(diagonal_jitter) * torch.eye(
         int(cov.shape[0]),
         dtype=cov.dtype,
         device=cov.device,
@@ -148,10 +198,19 @@ def harmonic_cl_diagonal(
     cls: Tensor,
     mmax: int | None = None,
     beam_transfer: Tensor | None = None,
-    min_variance: float = 1.0e-8,
+    min_variance: float | None = None,
     dtype: torch.dtype = torch.float32,
     device: torch.device | None = None,
 ) -> Tensor:
+    """Weights that whiten the harmonic coefficients of a real sky of spectrum ``cls``.
+
+    The weight is ``1 / sqrt(C_l)`` at ``m = 0`` and ``sqrt(2 / C_l)`` at ``m >
+    0``, where the real and imaginary parts have variance ``C_l / 2`` each: the
+    squared norm of the weighted coefficients is ``-2 ln p`` up to a constant.
+    ``beam_transfer`` multiplies ``C_l`` by the squared beam. Variances below
+    ``min_variance`` are raised to it; by default that is ``2.2e-16`` of the
+    largest one, so a degree without power is held at zero in any unit.
+    """
     ll = int(lmax)
     mm = int(ll if mmax is None else mmax)
     if ll < 0:
@@ -169,9 +228,10 @@ def harmonic_cl_diagonal(
                 "beam_transfer must be a 1D spectrum with length >= lmax+1"
             )
         variance_l = variance_l * torch.square(beam_t[: ll + 1])
-    variance_l = torch.clamp(variance_l, min=float(min_variance))
+    variance_l = torch.clamp(variance_l, min=_variance_floor(variance_l, min_variance))
     ell = _alm_ell_array(ll, mm).to(device=variance_l.device)
-    diagonal = torch.rsqrt(variance_l.index_select(0, ell))
+    multiplicity = _coefficient_multiplicity(ll, mm).to(device=variance_l.device)
+    diagonal = torch.sqrt(multiplicity / variance_l.index_select(0, ell))
     return diagonal.to(dtype=dtype)
 
 
@@ -180,49 +240,39 @@ def build_harmonic_dense_prior_operator(
     covariance: Tensor,
     *,
     apply_noise: ApplyNoiseFn | None = None,
-    jitter: float = 1.0e-8,
+    jitter: float = 0.0,
 ) -> BoundObservationOperator:
     """Bind a Gaussian harmonic prior from a dense coefficient covariance.
 
-    The precision ``(covariance + jitter * I) ** -1`` is factorised once by
-    Cholesky and applied as a matrix operator on the flattened coefficients.
+    The operator applies ``W`` with ``W^H W = (covariance + jitter * I)^-1`` to
+    the flattened coefficients ``a``, so the penalty ``|W a|^2`` is ``a^H
+    (covariance + jitter * I)^-1 a``. ``jitter`` is a variance in the unit of
+    ``covariance``. A state of shape ``(2, nalm)`` takes a covariance of
+    ``(2 * nalm, 2 * nalm)``, or one of ``(nalm, nalm)`` for both rows.
     """
     state = torch.as_tensor(reference_state)
     covariance_t = torch.as_tensor(covariance)
+    nstate = int(state.numel())
     if state.ndim == 1:
-        nstate = int(state.numel())
         if covariance_t.shape != (nstate, nstate):
             raise ValueError("covariance shape must match flattened harmonic state")
-        eye = torch.eye(nstate, dtype=covariance_t.dtype, device=covariance_t.device)
-        precision = torch.linalg.inv(covariance_t + float(jitter) * eye)
-        factor = torch.linalg.cholesky(precision)
-        return build_state_matrix_operator(
-            state,
-            factor,
-            apply_noise=apply_noise,
-        )
-    if state.ndim == 2 and int(state.shape[0]) == 2:
+    elif state.ndim == 2 and int(state.shape[0]) == 2:
         nalm = int(state.shape[1])
         if covariance_t.shape == (nalm, nalm):
             covariance_t = torch.block_diag(covariance_t, covariance_t)
-        elif covariance_t.shape != (2 * nalm, 2 * nalm):
+        elif covariance_t.shape != (nstate, nstate):
             raise ValueError(
                 "spin-harmonic covariance must have shape (nalm, nalm) or (2*nalm, 2*nalm)"
             )
-        eye = torch.eye(
-            int(covariance_t.shape[0]),
-            dtype=covariance_t.dtype,
-            device=covariance_t.device,
+    else:
+        raise ValueError(
+            "reference_state for dense harmonic prior must be shape (nalm,) or (2, nalm)"
         )
-        precision = torch.linalg.inv(covariance_t + float(jitter) * eye)
-        factor = torch.linalg.cholesky(precision)
-        return build_state_matrix_operator(
-            state,
-            factor,
-            apply_noise=apply_noise,
-        )
-    raise ValueError(
-        "reference_state for dense harmonic prior must be shape (nalm,) or (2, nalm)"
+    eye = torch.eye(nstate, dtype=covariance_t.dtype, device=covariance_t.device)
+    return build_state_matrix_operator(
+        state,
+        _whitening_factor(covariance_t + float(jitter) * eye, name="covariance"),
+        apply_noise=apply_noise,
     )
 
 
@@ -233,15 +283,17 @@ def build_harmonic_cl_prior_operator(
     cls: Tensor | tuple[Tensor, Tensor] | list[Tensor],
     mmax: int | None = None,
     beam_transfer: Tensor | tuple[Tensor, Tensor] | list[Tensor] | None = None,
-    min_variance: float = 1.0e-8,
+    min_variance: float | None = None,
     apply_noise: ApplyNoiseFn | None = None,
 ) -> BoundObservationOperator:
     """Bind a Gaussian harmonic prior with a per-multipole angular power spectrum.
 
-    The returned operator whitens spherical-harmonic coefficients by
-    ``1/sqrt(C_l)`` (optionally times a beam transfer function), for use as a
-    regulariser in a joint solve. ``reference_state`` fixes the coefficient
-    layout and dtype; ``min_variance`` floors the per-mode variance.
+    The operator whitens the coefficients of a real sky of power ``C_l``, or
+    ``C_l`` times the square of ``beam_transfer`` (see
+    :func:`harmonic_cl_diagonal`). Next to data blocks weighted by their inverse
+    noise variance, a joint solve then gives the Wiener filter.
+    ``reference_state`` fixes the coefficient layout and dtype. A degree without
+    power is held at zero; ``min_variance`` sets a larger smallest variance.
     """
     state = torch.as_tensor(reference_state)
     if state.ndim == 1:
@@ -352,11 +404,18 @@ def teb_cls_precision_factors(
     mmax: int | None = None,
     beam_transfer_t: Tensor | None = None,
     beam_transfer_pol: Tensor | None = None,
-    min_variance: float = 1.0e-8,
-    jitter: float = 1.0e-8,
+    min_variance: float | None = None,
+    jitter: float = 0.0,
     dtype: torch.dtype = torch.complex64,
     device: torch.device | None = None,
 ) -> Tensor:
+    """Matrices ``W``, one for each coefficient, that whiten joint T/E/B coefficients.
+
+    ``W^H W`` is the inverse of the 3x3 covariance of the degree, times 2 for
+    ``m > 0`` (see :func:`harmonic_cl_diagonal`), with the beams applied to the
+    spectra. ``min_variance`` plus ``jitter`` is added to the three variances;
+    by default that is ``2.2e-16`` of the largest one. Shape ``(nalm, 3, 3)``.
+    """
     ll = int(lmax)
     mm = int(ll if mmax is None else mmax)
     if ll < 0:
@@ -404,36 +463,20 @@ def teb_cls_precision_factors(
             "beam_transfer_pol must be a 1D spectrum with length >= lmax+1"
         )
 
-    factors_l: list[Tensor] = []
-    eye3 = torch.eye(3, dtype=torch.float64, device=device)
-    for ell in range(ll + 1):
-        cov = torch.tensor(
-            [
-                [
-                    cl_tt[ell] * bt[ell] * bt[ell],
-                    cl_te[ell] * bt[ell] * bp[ell],
-                    cl_tb[ell] * bt[ell] * bp[ell],
-                ],
-                [
-                    cl_te[ell] * bt[ell] * bp[ell],
-                    cl_ee[ell] * bp[ell] * bp[ell],
-                    cl_eb[ell] * bp[ell] * bp[ell],
-                ],
-                [
-                    cl_tb[ell] * bt[ell] * bp[ell],
-                    cl_eb[ell] * bp[ell] * bp[ell],
-                    cl_bb[ell] * bp[ell] * bp[ell],
-                ],
-            ],
-            dtype=torch.float64,
-            device=device,
-        )
-        cov = cov + float(min_variance) * eye3
-        precision = torch.linalg.inv(cov + float(jitter) * eye3)
-        factors_l.append(torch.linalg.cholesky(precision))
-    factors_l_t = torch.stack(factors_l, dim=0)  # (lmax+1, 3, 3)
-    ell = _alm_ell_array(ll, mm).to(device=device)
-    return factors_l_t.index_select(0, ell).to(dtype=dtype)
+    cl_tt, cl_ee, cl_bb, cl_te, cl_tb, cl_eb, bt, bp = (
+        arr[: ll + 1] for arr in (cl_tt, cl_ee, cl_bb, cl_te, cl_tb, cl_eb, bt, bp)
+    )
+    tt, ee, bb = cl_tt * bt * bt, cl_ee * bp * bp, cl_bb * bp * bp
+    te, tb, eb = cl_te * bt * bp, cl_tb * bt * bp, cl_eb * bp * bp
+    added = _variance_floor(torch.stack([tt, ee, bb]), min_variance) + float(jitter)
+    covariance = torch.stack(
+        [tt + added, te, tb, te, ee + added, eb, tb, eb, bb + added], dim=-1
+    ).reshape(ll + 1, 3, 3)
+    factors_l = _whitening_factor(covariance, name="T/E/B covariance")
+    ell = _alm_ell_array(ll, mm).to(device=factors_l.device)
+    multiplicity = _coefficient_multiplicity(ll, mm).to(device=factors_l.device)
+    factors = factors_l.index_select(0, ell) * multiplicity.sqrt()[:, None, None]
+    return factors.to(dtype=dtype)
 
 
 def build_teb_cls_prior_operator(
@@ -449,15 +492,17 @@ def build_teb_cls_prior_operator(
     mmax: int | None = None,
     beam_transfer_t: Tensor | None = None,
     beam_transfer_pol: Tensor | None = None,
-    min_variance: float = 1.0e-8,
-    jitter: float = 1.0e-8,
+    min_variance: float | None = None,
+    jitter: float = 0.0,
     apply_noise: ApplyNoiseFn | None = None,
 ) -> BoundObservationOperator:
     """Bind a joint T/E/B Gaussian prior from auto and cross spectra.
 
-    ``reference_state`` has shape ``(3, nalm)``. The per-multipole 3x3 spectra
-    ``C_l`` (``cls_tt``, ``cls_ee``, ``cls_bb`` and optional cross terms) are
-    converted to precision factors; ``jitter`` regularises singular blocks.
+    ``reference_state`` has shape ``(3, nalm)``. The operator whitens the three
+    coefficients of each ``(l, m)`` together, with the 3x3 covariance made of
+    ``cls_tt``, ``cls_ee``, ``cls_bb`` and the optional cross spectra (see
+    :func:`teb_cls_precision_factors`). ``jitter`` is a variance that makes
+    fully correlated spectra invertible.
     """
     state = torch.as_tensor(reference_state)
     if state.ndim != 2 or int(state.shape[0]) != 3:
@@ -505,7 +550,7 @@ def build_teb_cls_prior_operator(
                 "TEB Cl prior adjoint received data with incompatible shape"
             )
         mapped_t = _to(mapped, dtype=factors.dtype, device=factors.device)
-        adj = torch.einsum("nji,in->jn", torch.conj(factors), mapped_t)
+        adj = torch.einsum("nij,in->jn", torch.conj(factors), mapped_t)
         return _to(adj, dtype=state.dtype, device=state.device)
 
     return BoundObservationOperator(

@@ -1,0 +1,161 @@
+# Measure a PSF
+
+!!! warning "Experimental surface"
+    `torchsky.experimental.psf` is under test. Names, signatures and behaviour
+    may change or disappear without a deprecation period, and no stable
+    namespace re-exports it.
+
+The **point-spread function (PSF)**, the blur of an instrument, decides what a fit
+of the sky can say. Some observatories publish tables of it. From the ground it
+changes with every exposure, and only the stars on that exposure tell it.
+
+`measure_psf` takes one or more exposures and a list of where their sources are. It
+returns a PSF that may change over the detector, finer than the pixels, as a
+[`Response`](../reference/experimental-record.md#torchsky.experimental.record.Response)
+that goes straight into a [record](records.md). It also says how wrong that PSF is at
+a star it never saw.
+
+## How It Works
+
+Pixel \(p\) near star \(i\), which lies at the detector position \(X_i\), holds
+
+\[
+d_p = g_i + \sum_j f_j \sum_m b_m(X_i)\, T_m(p - x_j) + n_p ,
+\]
+
+with a level \(g_i\) and the fluxes \(f_j\) and places \(x_j\) of the star and of
+every listed source beside it. The tables \(T_m\) already contain the pixel. \(T_0\) is
+the blur averaged over the detector, and the others change its shape along Legendre
+polynomials \(b_m\) of the position.
+
+The tables are splines on cells smaller than a pixel. Each star samples them at its own
+place within a pixel, so many stars, or a few stars on several dithered exposures, show
+detail that one star cannot.
+
+The fit starts from a round Moffat profile, or from a table of yours. It then goes back
+and forth: the places, fluxes and levels of the stars given the tables, and the tables
+given the stars. Stars unlike the others, such as close pairs, drop out on the way.
+
+Two choices are left, and the stars make both: how far the tables may leave the start,
+and the order of the polynomials. A part of the stars is left out in turn, and the
+choice that predicts them best is taken. An order is only raised where the lower one is
+clearly worse.
+
+## A First PSF
+
+Thirty stars on one detector, a little wider along one axis than along the other.
+
+<!-- docs: run -->
+```python
+import torch
+
+from torchsky.experimental.psf import StarField, measure_psf
+
+SIDE, LEVEL = 200, 40.0
+r = torch.Generator().manual_seed(1)
+x, y = (torch.rand(30, generator=r, dtype=torch.float64) * SIDE for _ in range(2))
+flux = 10 ** (4 + torch.rand(30, generator=r, dtype=torch.float64))
+
+
+def profile(center, sigma):
+    """A Gaussian integrated over the pixels, for every star."""
+    edges = torch.arange(SIDE + 1, dtype=torch.float64) - 0.5
+    return torch.erf((edges - center[:, None]) / (sigma * 2**0.5)).diff() / 2
+
+
+light = torch.einsum("s,sy,sx->yx", flux, profile(y, 1.3), profile(x, 1.6))
+data = torch.poisson(light + LEVEL, generator=r) - LEVEL
+
+# the variance is that of the background; `photon` adds that of the stars (one electron per unit)
+field = StarField(data, torch.full_like(data, LEVEL), x, y, photon=1.0)
+psf = measure_psf(field, radius=8, max_order=1)
+
+assert psf.order == 0  # the same shape everywhere
+assert psf.error < 0.02
+measured = psf.stars.flux / flux[psf.stars.source]
+assert abs(float(measured.median()) - 1) < 0.01
+```
+
+`psf.at(x, y)` is the table at one detector pixel, and `psf.stars` lists every star with
+its place, flux and misfit, and whether it was used.
+
+## Recipes
+
+### Use It in a Record
+
+```python
+# fragment: `data`, `variance` and `header` are those of the measured exposure
+from torchsky.experimental.record import Exposure, gather
+
+exposure = Exposure(data, variance, header, psf.response, "r")
+record = gather([exposure], target)
+```
+
+### Undersampled Exposures From Space
+
+Where the blur holds from one exposure to the next, measure it on all of them together.
+Each needs its own positions.
+
+```python
+# fragment: lists with one entry per dithered exposure of the same detector
+from torchsky.experimental.psf import StarField, measure_psf
+
+fields = [
+    StarField(d, v, x, y, mask=m, photon=1 / gain)
+    for d, v, x, y, m in zip(images, variances, xs, ys, masks)
+]
+psf = measure_psf(fields, radius=16)
+```
+
+### Start From an Observatory's Table
+
+```python
+# fragment: `table` has four samples per pixel and contains the pixel
+from torchsky.experimental.render import PSFModes
+
+start = PSFModes(table[None], oversample=4, pixel_integrated=True)
+psf = measure_psf(field, radius=16, start=start)
+```
+
+The result keeps to the table where the stars say nothing, for example far out.
+
+## Accuracy
+
+On simulated exposures with a known blur, the root of the summed squares of its error
+over that of the blur, in the median over the detector:
+
+| Exposures | Stars | Error |
+|---|---|---|
+| From the ground: Moffat, 3.6 pixels wide, its shape and width changing over the detector | 123 | 0.7% |
+| From space: four dithers, 1.3 pixels wide, changing likewise | 201 | 0.4% |
+| Diffraction by a pupil with an obstruction and struts, four dithers, 1.3 pixels per λ/D | 222 | 0.1% |
+| Very dense: one listed star per 700 pixels | 398 | 0.5% |
+| A quarter of the stars are unlisted pairs, with cosmic rays and dead columns | 70 | 0.7% |
+
+On two public exposures of CFHT's MegaCam, one of them crowded, the blur predicted the
+bright stars that were left out better than PSFEx and Piff did, at the best of the settings
+tried for each. The lead over PSFEx is small, and PSFEx is about ten times as fast on a
+CPU, or more in a crowded field. The numbers are in
+`campaigns/measured_psf` of [torchsky-harness](https://github.com/astroai/torchsky-harness).
+
+## Pitfalls
+
+- **List the neighbours.** A listed neighbour is fitted along with the star. One that is
+  not listed makes the star look odd, and in crowded places too few normal ones remain.
+- **Choose `radius` for the wings.** Light beyond it is not counted, so fluxes are those
+  within it. With a free level under every star, a faint flat wing cannot be told from
+  background. Give `background=False` if the background was subtracted well.
+- **Leave saturated values out** with `mask`, and list galaxies with `star=False`.
+- **Do not take the variance from the values.** Give that of the background, and
+  `photon`. A variance from the values makes every flux too low.
+- **Positions follow a convention.** Under a round Gaussian window of the width of the
+  blur, its centroid is at zero everywhere. Other software may place an asymmetric star
+  elsewhere, by the same amount for every star at that place.
+- **Colour is not modelled.** The blur is that of the measured stars' mean colour.
+- **The corners need stars.** Polynomials are weakly held beyond the outermost stars.
+
+## See Also
+
+- [Records](records.md): what the measured blur is for.
+- [PSF conventions](psf-conventions.md): how tables are oriented and normalised.
+- Reference: [`torchsky.experimental.psf`](../reference/experimental-psf.md).

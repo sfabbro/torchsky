@@ -19,15 +19,15 @@ pip install torchsky
 dependency for FITS file and table I/O and installs together with torchsky.
 
 ```bash
-pip install "torchsky @ file:///path/to/torchsky-0.5.0-*.whl"   # a wheel you built
+pip install "torchsky @ file:///path/to/torchsky-0.7.0-*.whl"   # a wheel you built
 ```
 
-### Supported versions (0.6)
+### Supported versions (0.7)
 
 | | Supported and tested |
 |---|---|
 | Python | 3.12, 3.13, 3.14 (CI runs the full suite on each) |
-| PyTorch | 2.13 or newer (`>=2.13`, no upper bound; tested up to 2.15) |
+| PyTorch | 2.13 or newer (`>=2.13`, no upper bound; tested up to 2.16) |
 | GPU | Any CUDA build of a supported PyTorch, Apple MPS (float64-only paths raise) |
 | OS / architecture | Linux x86_64 (manylinux_2_28), macOS 14+ arm64 |
 | torchfits | 1.3.3 or newer |

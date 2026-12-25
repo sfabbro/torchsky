@@ -59,3 +59,14 @@ def test_single_band_encoder_is_spatial_only_across_passband_and_time():
 def test_constant_axis_requires_finite_evidence():
     with pytest.raises(ValueError, match="finite calibration"):
         AdaptiveAxisFeatures.from_samples(torch.tensor([float("nan")]), constant=True)
+
+
+def test_evidence_units_do_not_change_the_initial_gates():
+    x = torch.linspace(0.0, 100.0, 200, dtype=torch.float64)
+    evidence = torch.sin(2 * torch.pi * x / 23.0) + 0.1 * torch.cos(x * 7.0)
+    gates = []
+    for unit in (1.0, 1e-170):
+        axis = AdaptiveAxisFeatures.from_samples(x, sample_spacing=2.0, num_bands=3)
+        gates.append(axis.initialize_from_evidence(x, unit * evidence)["initial_gates"])
+    assert max(gates[0]) - min(gates[0]) > 0.5
+    torch.testing.assert_close(torch.tensor(gates[1]), torch.tensor(gates[0]))

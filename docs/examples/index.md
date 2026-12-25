@@ -300,6 +300,22 @@ noise in source-free pixels (robust rms / predicted 1/sqrt(inverse_variance)):
   each exposure   ratio 0.98-0.99
 ```
 
+### SMACS 0723 in three filters: one sky from nine exposures, with its error
+
+![SMACS 0723 in three filters: one sky from nine exposures, with its error](../assets/gallery/examples/jwst_learned_sky.png)
+
+One sky of SMACS 0723 from nine JWST exposures in three filters, judged by three more. *Runtime: about 25 s on CPU once they are cached.*
+
+Script: [`examples/jwst_learned_sky.py`](https://github.com/astroai/torchsky/blob/main/examples/jwst_learned_sky.py) · [site copy](../published-examples/jwst_learned_sky.py)
+
+```text
+9 exposures on 540 x 540 cells of 0.03 arcsec: moved by 0.2 to 9.9 mas, 128 values left out
+mean square of what is left in the exposure kept aside, over the noise:
+  F277W: learned sky 1.41, never negative, 640 steps 2.08
+  F356W: learned sky 1.36, never negative, 640 steps 1.84
+  F444W: learned sky 1.16, never negative, 640 steps 1.44
+```
+
 ## DSS photographic plates
 
 A WCS from a real header, frames, footprints and reprojection.
@@ -629,10 +645,21 @@ archive and IRSA, with a `COUNT(*)` check against truncation.
 | `svo_decam_r` | 0.0 MB | DECam r-band total throughput (wavelength [A], transmission) from the SVO Filter Profile Service. | SVO Filter Profile Service (Rodrigo, Solano & Bayo 2012); DECam throughputs from CTIO/DES |
 | `svo_decam_i` | 0.0 MB | DECam i-band total throughput (wavelength [A], transmission) from the SVO Filter Profile Service. | SVO Filter Profile Service (Rodrigo, Solano & Bayo 2012); DECam throughputs from CTIO/DES |
 | `svo_decam_z` | 0.0 MB | DECam z-band total throughput (wavelength [A], transmission) from the SVO Filter Profile Service. | SVO Filter Profile Service (Rodrigo, Solano & Bayo 2012); DECam throughputs from CTIO/DES |
+| `jwst_blur_nrcbl_f277w` | 1.0 MB | Blur of JWST NIRCam's long-wave detector of module B in F277W, at 5 x 5 places of the detector, four samples per pixel along each axis. | public STDPSF library of STScI (J. Anderson, JWST1PASS) |
+| `jwst_blur_nrcbl_f356w` | 1.0 MB | Blur of JWST NIRCam's long-wave detector of module B in F356W, at 5 x 5 places of the detector, four samples per pixel along each axis. | public STDPSF library of STScI (J. Anderson, JWST1PASS) |
+| `jwst_blur_nrcbl_f444w` | 1.0 MB | Blur of JWST NIRCam's long-wave detector of module B in F444W, at 5 x 5 places of the detector, four samples per pixel along each axis. | public STDPSF library of STScI (J. Anderson, JWST1PASS) |
 | `smacs0723_f444w_cal_1` | cutout | JWST NIRCam F444W calibrated exposure 1 of the 9-point INTRAMODULEBOX dither (NRCBLONG, 837 s), 256 x 256 px cutout of SCI, ERR and VAR_RNOISE (MJy/sr) with the pipeline SIP WCS; pixels flagged DO_NOT_USE are NaN in SCI; cut from `jw02736001001_02105_00001_nrcblong_cal.fits` by range reads | JWST ERO programme 2736 (SMACS J0723.3-7327), public via MAST (STScI); cite Pontoppidan et al. 2022 ApJL 936 L14 and acknowledge MAST/STScI |
 | `smacs0723_f444w_cal_2` | cutout | JWST NIRCam F444W calibrated exposure 2 of the 9-point INTRAMODULEBOX dither (NRCBLONG, 837 s), 256 x 256 px cutout of SCI, ERR and VAR_RNOISE (MJy/sr) with the pipeline SIP WCS; pixels flagged DO_NOT_USE are NaN in SCI; cut from `jw02736001001_02105_00002_nrcblong_cal.fits` by range reads | JWST ERO programme 2736 (SMACS J0723.3-7327), public via MAST (STScI); cite Pontoppidan et al. 2022 ApJL 936 L14 and acknowledge MAST/STScI |
 | `smacs0723_f444w_cal_3` | cutout | JWST NIRCam F444W calibrated exposure 3 of the 9-point INTRAMODULEBOX dither (NRCBLONG, 837 s), 256 x 256 px cutout of SCI, ERR and VAR_RNOISE (MJy/sr) with the pipeline SIP WCS; pixels flagged DO_NOT_USE are NaN in SCI; cut from `jw02736001001_02105_00003_nrcblong_cal.fits` by range reads | JWST ERO programme 2736 (SMACS J0723.3-7327), public via MAST (STScI); cite Pontoppidan et al. 2022 ApJL 936 L14 and acknowledge MAST/STScI |
 | `smacs0723_f444w_cal_4` | cutout | JWST NIRCam F444W calibrated exposure 4 of the 9-point INTRAMODULEBOX dither (NRCBLONG, 837 s), 256 x 256 px cutout of SCI, ERR and VAR_RNOISE (MJy/sr) with the pipeline SIP WCS; pixels flagged DO_NOT_USE are NaN in SCI; cut from `jw02736001001_02105_00004_nrcblong_cal.fits` by range reads | JWST ERO programme 2736 (SMACS J0723.3-7327), public via MAST (STScI); cite Pontoppidan et al. 2022 ApJL 936 L14 and acknowledge MAST/STScI |
+| `smacs0723_f277w_cal_1` | cutout | JWST NIRCam F277W calibrated exposure 1 of the 9-point INTRAMODULEBOX dither (NRCBLONG, 837 s), 256 x 256 px cutout of SCI, ERR and VAR_RNOISE (MJy/sr) with the pipeline SIP WCS; pixels flagged DO_NOT_USE are NaN in SCI; cut from `jw02736001001_02101_00001_nrcblong_cal.fits` by range reads | JWST ERO programme 2736 (SMACS J0723.3-7327), public via MAST (STScI); cite Pontoppidan et al. 2022 ApJL 936 L14 and acknowledge MAST/STScI |
+| `smacs0723_f277w_cal_2` | cutout | JWST NIRCam F277W calibrated exposure 2 of the 9-point INTRAMODULEBOX dither (NRCBLONG, 837 s), 256 x 256 px cutout of SCI, ERR and VAR_RNOISE (MJy/sr) with the pipeline SIP WCS; pixels flagged DO_NOT_USE are NaN in SCI; cut from `jw02736001001_02101_00002_nrcblong_cal.fits` by range reads | JWST ERO programme 2736 (SMACS J0723.3-7327), public via MAST (STScI); cite Pontoppidan et al. 2022 ApJL 936 L14 and acknowledge MAST/STScI |
+| `smacs0723_f277w_cal_3` | cutout | JWST NIRCam F277W calibrated exposure 3 of the 9-point INTRAMODULEBOX dither (NRCBLONG, 837 s), 256 x 256 px cutout of SCI, ERR and VAR_RNOISE (MJy/sr) with the pipeline SIP WCS; pixels flagged DO_NOT_USE are NaN in SCI; cut from `jw02736001001_02101_00003_nrcblong_cal.fits` by range reads | JWST ERO programme 2736 (SMACS J0723.3-7327), public via MAST (STScI); cite Pontoppidan et al. 2022 ApJL 936 L14 and acknowledge MAST/STScI |
+| `smacs0723_f277w_cal_4` | cutout | JWST NIRCam F277W calibrated exposure 4 of the 9-point INTRAMODULEBOX dither (NRCBLONG, 837 s), 256 x 256 px cutout of SCI, ERR and VAR_RNOISE (MJy/sr) with the pipeline SIP WCS; pixels flagged DO_NOT_USE are NaN in SCI; cut from `jw02736001001_02101_00004_nrcblong_cal.fits` by range reads | JWST ERO programme 2736 (SMACS J0723.3-7327), public via MAST (STScI); cite Pontoppidan et al. 2022 ApJL 936 L14 and acknowledge MAST/STScI |
+| `smacs0723_f356w_cal_1` | cutout | JWST NIRCam F356W calibrated exposure 1 of the 9-point INTRAMODULEBOX dither (NRCBLONG, 837 s), 256 x 256 px cutout of SCI, ERR and VAR_RNOISE (MJy/sr) with the pipeline SIP WCS; pixels flagged DO_NOT_USE are NaN in SCI; cut from `jw02736001001_02103_00001_nrcblong_cal.fits` by range reads | JWST ERO programme 2736 (SMACS J0723.3-7327), public via MAST (STScI); cite Pontoppidan et al. 2022 ApJL 936 L14 and acknowledge MAST/STScI |
+| `smacs0723_f356w_cal_2` | cutout | JWST NIRCam F356W calibrated exposure 2 of the 9-point INTRAMODULEBOX dither (NRCBLONG, 837 s), 256 x 256 px cutout of SCI, ERR and VAR_RNOISE (MJy/sr) with the pipeline SIP WCS; pixels flagged DO_NOT_USE are NaN in SCI; cut from `jw02736001001_02103_00002_nrcblong_cal.fits` by range reads | JWST ERO programme 2736 (SMACS J0723.3-7327), public via MAST (STScI); cite Pontoppidan et al. 2022 ApJL 936 L14 and acknowledge MAST/STScI |
+| `smacs0723_f356w_cal_3` | cutout | JWST NIRCam F356W calibrated exposure 3 of the 9-point INTRAMODULEBOX dither (NRCBLONG, 837 s), 256 x 256 px cutout of SCI, ERR and VAR_RNOISE (MJy/sr) with the pipeline SIP WCS; pixels flagged DO_NOT_USE are NaN in SCI; cut from `jw02736001001_02103_00003_nrcblong_cal.fits` by range reads | JWST ERO programme 2736 (SMACS J0723.3-7327), public via MAST (STScI); cite Pontoppidan et al. 2022 ApJL 936 L14 and acknowledge MAST/STScI |
+| `smacs0723_f356w_cal_4` | cutout | JWST NIRCam F356W calibrated exposure 4 of the 9-point INTRAMODULEBOX dither (NRCBLONG, 837 s), 256 x 256 px cutout of SCI, ERR and VAR_RNOISE (MJy/sr) with the pipeline SIP WCS; pixels flagged DO_NOT_USE are NaN in SCI; cut from `jw02736001001_02103_00004_nrcblong_cal.fits` by range reads | JWST ERO programme 2736 (SMACS J0723.3-7327), public via MAST (STScI); cite Pontoppidan et al. 2022 ApJL 936 L14 and acknowledge MAST/STScI |
 | `smacs0723_f444w_i2d` | cutout | JWST NIRCam F444W level-3 pipeline mosaic of all 9 dithers and both modules (drizzle, 0.063 arcsec/px), 280 x 280 px cutout of SCI; cut from `jw02736-o001_t001_nircam_clear-f444w_i2d.fits` by range reads | JWST ERO programme 2736 (SMACS J0723.3-7327), public via MAST (STScI); cite Pontoppidan et al. 2022 ApJL 936 L14 and acknowledge MAST/STScI |
 
 ```bash

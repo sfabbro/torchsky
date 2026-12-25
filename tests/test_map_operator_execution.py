@@ -170,7 +170,7 @@ def test_project_image_observation_geometry_dispatches_by_operator_family(
         resampling_kernel="drizzle_square",
         value_semantics="surface_brightness",
         drizzle_pixfrac=1.0,
-        pixel_area_sr_map_fn="area",
+        pixel_area_map_fn="area",
         chunk_pixels=256,
         resample_weighted_to_target_fn=resample_fn,
         forward_project_weighted_to_target_fn=splat_fn,
@@ -184,7 +184,7 @@ def test_project_image_observation_geometry_dispatches_by_operator_family(
         resampling_kernel="conservative_polygon",
         value_semantics="surface_brightness",
         drizzle_pixfrac=1.0,
-        pixel_area_sr_map_fn="area",
+        pixel_area_map_fn="area",
         chunk_pixels=256,
         resample_weighted_to_target_fn=resample_fn,
         forward_project_weighted_to_target_fn=splat_fn,
@@ -198,7 +198,7 @@ def test_project_image_observation_geometry_dispatches_by_operator_family(
         resampling_kernel="splat_box",
         value_semantics="surface_brightness",
         drizzle_pixfrac=1.0,
-        pixel_area_sr_map_fn="area",
+        pixel_area_map_fn="area",
         chunk_pixels=256,
         resample_weighted_to_target_fn=resample_fn,
         forward_project_weighted_to_target_fn=splat_fn,
@@ -212,7 +212,7 @@ def test_project_image_observation_geometry_dispatches_by_operator_family(
         resampling_kernel="bilinear",
         value_semantics="surface_brightness",
         drizzle_pixfrac=1.0,
-        pixel_area_sr_map_fn="area",
+        pixel_area_map_fn="area",
         chunk_pixels=256,
         resample_weighted_to_target_fn=resample_fn,
         forward_project_weighted_to_target_fn=splat_fn,
@@ -607,7 +607,7 @@ def test_stack_inputs_from_projected_observation_applies_flux_area_for_mean_stac
         weight,
         stacking_method="mean",
         value_semantics="flux",
-        pixel_area_sr=pixel_area_sr,
+        pixel_area=pixel_area_sr,
     )
 
     torch.testing.assert_close(
@@ -689,7 +689,7 @@ def test_finalize_projected_stack_handles_flux_weighted_mean_cube() -> None:
         ),
         stacking_method="weighted_mean",
         value_semantics="flux",
-        pixel_area_sr=torch.tensor([[[10.0, 20.0], [30.0, 40.0]]], dtype=torch.float32),
+        pixel_area=torch.tensor([[[10.0, 20.0], [30.0, 40.0]]], dtype=torch.float32),
     )
 
     torch.testing.assert_close(

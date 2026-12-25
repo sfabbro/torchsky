@@ -790,6 +790,14 @@ def test_estimate_map_inverse_variance_support_proxy_flags_extrapolated_regions(
     assert float(sigma[0, 1, 1]) < float(sigma[0, 0, 0])
 
 
+@pytest.mark.parametrize("unit", [1e-12, 1.0, 1e40])
+def test_native_inverse_variance_is_returned_as_it_is(unit: float) -> None:
+    ivar = unit * torch.tensor([[[0.0, 1.0], [2.0, 3.0]]], dtype=torch.float64)
+    torch.testing.assert_close(estimate_map_inverse_variance(ivar), ivar)
+    floored = estimate_map_inverse_variance(ivar, min_inverse_variance=0.5 * unit)
+    assert float(floored.min()) == 0.5 * unit
+
+
 def test_estimate_map_inverse_variance_never_invents_field_weights() -> None:
     product = torchsky.map.ProductSpec(
         target_header=_simple_header(),

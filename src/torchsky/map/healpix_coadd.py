@@ -10,9 +10,10 @@ import torch
 from torch import Tensor
 
 from ..sphere.moc import MOC
-from ..wcs import WCS
+from ..wcs.core import WCS, _sky_wcs
 from ..wcs.frames import warn_frame_bias_conversion
 from ._healpix_overlap import central_pixel_solid_angle, integrate_exposure
+from ._noise_units import in_noise_units, restore_result
 from .calibration import (
     _apply_observation_calibration,
     _load_observation_weight_map,
@@ -209,6 +210,7 @@ def _add_contributions(
     overlap_dense.index_add_(0, pixels, torch.ones_like(pixels, dtype=torch.int32))
 
 
+@in_noise_units(restore_result)
 def coadd_healpix(
     observations: Sequence[Observation],
     nside: int,
@@ -313,11 +315,9 @@ def coadd_healpix(
         src_w = _load_observation_weight_map(obs, raw_img, device=map_device)
         cal_img, cal_w = _apply_observation_calibration(obs, raw_img, src_w)
 
-        obs_wcs = (
-            obs.wcs
-            if isinstance(obs.wcs, WCS)
-            else WCS(obs.wcs if isinstance(obs.wcs, dict) else hdr_obs)
-        ).to(map_device)
+        obs_wcs = _sky_wcs(obs.wcs if isinstance(obs.wcs, (WCS, dict)) else hdr_obs).to(
+            map_device
+        )
         obs_wcs = _icrs_view(obs_wcs)
         H_s, W_s = int(cal_img.shape[-2]), int(cal_img.shape[-1])
         obs_moc = MOC.from_wcs(obs_wcs, shape=(H_s, W_s), max_order=order)
@@ -419,9 +419,7 @@ def coadd_healpix(
         )
         nz = denom_dense > 0.0
         data_dense = torch.where(
-            nz,
-            numer_dense / denom_dense.clamp_min(1e-12),
-            torch.zeros_like(numer_dense),
+            nz, numer_dense / torch.where(nz, denom_dense, 1.0), 0.0
         )
         return HealpixResult(
             data=data_dense,
@@ -470,7 +468,12 @@ def coadd_healpix(
             coverage_moc=union_moc,
         )
 
-    u_data = sparse_accumulator.numer / sparse_accumulator.denom.clamp_min(1e-12)
+    covered = sparse_accumulator.denom > 0.0
+    u_data = torch.where(
+        covered,
+        sparse_accumulator.numer / torch.where(covered, sparse_accumulator.denom, 1.0),
+        0.0,
+    )
 
     data_smap = SparseHealpixMap.from_pixels(
         sparse_accumulator.pixels,
@@ -568,7 +571,7 @@ def resample_healpix(
         raise ValueError("target must provide a 2D WCS or header")
     H, W = target_shape_from_header(raw_hdr, fallback=(64, 64))
     header_dict = normalized_header_for_shape(dict(raw_hdr), (H, W), overrides=None)
-    target_wcs = WCS(header_dict).to(map_device)
+    target_wcs = _sky_wcs(header_dict).to(map_device)
 
     weight_smap: SparseHealpixMap | None = None
     weight_dense: Tensor | None = None
@@ -598,7 +601,7 @@ def resample_healpix(
             w_2d = _to(w_2d, device=map_device, dtype=torch.float32)
             valid = torch.isfinite(num_2d) & torch.isfinite(w_2d) & (w_2d > 0.0)
             data_2d = torch.where(
-                valid, num_2d / w_2d.clamp_min(1e-12), torch.zeros_like(num_2d)
+                valid, num_2d / torch.where(valid, w_2d, 1.0), torch.zeros_like(num_2d)
             )
             w_2d = torch.where(valid, w_2d, torch.zeros_like(w_2d))
             return MapResult(data=data_2d, weight=w_2d, header=header_dict)
@@ -662,7 +665,7 @@ def resample_healpix(
         )
         valid = torch.isfinite(num_2d) & torch.isfinite(w_2d) & (w_2d > 0.0)
         data_2d = torch.where(
-            valid, num_2d / w_2d.clamp_min(1e-12), torch.zeros_like(num_2d)
+            valid, num_2d / torch.where(valid, w_2d, 1.0), torch.zeros_like(num_2d)
         )
         w_2d = torch.where(valid, w_2d, torch.zeros_like(w_2d))
         return MapResult(data=data_2d, weight=w_2d, header=header_dict)

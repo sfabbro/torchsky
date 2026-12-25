@@ -336,36 +336,52 @@ class _WCSStateMixin:
             y_curr = y_d2im - dy
         return x_curr, y_curr
 
-    def _apply_cpdis_forward(
+    def _cpdis_offsets(
         self, rel_x: Tensor, rel_y: Tensor
-    ) -> tuple[Tensor, Tensor]:
-        if self.cpdis1 is None and self.cpdis2 is None:
-            return rel_x, rel_y
+    ) -> tuple[Tensor | float, Tensor | float]:
+        """Lookup-table offsets at pixels relative to ``CRPIX``."""
         lut1 = _core_mod._coerce_distortion_lookup_table(self.cpdis1)
         lut2 = _core_mod._coerce_distortion_lookup_table(self.cpdis2)
-        x_sip = rel_x + self._crpix0
-        y_sip = rel_y + self._crpix1
-        dx = lut1.eval_tensor(x_sip, y_sip) if lut1 is not None else 0.0
-        dy = lut2.eval_tensor(x_sip, y_sip) if lut2 is not None else 0.0
-        return rel_x + dx, rel_y + dy
+        x1 = rel_x + self._crpix0
+        y1 = rel_y + self._crpix1
+        dx = lut1.eval_tensor(x1, y1) if lut1 is not None else 0.0
+        dy = lut2.eval_tensor(x1, y1) if lut2 is not None else 0.0
+        return dx, dy
 
-    def _apply_cpdis_inverse(
+    def _distort(self, rel_x: Tensor, rel_y: Tensor) -> tuple[Tensor, Tensor]:
+        """Add the SIP and the lookup-table offsets to pixels relative to ``CRPIX``.
+
+        Both are read at the same, uncorrected pixel, as HST pipelines and astropy do.
+        """
+        x, y = rel_x, rel_y
+        if self.sip is not None:
+            x, y = self.sip.distort(rel_x, rel_y)
+        if self.cpdis1 is not None or self.cpdis2 is not None:
+            dx, dy = self._cpdis_offsets(rel_x, rel_y)
+            x, y = x + dx, y + dy
+        return x, y
+
+    def _undistort(
         self, rel_x: Tensor, rel_y: Tensor, *, max_iter: int = 16
     ) -> tuple[Tensor, Tensor]:
+        """Inverse of :meth:`_distort`, by fixed-point iteration over the tables."""
         if self.cpdis1 is None and self.cpdis2 is None:
-            return rel_x, rel_y
-        lut1 = _core_mod._coerce_distortion_lookup_table(self.cpdis1)
-        lut2 = _core_mod._coerce_distortion_lookup_table(self.cpdis2)
-        x_target = rel_x + self._crpix0
-        y_target = rel_y + self._crpix1
-        x_curr = x_target
-        y_curr = y_target
+            if self.sip is None:
+                return rel_x, rel_y
+            return self.sip.invert_distortion(rel_x, rel_y)
+        x, y = rel_x, rel_y
         for _ in range(max_iter):
-            dx = lut1.eval_tensor(x_curr, y_curr) if lut1 is not None else 0.0
-            dy = lut2.eval_tensor(x_curr, y_curr) if lut2 is not None else 0.0
-            x_curr = x_target - dx
-            y_curr = y_target - dy
-        return x_curr - self._crpix0, y_curr - self._crpix1
+            dx, dy = self._cpdis_offsets(x, y)
+            new_x, new_y = rel_x - dx, rel_y - dy
+            if self.sip is None:
+                x, y = new_x, new_y
+                continue
+            new_x, new_y = self.sip.invert_distortion(new_x, new_y)
+            moved = torch.maximum((new_x - x).abs(), (new_y - y).abs())
+            x, y = new_x, new_y
+            if not torch.compiler.is_compiling() and not bool((moved > 1e-9).any()):
+                break  # every inversion of SIP is itself a loop
+        return x, y
 
     def _gls_forward(self, xi: Tensor, eta: Tensor) -> tuple[Tensor, Tensor]:
         dec = eta + self._gls_delta0

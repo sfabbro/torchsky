@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 from torch import Tensor
@@ -307,7 +307,7 @@ def precess_fk5(
     c = sin_theta * cos_dec * cos_ra_zeta + cos_theta * sin_dec
 
     ra2 = _wrap360((torch.atan2(a, b) + z) * R2D)
-    dec2 = torch.asin(torch.clamp(c, -1.0, 1.0)) * R2D
+    dec2 = torch.atan2(c, torch.hypot(a, b)) * R2D
     return ra2, dec2
 
 
@@ -638,6 +638,114 @@ def _linear_angular_motion(
     pm_lon_out = (velocity * east_out).sum(-1) * scale
     pm_lat_out = (velocity * north_out).sum(-1) * scale
     return lon_out, lat_out, pm_lon_out, pm_lat_out
+
+
+class ClosestApproach(NamedTuple):
+    """Separations of moving sources from fixed positions over a window of epochs.
+
+    ``separation_arcsec`` is the smallest separation, reached at ``epoch_jyear``, and
+    ``max_separation_arcsec`` the largest one within the window.
+    """
+
+    separation_arcsec: Tensor
+    max_separation_arcsec: Tensor
+    epoch_jyear: Tensor
+
+
+def closest_approach(
+    lon_deg: Any,
+    lat_deg: Any,
+    pm_lon_coslat_mas_yr: Any,
+    pm_lat_mas_yr: Any,
+    point_lon_deg: Any,
+    point_lat_deg: Any,
+    *,
+    source_epoch_jyear: Any,
+    start_epoch_jyear: Any,
+    end_epoch_jyear: Any,
+) -> ClosestApproach:
+    """When and how closely sources with proper motion pass fixed positions.
+
+    The sources move as in :func:`propagate_proper_motion`, from their positions at
+    ``source_epoch_jyear``. The result is exact for any window and motion: with the unit
+    direction ``p``, the velocity ``v`` perpendicular to it and the point ``q``, the cosine
+    of the separation is ``(p.q + t v.q) / sqrt(1 + t^2 |v|^2)``. It has one stationary point,
+    ``t = v.q / (p.q |v|^2)``: the closest approach when ``p.q > 0``, the largest separation
+    when ``p.q < 0``. Every other extreme lies at an end of the window.
+
+    Args:
+        lon_deg: Longitude of the sources in degrees.
+        lat_deg: Latitude of the sources in degrees.
+        pm_lon_coslat_mas_yr: Cosine-weighted longitude proper motion in mas/yr.
+        pm_lat_mas_yr: Latitude proper motion in mas/yr.
+        point_lon_deg: Longitude of the fixed positions in degrees.
+        point_lat_deg: Latitude of the fixed positions in degrees.
+        source_epoch_jyear: Julian epoch of the source positions.
+        start_epoch_jyear: First Julian epoch of the window.
+        end_epoch_jyear: Last Julian epoch of the window.
+
+    Returns:
+        A :class:`ClosestApproach`. All arguments broadcast. The epoch of a source without
+        motion, equally far at all times, is its own epoch clamped to the window.
+
+    Examples:
+        >>> from torchsky.wcs import closest_approach
+        >>> pass_ = closest_approach(
+        ...     0.0, 0.0, 1000.0, 0.0, 10.0 / 3600.0, 0.0,
+        ...     source_epoch_jyear=2000.0, start_epoch_jyear=2000.0, end_epoch_jyear=2020.0,
+        ... )
+        >>> round(float(pass_.epoch_jyear), 3), round(float(pass_.max_separation_arcsec), 3)
+        (2010.0, 10.0)
+    """
+    lon = _as_tensor(lon_deg)
+    device, dtype = lon.device, _work_dtype(lon.device)
+    lon, lat, pm_lon, pm_lat, point_lon, point_lat, epoch, start, end = (
+        torch.broadcast_tensors(
+            lon,
+            *(
+                _to(_as_tensor(value), device=device, dtype=dtype)
+                for value in (
+                    lat_deg,
+                    pm_lon_coslat_mas_yr,
+                    pm_lat_mas_yr,
+                    point_lon_deg,
+                    point_lat_deg,
+                    source_epoch_jyear,
+                    start_epoch_jyear,
+                    end_epoch_jyear,
+                )
+            ),
+        )
+    )
+    if bool((end < start).any()):
+        raise ValueError("end_epoch_jyear must not be before start_epoch_jyear")
+    position, east, north = _local_basis(lon, lat)
+    velocity = MAS_TO_RAD * (pm_lon.unsqueeze(-1) * east + pm_lat.unsqueeze(-1) * north)
+    point, _, _ = _local_basis(point_lon, point_lat)
+    first, last = start - epoch, end - epoch
+
+    def separation(dt: Tensor) -> Tensor:
+        moved = position + dt.unsqueeze(-1) * velocity
+        across = torch.linalg.norm(torch.linalg.cross(moved, point), dim=-1)
+        return torch.atan2(across, (moved * point).sum(-1)) / ARCSEC_TO_RAD
+
+    cosine = (position * point).sum(-1)
+    curvature = cosine * (velocity * velocity).sum(-1)
+    turns = curvature != 0
+    turn = (velocity * point).sum(-1) / torch.where(turns, curvature, 1.0)
+    inside = turns & (turn > first) & (turn < last)
+    turn = torch.where(inside, turn, first)
+    at_first, at_last, at_turn = separation(first), separation(last), separation(turn)
+    nearest = torch.where(at_last < at_first, last, first)
+    still = (pm_lon == 0) & (pm_lat == 0)
+    nearest = torch.where(
+        still, torch.clamp(torch.zeros_like(epoch), first, last), nearest
+    )
+    return ClosestApproach(
+        torch.minimum(torch.minimum(at_first, at_last), at_turn),
+        torch.maximum(torch.maximum(at_first, at_last), at_turn),
+        epoch + torch.where(inside & (cosine > 0), turn, nearest),
+    )
 
 
 def propagate_proper_motion_with_jacobian(

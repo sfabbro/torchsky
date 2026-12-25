@@ -10,12 +10,13 @@ pressure and temperature are supplied.
 from __future__ import annotations
 
 import functools
+from typing import Any
 
 import torch
 from torch import Tensor
 
 from ._epv00_data import EPV00_COUNTS, epv00_terms
-from .frames import ARCSEC_TO_RAD, D2R
+from .frames import ARCSEC_TO_RAD, D2R, MAS_TO_RAD, _local_basis, unit_to_radec
 from .iau2000a import (
     fae03,
     faf03,
@@ -28,6 +29,7 @@ from .iau2000a import (
     iau2006_nutation,
     julian_centuries_tt,
 )
+from .._dtype import as_work_tensor, work_dtype
 from ..device import _as_tensor, _to
 
 MJD_J2000 = 51544.5
@@ -400,6 +402,57 @@ def earth_pv_icrs(tt_mjd: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         for c in (helio_chunks, pos_chunks, vel_chunks)
     ]
     return out[0], out[1], out[2]
+
+
+def apply_annual_parallax(
+    lon_deg: Any,
+    lat_deg: Any,
+    parallax_mas: Any,
+    *,
+    epoch_jyear: Any,
+) -> tuple[Tensor, Tensor]:
+    """ICRS directions of stars as seen from the Earth instead of the barycentre.
+
+    A star in the barycentric unit direction ``u`` with parallax ``p`` (radians) lies
+    ``1 / p`` au away, so from the Earth at the barycentric position ``E`` (au) it is seen
+    along ``u - p E``. The Earth's position is that of ERFA's ``epv00``
+    (:func:`earth_pv_icrs`), good to a few kilometres. Aberration and
+    light deflection are not applied: the astrometric calibration of an image against a
+    reference catalogue absorbs them.
+
+    Positions that a survey measured at one epoch, such as 2MASS, contain this
+    displacement; catalogues such as Gaia give barycentric positions.
+
+    Args:
+        lon_deg: Barycentric ICRS right ascension in degrees.
+        lat_deg: Barycentric ICRS declination in degrees.
+        parallax_mas: Parallax in mas, used as given: zero leaves a position unchanged, a
+            negative value displaces it the other way, and NaN gives NaN.
+        epoch_jyear: Julian epoch of the observation (TT; UTC differs by about a minute,
+            1e-5 of the displacement).
+
+    Returns:
+        Right ascension, in ``[0, 360)``, and declination in degrees.
+
+    Examples:
+        >>> from torchsky.wcs import apply_annual_parallax
+        >>> lon, lat = apply_annual_parallax(0.0, 90.0, 0.0, epoch_jyear=2000.0)
+        >>> float(lat)
+        90.0
+    """
+    lon = as_work_tensor(lon_deg)
+    device = lon.device
+    dtype = work_dtype(device)
+    lat = _to(as_work_tensor(lat_deg), device=device, dtype=dtype)
+    parallax = _to(as_work_tensor(parallax_mas), device=device, dtype=dtype)
+    # The ephemeris is evaluated in float64 on the CPU, whatever the device of the rows.
+    epoch = torch.as_tensor(epoch_jyear).detach().cpu().to(torch.float64)
+    _, earth, _ = earth_pv_icrs(MJD_J2000 + 365.25 * (epoch - 2000.0))
+    earth = _to(earth, device=device, dtype=dtype)
+    lon, lat, parallax = torch.broadcast_tensors(lon, lat, parallax)
+    position, _, _ = _local_basis(lon, lat)
+    seen = position - (MAS_TO_RAD * parallax).unsqueeze(-1) * earth
+    return unit_to_radec(seen / torch.linalg.norm(seen, dim=-1, keepdim=True))
 
 
 def earth_barycentric_velocity_icrs(tt_mjd: Tensor) -> Tensor:

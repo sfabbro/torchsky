@@ -15,13 +15,12 @@ core torch-free: one `cp312-abi3` wheel per platform serves Python 3.12 and newe
 and every PyTorch from 2.13 up. The next release is 0.7, because `main` has
 dropped the aliases that 0.6 deprecated.
 
-Planned for 0.7:
+Planned for a later release:
 
-- Python 3.15: replace `math.isqrt` on paths traced by
-  `torch.compile(fullgraph=True)` (`npix2nside` and the other integer roots),
-  and add a Python 3.15 CI lane.
-- Move the wall-clock assertion in `tests/test_nested_kernel_psf.py` into
-  `tests/test_perf_gate.py`; it flakes on shared CI runners.
+- A Python 3.15 CI lane. PyPI has PyTorch wheels for it, and the integer roots on paths
+  traced by `torch.compile(fullgraph=True)` no longer use `math.isqrt`, which Dynamo
+  rejects there. The lane needs conda-forge builds of PyTorch and of the comparison
+  packages.
 - SHT performance: the Triton backend and tuning of the native CPU transform.
 
 The goals below still define what a release ships.

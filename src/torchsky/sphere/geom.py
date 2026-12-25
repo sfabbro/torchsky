@@ -1402,6 +1402,15 @@ class SphericalBox:
             )
         return lon_mask & lat_mask
 
+    def area(self, *, degrees: bool = False) -> float:
+        """Exact area between the two parallels and the two meridians."""
+        width = self.lon_max - self.lon_min
+        width = 360.0 if width >= 360.0 else width % 360.0
+        area_sr = math.radians(width) * (
+            math.sin(math.radians(self.lat_max)) - math.sin(math.radians(self.lat_min))
+        )
+        return area_sr * (180.0 / math.pi) ** 2 if degrees else area_sr
+
     def query_pixels(self, nside: int, *, nest: bool = False) -> Tensor:
         return _healpix.query_box(
             nside,
@@ -1486,7 +1495,6 @@ class SphericalEllipse:
             self.semi_minor_deg,
             pa_deg=self.pa_deg,
             nest=nest,
-            inclusive=True,
         )
 
     def pixelize(self, nside: int, *, nest: bool = False) -> PixelizedRegion:
@@ -2113,8 +2121,10 @@ def query_ellipse(
     """
     Query pixels inside a sky ellipse.
 
-    The ellipse is defined in geodesic polar coordinates around the center.
-    `pa_deg` is position angle East of North.
+    The ellipse is the set of points whose distances to the two foci add up to
+    at most twice the semi-major axis. `pa_deg` is position angle East of North.
+    The result holds the pixels whose centre lies inside, or with `inclusive`
+    every pixel that may overlap the ellipse.
     """
     _validate_ellipse_axes(semi_major_deg, semi_minor_deg)
 

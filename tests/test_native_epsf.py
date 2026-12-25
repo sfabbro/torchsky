@@ -362,3 +362,17 @@ def test_invalid_contracts_and_mutated_stamp_validation():
         NativePixelStamp(
             torch.empty((0, 2)), torch.empty((0, 2)), torch.empty((0, 2, 2))
         )
+
+
+@pytest.mark.parametrize("unit", [1e-12, 1e9])
+def test_units_of_the_background_basis_do_not_matter(unit):
+    stamp = _stamp(dtype=torch.float32)
+    center = torch.tensor([3.7, 4.2])
+    response = GaussianPixelResponse(torch.tensor([0.9, 0.8]))
+    level = torch.ones_like(stamp.data)[..., None]
+    stamp.data = 7.0 * response(stamp.pixel_xy - center) + 2.0
+    fit = profile_native_star(stamp, response, center, background_basis=unit * level)
+    torch.testing.assert_close(fit.flux, torch.tensor(7.0))
+    torch.testing.assert_close(
+        unit * fit.background_coefficients, torch.tensor([2.0]), rtol=1e-5, atol=0
+    )

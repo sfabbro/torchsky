@@ -222,7 +222,7 @@ class TestMeshFilterNewApi:
 
     def test_larger_filter_gives_smoother(self):
         torch.manual_seed(42)
-        image = torch.randn(64, 64, dtype=torch.float32)
+        image = torch.randn(256, 256, dtype=torch.float32)
         est_small = MeshSkyEstimator(
             block_size=16,
             statistic="median",

@@ -55,6 +55,27 @@ def test_gate_healpix_interp_weights_bulk() -> None:
     assert _median_seconds(run) < max_s
 
 
+def test_gate_native_resampling_bulk() -> None:
+    """A Lanczos-3 resampling of 256k samples with its variance (0.04 s on one core)."""
+    from torchsky.map.operators.resampling import sample_separable_with_variance
+
+    n = 512
+    image = torch.ones(2, n, n)
+    y, x = torch.meshgrid(
+        torch.linspace(0.3, n - 2.0, n, dtype=torch.float64),
+        torch.linspace(0.7, n - 1.6, n, dtype=torch.float64),
+        indexing="ij",
+    )
+
+    def run() -> None:
+        sample_separable_with_variance(
+            image, x_src=x, y_src=y, kernel="lanczos3", source_variance=image[0]
+        )
+
+    max_s = float(os.environ.get("TORCHSKY_PERF_GATE_RESAMPLE_S", "0.6"))
+    assert _median_seconds(run) < max_s
+
+
 def _tan_wcs() -> torchsky.WCS:
     return torchsky.WCS(
         {

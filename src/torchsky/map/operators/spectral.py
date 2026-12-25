@@ -127,6 +127,12 @@ def linear_interp_transmission(
     return torch.where(outside, torch.zeros_like(out), out)
 
 
+def _unit_sum(weights: Tensor) -> Tensor:
+    """Scale non-negative weights to unit sum, whatever their units; zeros stay."""
+    total = weights.sum()
+    return weights / torch.where(total > 0.0, total, 1.0)
+
+
 def tabulated_response_or_uniform(
     response: Tensor,
     *,
@@ -189,7 +195,7 @@ def bandpass_quadrature(
                 -0.5 * (((samples - center) / sigma) * ((samples - center) / sigma))
             )
     weights = response * trap
-    return samples, weights / torch.clamp(weights.sum(), min=1e-8)
+    return samples, _unit_sum(weights)
 
 
 def bandpass_response(observation: FieldObservation, wavelengths: Tensor) -> Tensor:
@@ -291,9 +297,7 @@ def bandpass_mc_samples(
                     * ((proposal_samples - center) / sigma)
                 )
             )
-    proposal_weights = proposal_weights / torch.clamp(
-        proposal_weights.sum(), min=1.0e-8
-    )
+    proposal_weights = _unit_sum(proposal_weights)
     sample_ids = torch.multinomial(
         proposal_weights,
         int(num_spectral_samples),
@@ -345,9 +349,8 @@ def mixture_mc_samples(
     proposal = torch.zeros_like(proposal_samples)
     for observation in observations:
         response = bandpass_response(observation, proposal_samples)
-        response_sum = torch.clamp(response.sum(), min=1.0e-8)
-        proposal = proposal + response / response_sum
-    proposal = proposal / torch.clamp(proposal.sum(), min=1.0e-8)
+        proposal = proposal + _unit_sum(response)
+    proposal = _unit_sum(proposal)
     sample_ids = torch.multinomial(
         proposal,
         int(num_spectral_samples),
@@ -369,4 +372,4 @@ def mixture_importance_weights(
     weights = response / torch.clamp(
         proposal_probs.to(dtype=response.dtype), min=1.0e-8
     )
-    return weights / torch.clamp(weights.sum(), min=1.0e-8)
+    return _unit_sum(weights)

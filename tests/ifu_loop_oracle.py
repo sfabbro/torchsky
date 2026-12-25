@@ -24,6 +24,7 @@ from torchsky.map.observation import (
 from torchsky.map.operators.response import IndexedResponsePlan
 from torchsky.map.operators.subdivision import bounded_subdivide_boundary
 from torchsky.map.quality import DQPolicy
+from torchsky.log_lambda import _FWHM_OVER_SIGMA
 from torchsky.map.ifu import IFUCubeResponse
 
 
@@ -536,7 +537,7 @@ def loop_plan_ifu_cube_response(
                             )
                         else:
                             spectral_limit = (
-                                2.5 * wavelength_center.abs() / power / 2.355
+                                2.5 * wavelength_center.abs() / power / _FWHM_OVER_SIGMA
                             )
                     separation = _angular_distance_arcsec(
                         target_ra, target_dec, ra_center, dec_center
@@ -548,11 +549,11 @@ def loop_plan_ifu_cube_response(
                     z_index, y_index, x_index = torch.nonzero(candidates, as_tuple=True)
                     if z_index.numel() == 0:
                         continue
-                    spatial_sigma = spatial_limit / 2.355
+                    spatial_sigma = spatial_limit / _FWHM_OVER_SIGMA
                     spectral_sigma = (
-                        wavelength_center.abs() / power / 2.355
+                        wavelength_center.abs() / power / _FWHM_OVER_SIGMA
                         if power is not None
-                        else spectral_limit / 2.355
+                        else spectral_limit / _FWHM_OVER_SIGMA
                     )
                     distance2 = (
                         separation[y_index, x_index] / spatial_sigma

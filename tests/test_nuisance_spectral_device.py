@@ -165,7 +165,7 @@ def test_mps_full_rank_profile_uses_cpu_spectrum_and_native_cholesky(monkeypatch
     assert calls == [
         ("eigvalsh", (2, 2), "cpu"),
         ("cholesky", (2, 2), "mps"),
-        ("cholesky_solve", (2, 2), "mps"),
+        *[("cholesky_solve", (2, 2), "mps")] * 3,
     ]
     assert callback_devices and set(callback_devices) == {"mps"}
     _assert_only_compact_copies(copies.copies, 2)
@@ -292,7 +292,7 @@ def test_mps_calibrated_singular_factor_matches_dense_covariance_and_logdet(
     assert calls == [
         ("eigvalsh", (3, 3), "cpu"),
         ("cholesky", (3, 3), "mps"),
-        ("cholesky_solve", (3, 3), "mps"),
+        *[("cholesky_solve", (3, 3), "mps")] * 3,
     ]
     assert callback_devices and set(callback_devices) == {"mps"}
     _assert_only_compact_copies(copies.copies, 3)

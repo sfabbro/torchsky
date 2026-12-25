@@ -2,8 +2,6 @@
 
 import os
 import math
-import functools
-import warnings
 
 import torch
 from torch import Tensor
@@ -21,7 +19,6 @@ from ._spectral_config import (  # noqa: F401
     _HAS_HEALPIX_SPIN_ALM2MAP_RING_REC,
     _HAS_HEALPIX_SPIN_INTERPOLATE_REC,
     _HAS_HEALPIX_SPIN_MAP2ALM_RING_REC,
-    _LEGENDRE_REC_CACHE,
     _NEST2RING_PERM_CACHE,
     _RING2NEST_PERM_CACHE,
     _RING_ALIAS_INDEX_CACHE,
@@ -74,6 +71,7 @@ from ._spectral_weights import (  # noqa: F401
     _healpix_full_pixel_weight_corrections,
     _healpix_full_weight_path,
     _healpix_ring_quadrature_weights,
+    _measured,
     _read_healpix_full_weight_vector,
     _resolve_healpix_datapath,
 )
@@ -101,8 +99,6 @@ from ._spectral_basis import (  # noqa: F401
     _build_spin_ylm_basis,
     _build_spin_ylm_basis_concat,
     _legendre_l_sequence,
-    _legendre_l_sequence_loop,
-    _legendre_rec_coeffs,
     _ring_alias_indices,
     _ring_azimuth_phase,
     _ring_grouping_for_nside,
@@ -117,16 +113,14 @@ from ._spectral_basis import (  # noqa: F401
     _spin_alm2map_mats,
     _spin_map2alm_mats,
     _spin_ylm_basis,
-    _wigner_d_element,
 )
+from ._modes import has_native_spin, sum_at_points
+from ._rotation import RotateAlm
 from ._spectral_autograd import (  # noqa: F401
-    ScalarSHTIntegrate,
-    ScalarSHTInterpolate,
-    SpinSHTIntegrate,
-    SpinSHTInterpolate,
     _accumulate_add,
     _scalar_ring_integrate_recurrence_cpu,
     _scalar_ring_interpolate_recurrence_cpu,
+    _spin_ring_integrate_recurrence_cpu,
 )
 from ._spectral_ring_fourier import (  # noqa: F401
     _ring_fourier_modes,
@@ -168,72 +162,6 @@ _RING_FOURIER_SYNTH_CPP_ENABLE = (
 )
 
 
-def _smoke_test_torch_compile() -> bool:
-    """Smoke-test torch.compile at import time so that missing CUDA headers
-    (cuda.h) don't cause runtime failures later in Wigner d-matrix helpers."""
-    try:
-
-        @torch.compile
-        def _test_fn(x: Tensor) -> Tensor:
-            return x.sin() + x.cos()
-
-        _test_fn(torch.randn(10, dtype=torch.float64))
-        return True
-    except Exception:  # capability probe: dynamo/inductor raise many unrelated types
-        warnings.warn(
-            "torch.compile unavailable (missing CUDA headers or other issue); "
-            "Wigner d-matrix helpers will run uncompiled.",
-            stacklevel=2,
-        )
-        return False
-
-
-_COMPILE_OK: bool | None = None
-
-
-def _compile_available() -> bool:
-    """Probe torch.compile lazily on first use, never at import time."""
-    global _COMPILE_OK
-    if _COMPILE_OK is None:
-        if os.environ.get("TORCHSKY_SHT_COMPILE", "1") == "0":
-            _COMPILE_OK = False
-        else:
-            _COMPILE_OK = _smoke_test_torch_compile()
-    return bool(_COMPILE_OK)
-
-
-def _maybe_compile(fn):
-    """Compile on first call when available, falling back on specialization errors."""
-    compiled = None
-    compile_disabled = False
-
-    @functools.wraps(fn)
-    def _compiled_or_eager(*args, **kwargs):
-        nonlocal compiled, compile_disabled
-        if compile_disabled or not _compile_available():
-            return fn(*args, **kwargs)
-        if compiled is None:
-            compiled = torch.compile(fn)
-        try:
-            return compiled(*args, **kwargs)
-        except (
-            Exception
-        ) as compile_error:  # compile errors are untyped; eager retry below
-            try:
-                result = fn(*args, **kwargs)
-            except Exception:
-                raise compile_error
-            compile_disabled = True
-            warnings.warn(
-                f"torch.compile failed for {fn.__name__}; using eager execution",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            return result
-
-    return _compiled_or_eager
-
-
 def alm_size(lmax: int, mmax: int | None = None) -> int:
     """Return number of alm coefficients in healpy ordering."""
     if lmax < 0:
@@ -264,7 +192,7 @@ def _ylm_basis(
     key = (int(nside), bool(nest), int(lmax), int(mmax))
 
     def build() -> tuple[tuple[Tensor, ...], tuple[Tensor, ...]]:
-        _, phi, x, _ = _angles_for_nside(nside, nest)
+        theta, phi, _, _ = _angles_for_nside(nside, nest)
         y_blocks: list[Tensor] = []
         y_conj_blocks: list[Tensor] = []
         m_range = torch.arange(mmax + 1, device=phi.device, dtype=phi.dtype)
@@ -275,7 +203,7 @@ def _ylm_basis(
             )
         )
         for m in range(mmax + 1):
-            p_seq = _legendre_l_sequence(m, x, lmax)
+            p_seq = _legendre_l_sequence(m, theta, lmax)
             phase = all_phases[m]
             y = p_seq.to(dtype=torch.complex128) * phase.unsqueeze(0)
             y_blocks.append(y)
@@ -286,79 +214,6 @@ def _ylm_basis(
         2 * alm_size(int(lmax), int(mmax)) * _healpix.nside2npix(int(nside)) * 16
     )
     return _YLM_CACHE.get_or_build(key, build, estimated_bytes=estimated_bytes)
-
-
-@_maybe_compile
-def _wigner_d_l_sequence(
-    ell_min: int, ell_max: int, m: int, mp: int, theta: Tensor
-) -> Tensor:
-    """
-    Compute Wigner small-d elements d^ell_{m,mp}(theta) for ell in [ell_min, ell_max].
-    Returns tensor of shape [ell_max - ell_min + 1, npix].
-    Uses a stable three-term recurrence relation.
-    """
-    if ell_max < ell_min:
-        return torch.empty((0, theta.shape[0]), dtype=theta.dtype, device=theta.device)
-
-    # Bootstrap with direct formula for the first two terms
-    # The direct formula is stable and exact for terms near the minimal l (max(|m|,|mp|))
-    # where the summation has few terms.
-    d0 = _wigner_d_element(ell_min, m, mp, theta)
-    if ell_max == ell_min:
-        return d0.unsqueeze(0)
-
-    d1 = _wigner_d_element(ell_min + 1, m, mp, theta)
-    seq = [d0, d1]
-
-    prev2 = d0
-    prev1 = d1
-
-    x = torch.cos(theta)
-
-    # Recurrence relation:
-    # l*sqrt((l^2-m^2)(l^2-mp^2)) * d^l_{m,mp} =
-    #    (2l-1)(l(l-1)x - m*mp) * d^{l-1}_{m,mp}
-    #    - (l-1)*sqrt(((l-1)^2-m^2)((l-1)^2-mp^2)) * d^{l-2}_{m,mp}
-
-    for ell in range(ell_min + 2, ell_max + 1):
-        # Recurrence:
-        # (K_l / l) * d_l = (2l-1)(x - m*mp/(l(l-1))) * d_{l-1} - (K_{l-1} / (l-1)) * d_{l-2}
-        # where K_l = sqrt((l^2 - m^2)(l^2 - mp^2))
-
-        # Current K_l
-        sq_l = math.sqrt((ell * ell - m * m) * (ell * ell - mp * mp))
-        # Previous K_{l-1} needs to be recomputed or cached.
-        # (ell-1)^2 - m^2 ...
-        # Actually it's cleaner to compute just what's needed.
-
-        sq_lm1 = math.sqrt(
-            (((ell - 1) * (ell - 1)) - m * m) * (((ell - 1) * (ell - 1)) - mp * mp)
-        )
-
-        # Coefficients
-        # LHS factor: pre_factor = l / K_l
-        if sq_l == 0:
-            # Should not happen for ell > ell_min >= |m|, |mp|
-            # But strictly, if l=|m| or l=|mp|, sq_l=0.
-            # Loop starts ell_min+2, so l > |m| and l > |mp| strictly.
-            pre_factor = 0.0  # Should be safe
-        else:
-            pre_factor = float(ell) / sq_l
-
-        term1_scale = 2 * ell - 1
-        term1_shift = float(m * mp) / float(ell * (ell - 1))
-
-        term2_val = sq_lm1 / float(ell - 1)
-
-        cur = pre_factor * (
-            (term1_scale * (x - term1_shift)) * prev1 - term2_val * prev2
-        )
-
-        seq.append(cur)
-        prev2 = prev1
-        prev1 = cur
-
-    return torch.stack(seq, dim=0)
 
 
 def _spin_ylm_basis_concat(
@@ -441,8 +296,8 @@ def map2alm(
     from ``datapath`` or ``TORCHSKY_HEALPIX_DATAPATH``
     (``full_weights/healpix_full_weights_nside_NNNN.fits``) and multiplies by
     ``1 + w``. Missing files raise; nothing is downloaded.
-    ``gal_cut`` zeros pixels whose RING-scheme latitude is below ``gal_cut``
-    degrees (healpy convention).
+    Pixels that hold ``UNSEEN``, and those with a latitude below ``gal_cut`` degrees,
+    count as zero, as in healpy.
     CPU uses fused Ishioka/Wigner C++. CUDA/MPS keep maps on device (ATen
     ring FFT); they are not host-copied.
     """
@@ -462,10 +317,10 @@ def map2alm(
         rows = _reorder_nest_to_ring_rows(rows, ns)
         nest = False
 
+    rows = torch.where(_measured(rows, ns, gal_cut), rows, 0.0)
     analysis_rows = _apply_map2alm_weights(
         rows,
         nside=ns,
-        gal_cut=gal_cut,
         use_weights=use_weights,
         use_pixel_weights=use_pixel_weights,
         datapath=datapath,
@@ -481,7 +336,6 @@ def map2alm(
         analysis_res = _apply_map2alm_weights(
             res,
             nside=ns,
-            gal_cut=gal_cut,
             use_weights=use_weights,
             use_pixel_weights=use_pixel_weights,
             datapath=datapath,
@@ -650,7 +504,11 @@ def map2alm_lsq(
     datapath: str | os.PathLike[str] | None = None,
 ) -> tuple[Tensor, float, int]:
     """
-    Iterative least-squares map analysis up to (lmax, mmax).
+    Least-squares map analysis up to (lmax, mmax), by conjugate gradients.
+
+    The fit starts from the quadrature of ``map2alm`` and ends when its gradient, or the
+    residual, is below ``tol`` of where it began. Pixels that hold ``UNSEEN`` or lie
+    inside ``gal_cut`` have no part in it, so the coefficients describe the others alone.
 
     Returns `(alm, rel_res, n_iter)` where `rel_res` is the residual L2 norm
     divided by the input map L2 norm.
@@ -673,58 +531,58 @@ def map2alm_lsq(
         )
     pol_eff = pol_req and rows.shape[0] == 3
 
-    alm0 = map2alm(
-        rows,
-        nside=ns,
-        lmax=ll,
-        mmax=mm,
-        nest=nest,
-        iter=0,
-        pol=pol_eff,
-        use_pixel_weights=use_pixel_weights,
-        gal_cut=gal_cut,
-        datapath=datapath,
-    )
-    alm_rows, _ = _alm_to_rows(alm0)
-    map_norm = float(torch.linalg.norm(rows).item())
-    n_iter = 0
-    rel_res = float("inf")
+    if nest:
+        rows = _reorder_nest_to_ring_rows(rows, ns)
+    seen = _measured(rows, ns, gal_cut)
+    rows = torch.where(seen, rows, 0.0)
 
-    while True:
-        rec = alm2map(
-            alm_rows,
+    def analyse(values: Tensor) -> Tensor:
+        alm = map2alm(
+            values,
             nside=ns,
             lmax=ll,
             mmax=mm,
-            nest=nest,
-            pol=pol_eff,
-            pixwin=False,
-        )
-        rec_rows, _ = _map_to_rows(rec)
-        residual = rows - rec_rows
-        res_norm = float(torch.linalg.norm(residual).item())
-        if map_norm > 0.0:
-            rel_res = res_norm / map_norm
-        else:
-            rel_res = 0.0
-
-        if n_iter >= int(maxiter) or rel_res <= float(tol):
-            break
-
-        delta = map2alm(
-            residual,
-            nside=ns,
-            lmax=ll,
-            mmax=mm,
-            nest=nest,
-            iter=0,
             pol=pol_eff,
             use_pixel_weights=use_pixel_weights,
-            gal_cut=gal_cut,
             datapath=datapath,
         )
-        delta_rows, _ = _alm_to_rows(delta)
-        alm_rows = alm_rows + delta_rows
+        return _alm_to_rows(alm)[0]
+
+    def fitted(alm: Tensor) -> Tensor:
+        values = alm2map(alm, nside=ns, lmax=ll, mmax=mm, pol=pol_eff)
+        return torch.where(seen, _map_to_rows(values)[0], 0.0)
+
+    twice = _alm_m_array(ll, mm).to(rows.device) > 0
+
+    def inner(left: Tensor, right: Tensor) -> Tensor:
+        """The product of the fields, for each fit that is independent of the others."""
+        product = (left.conj() * right).real
+        product = torch.where(twice, 2 * product, product).sum(-1, keepdim=True)
+        return product.sum(0, keepdim=True) if pol_eff else product
+
+    def ratio(part: Tensor, whole: Tensor) -> Tensor:
+        return torch.where(whole > 0, part / torch.where(whole > 0, whole, 1.0), 0.0)
+
+    alm_rows = analyse(rows)
+    start = inner(alm_rows, alm_rows)
+    map_norm = float(torch.linalg.norm(rows))
+    residual = rows - fitted(alm_rows)
+    gradient = analyse(residual)
+    direction, size = gradient, inner(gradient, gradient)
+    n_iter = 0
+    while True:
+        rel_res = float(torch.linalg.norm(residual)) / map_norm if map_norm else 0.0
+        settled = bool((size <= float(tol) ** 2 * start).all())
+        if n_iter >= int(maxiter) or rel_res <= float(tol) or settled:
+            break
+        change = fitted(direction)
+        curvature = analyse(change)
+        step = ratio(size, inner(direction, curvature))
+        alm_rows = alm_rows + step * direction
+        residual = residual - step * change
+        gradient = gradient - step * curvature
+        previous, size = size, inner(gradient, gradient)
+        direction = gradient + ratio(size, previous) * direction
         n_iter += 1
 
     if single and not pol_eff:
@@ -793,44 +651,14 @@ def rotate_alm(
 ) -> Tensor:
     """Rotate scalar alm by zyz Euler angles in radians (healpy convention).
 
-    Returns a new tensor. Modes with ``m<0`` use ``a_{l,-m}=(-1)^m conj(a_{l,m})``.
-    ponytail: O(lmax^3) Wigner-d loop; fine for lmax used in tests. Batch the
-    recurrence if survey-scale ``lmax`` shows up.
+    The coefficients are those of real fields, with the orders ``m >= 0`` alone. The
+    cost grows as ``lmax**3`` and the memory as ``lmax**2``. Returns a new tensor.
     """
     rows, single = _alm_to_rows(alm_values)
     ll, mm = _infer_lmax_mmax_from_nalm(int(rows.shape[1]), lmax, mmax)
     if mm != ll:
         raise ValueError("rotate_alm requires mmax == lmax")
-    device = rows.device
-    dtype = rows.dtype
-    real_dtype = _preferred_real_dtype(device)
-    # healpy rotate_alm zyz: Wigner-d argument is -theta relative to our d^l_{m m'}(beta).
-    beta = _as_tensor(-float(theta), dtype=real_dtype, device=device)
-    psi_t = torch.as_tensor(float(psi), dtype=real_dtype, device=device)
-    phi_t = torch.as_tensor(float(phi), dtype=real_dtype, device=device)
-    zero = torch.zeros((), dtype=real_dtype, device=device)
-    out = torch.zeros_like(rows)
-    for ell in range(ll + 1):
-        n_m = 2 * ell + 1
-        full = torch.zeros((rows.shape[0], n_m), dtype=dtype, device=device)
-        for m in range(0, min(ell, mm) + 1):
-            idx = alm_index(ell, m, ll, mm)
-            coeff = rows[:, idx]
-            full[:, ell + m] = coeff
-            if m > 0:
-                sign = -1.0 if (m & 1) else 1.0
-                full[:, ell - m] = sign * torch.conj(coeff)
-        rotated = torch.zeros_like(full)
-        for m in range(-ell, ell + 1):
-            phase_m = torch.exp(torch.complex(zero, -m * phi_t)).to(dtype=dtype)
-            acc = torch.zeros((rows.shape[0],), dtype=dtype, device=device)
-            for mp in range(-ell, ell + 1):
-                dval = _wigner_d_element(ell, m, mp, beta)
-                phase_mp = torch.exp(torch.complex(zero, -mp * psi_t)).to(dtype=dtype)
-                acc = acc + (dval.to(dtype=dtype) * phase_mp) * full[:, ell + mp]
-            rotated[:, ell + m] = phase_m * acc
-        for m in range(0, min(ell, mm) + 1):
-            out[:, alm_index(ell, m, ll, mm)] = rotated[:, ell + m]
+    out = RotateAlm.apply(rows, float(psi), float(theta), float(phi), ll)
     return out[0] if single else out
 
 
@@ -1043,23 +871,12 @@ def alm2lonlat(
     lon_t, lat_t = torch.broadcast_tensors(lon_t, lat_t)
     coord_shape = lon_t.shape
     phi = torch.deg2rad(torch.remainder(lon_t.reshape(-1), 360.0))
-    x = torch.sin(torch.deg2rad(lat_t.reshape(-1)))
+    theta = torch.deg2rad(90.0 - lat_t.reshape(-1))
 
-    out = torch.zeros((rows.shape[0], phi.shape[0]), dtype=real_dtype, device=device)
-    for m in range(mm + 1):
-        p_seq = _legendre_l_sequence(m, x, ll)
-        phase = torch.exp(torch.complex(torch.zeros_like(phi), m * phi)).to(
-            dtype=complex_dtype
-        )
-        y = p_seq.to(dtype=complex_dtype) * phase.unsqueeze(0)
-        l_count = ll - m + 1
-        start = alm_index(m, m, ll, mm)
-        coeffs = rows[:, start : start + l_count].to(dtype=complex_dtype)
-        contrib = coeffs @ y.to(dtype=complex_dtype)
-        if m == 0:
-            out = out + contrib.real.to(dtype=real_dtype)
-        else:
-            out = out + 2.0 * contrib.real.to(dtype=real_dtype)
+    # A real field has equal parts from the orders m and -m.
+    gain = torch.where(_alm_m_array(ll, mm).to(device) > 0, 2.0, 1.0)
+    coeffs = rows.to(complex_dtype) * gain
+    out = sum_at_points(coeffs, theta, phi, ll, mm).real
     out = out.reshape(rows.shape[0], *coord_shape)
     return out[0] if single else out
 
@@ -1073,7 +890,11 @@ def alm2lonlat_spin(
     lmax: int | None = None,
     mmax: int | None = None,
 ) -> Tensor:
-    """Evaluate spin-weighted alm coefficients at arbitrary sky coordinates."""
+    """Evaluate spin-weighted alm coefficients at arbitrary sky coordinates.
+
+    Returns ``(2, *shape)``: the two components of :func:`alm2map_spin`, along south and
+    east, which are Q and U in the COSMO convention for ``spin=2``.
+    """
     alm1 = torch.as_tensor(alms[0])
     alm2 = torch.as_tensor(alms[1])
     _require_sht_device(alm1, alm2, what="alm2lonlat_spin")
@@ -1102,30 +923,10 @@ def alm2lonlat_spin(
     neg_sign = -1.0 if (spin_i & 1) else 1.0
     coeff_plus = (alm1 + 1j * alm2) * neg_sign
     coeff_minus = alm1 - 1j * alm2
-    p_plus = torch.zeros(phi.shape[0], dtype=complex_dtype, device=device)
-    p_minus = torch.zeros(phi.shape[0], dtype=complex_dtype, device=device)
-    phase_zero = torch.zeros_like(phi)
-
-    for m in range(mm + 1):
-        phase = torch.exp(torch.complex(phase_zero, m * phi)).to(complex_dtype)
-        ell_start = max(m, abs(spin_i))
-        if ell_start > ll:
-            continue
-        d_plus = _wigner_d_l_sequence(ell_start, ll, m, -spin_i, theta)
-        d_minus = _wigner_d_l_sequence(ell_start, ll, m, spin_i, theta)
-        ell_vec = torch.arange(ell_start, ll + 1, dtype=real_dtype, device=theta.device)
-        norms = torch.sqrt((2 * ell_vec + 1) / (4.0 * math.pi))
-        m_phase = -1.0 if (m & 1) else 1.0
-        spin_phase = -1.0 if (spin_i & 1) else 1.0
-        scale = (spin_phase * m_phase) * norms.unsqueeze(1)
-        y_plus = (scale * d_plus).to(complex_dtype) * phase.unsqueeze(0)
-        y_minus = (scale * d_minus).to(complex_dtype) * phase.unsqueeze(0)
-        start = alm_index(ell_start, m, ll, mm)
-        l_count = ll - ell_start + 1
-        c_plus = coeff_plus[start : start + l_count].to(dtype=complex_dtype)
-        c_minus = coeff_minus[start : start + l_count].to(dtype=complex_dtype)
-        p_plus = p_plus + c_plus @ y_plus.to(dtype=complex_dtype)
-        p_minus = p_minus + c_minus @ y_minus.to(dtype=complex_dtype)
+    # As the components are real, the orders m and -m add the same to each.
+    gain = torch.where(_alm_m_array(ll, mm).to(device) > 0, 2.0, 1.0)
+    pair = torch.stack([coeff_plus, coeff_minus]) * gain
+    p_plus, p_minus = sum_at_points(pair, theta, phi, ll, mm, spin_i)
 
     q = 0.5 * (p_plus + p_minus)
     u = -0.5j * (p_plus - p_minus)
@@ -1248,6 +1049,10 @@ def map2alm_spin(
         raise ValueError("spin must be an integer")
     if spin_i < 0:
         raise ValueError("spin must be non-negative")
+    if spin_i > ll:  # a field has no degree below its spin
+        dtype = _preferred_complex_dtype(maps_t.device)
+        none = torch.zeros(2, alm_size(ll, mm), dtype=dtype, device=maps_t.device)
+        return none[0], none[1]
 
     if nest:
         # Reorder to RING for memory stability
@@ -1256,10 +1061,10 @@ def map2alm_spin(
         maps_t = torch.stack([m0, m1], dim=0)
         nest = False
 
+    maps_t = torch.where(_measured(maps_t, ns, gal_cut), maps_t, 0.0)
     analysis_maps = _apply_map2alm_weights(
         maps_t,
         nside=ns,
-        gal_cut=gal_cut,
         use_weights=use_weights,
         use_pixel_weights=use_pixel_weights,
         datapath=datapath,
@@ -1276,7 +1081,6 @@ def map2alm_spin(
         analysis_res = _apply_map2alm_weights(
             torch.stack([res0, res1], dim=0),
             nside=ns,
-            gal_cut=gal_cut,
             use_weights=use_weights,
             use_pixel_weights=use_pixel_weights,
             datapath=datapath,
@@ -1325,6 +1129,7 @@ def _map2alm_spin_single_pass(
         fused_rec = (
             os.environ.get("TORCHSKY_SPIN_MAP2ALM_RECURRENCE_CPP", "1") != "0"
             and _HAS_HEALPIX_SPIN_MAP2ALM_RING_REC
+            and has_native_spin(int(lmax), int(spin_i))
             and rows_ring.device.type == "cpu"
             and (not maps_t.requires_grad)
             and (not rows_ring.requires_grad)
@@ -1432,35 +1237,15 @@ def _map2alm_spin_single_pass(
                     != "0"
                     and s_plus.device.type == "cpu"
                 ):
-                    if s_plus.requires_grad or s_minus.requires_grad:
-                        c_plus, c_minus = SpinSHTIntegrate.apply(
-                            s_plus,
-                            s_minus,
-                            int(nside),
-                            int(lmax),
-                            int(mmax),
-                            int(spin_i),
-                            float(pix_w),
-                        )
-                    else:
-                        _, _, theta_ring_cpu, _ = _ring_layout_for_nside(int(nside))
-                        nrings = int(theta_ring_cpu.numel())
-                        w_vec = torch.full(
-                            (nrings,), float(pix_w), dtype=torch.float64, device="cpu"
-                        )
-                        sp_cpu = _cpu_c128(s_plus)
-                        sm_cpu = _cpu_c128(s_minus)
-                        c_stacked = _native_ops.spectral_spin_integrate_recurrence(
-                            sp_cpu,
-                            sm_cpu,
-                            theta_ring_cpu.contiguous(),
-                            w_vec,
-                            int(lmax),
-                            int(mmax),
-                            int(spin_i),
-                        )
-                        c_plus = c_stacked[0].to(device=s_plus.device)
-                        c_minus = c_stacked[1].to(device=s_minus.device)
+                    c_plus, c_minus = _spin_ring_integrate_recurrence_cpu(
+                        s_plus,
+                        s_minus,
+                        nside=int(nside),
+                        lmax=int(lmax),
+                        mmax=int(mmax),
+                        spin=int(spin_i),
+                        pix_w=float(pix_w),
+                    )
                 else:
                     c_plus, c_minus = _ring_spin_integrate_blocks(
                         s_plus,
@@ -1494,35 +1279,15 @@ def _map2alm_spin_single_pass(
                 and os.environ.get("TORCHSKY_SPIN_MAP2ALM_RECURRENCE_CPP", "1") != "0"
                 and s_plus.device.type == "cpu"
             ):
-                if s_plus.requires_grad or s_minus.requires_grad:
-                    c_plus, c_minus = SpinSHTIntegrate.apply(
-                        s_plus,
-                        s_minus,
-                        int(nside),
-                        int(lmax),
-                        int(mmax),
-                        int(spin_i),
-                        float(pix_w),
-                    )
-                else:
-                    _, _, theta_ring_cpu, _ = _ring_layout_for_nside(int(nside))
-                    nrings = int(theta_ring_cpu.numel())
-                    w_vec = torch.full(
-                        (nrings,), float(pix_w), dtype=torch.float64, device="cpu"
-                    )
-                    sp_cpu = _cpu_c128(s_plus)
-                    sm_cpu = _cpu_c128(s_minus)
-                    c_stacked = _native_ops.spectral_spin_integrate_recurrence(
-                        sp_cpu,
-                        sm_cpu,
-                        theta_ring_cpu.contiguous(),
-                        w_vec,
-                        int(lmax),
-                        int(mmax),
-                        int(spin_i),
-                    )
-                    c_plus = c_stacked[0].to(device=s_plus.device)
-                    c_minus = c_stacked[1].to(device=s_minus.device)
+                c_plus, c_minus = _spin_ring_integrate_recurrence_cpu(
+                    s_plus,
+                    s_minus,
+                    nside=int(nside),
+                    lmax=int(lmax),
+                    mmax=int(mmax),
+                    spin=int(spin_i),
+                    pix_w=float(pix_w),
+                )
             else:
                 c_plus, c_minus = _ring_spin_integrate_blocks(
                     s_plus,
@@ -1613,6 +1378,9 @@ def alm2map_spin(
         raise ValueError("alm arrays must have matching size")
 
     npix = _healpix.nside2npix(int(nside))
+    if spin_i > ll:  # a field has no degree below its spin
+        dtype = _preferred_real_dtype(alm1.device)
+        return torch.zeros(2, npix, dtype=dtype, device=alm1.device)
     neg_sign = -1.0 if (spin_i & 1) else 1.0  # (-1)^spin
     coeff_plus = (alm1 + 1j * alm2) * neg_sign
     coeff_minus = alm1 - 1j * alm2

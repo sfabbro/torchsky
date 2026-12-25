@@ -52,23 +52,25 @@ _SMACS_LICENCE = (
     "cite Pontoppidan et al. 2022 ApJL 936 L14 and acknowledge MAST/STScI"
 )
 SMACS_CENTRE = (110.8349, -73.4545)  # deg, ICRS: east of the cluster BCG, on NRCBLONG
+SMACS_ACTIVITIES = {"f444w": "02105", "f277w": "02101", "f356w": "02103"}
 
 # One entry per cutout: MAST product, extensions to copy, sky centre, size.
 CUTOUTS: dict[str, dict[str, Any]] = {
     **{
-        f"smacs0723_f444w_cal_{k}": {
-            "product": f"jw02736001001_02105_0000{k}_nrcblong_cal.fits",
+        f"smacs0723_{band}_cal_{k}": {
+            "product": f"jw02736001001_{activity}_0000{k}_nrcblong_cal.fits",
             "extensions": ("SCI", "ERR", "VAR_RNOISE"),
             "centre": SMACS_CENTRE,
             "size": 256,
             "license": _SMACS_LICENCE,
             "description": (
-                f"JWST NIRCam F444W calibrated exposure {k} of the 9-point "
+                f"JWST NIRCam {band.upper()} calibrated exposure {k} of the 9-point "
                 "INTRAMODULEBOX dither (NRCBLONG, 837 s), 256 x 256 px cutout of "
                 "SCI, ERR and VAR_RNOISE (MJy/sr) with the pipeline SIP WCS; pixels flagged "
                 "DO_NOT_USE are NaN in SCI"
             ),
         }
+        for band, activity in SMACS_ACTIVITIES.items()
         for k in (1, 2, 3, 4)
     },
     "smacs0723_f444w_i2d": {

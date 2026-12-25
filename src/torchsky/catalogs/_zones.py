@@ -10,8 +10,10 @@ pieces. Window edges are padded by a few ulp, so the candidate set is always
 a superset of the true pairs, whatever ``h`` is.
 
 Each candidate goes through a padded chord prefilter
-``|a - b|^2 <= 4 sin^2(R / 2)``. The pair is accepted on its exact atan2
-separation. ``h`` changes only the cost, never the result.
+``|a - b|^2 <= 4 sin^2(R / 2)``, padded by a few ulp of 1 as well as
+relatively, so that it never rejects a pair the atan2 test keeps. The pair is
+accepted on its exact atan2 separation. ``h`` changes only the cost, never the
+result.
 
 Cost is ``O((N + M) log M + K)`` for ``K`` candidates. Memory is bounded by
 ``max_pairs`` candidates per batch, and a single huge window is split across
@@ -382,12 +384,13 @@ def _candidate_tile(
     rr = rr_sorted[j] if rr_sorted is not None else 0.0
     thr = combine_radii(rl[i], rr, combine)
     half = torch.deg2rad(thr / 3600.0).clamp(max=math.pi) * 0.5
-    # Padded prefilter, then the exact atan2 test.
-    pre = (
-        chord2
-        <= (2.0 * torch.sin(half)) ** 2 * (1.0 + 64.0 * torch.finfo(chord2.dtype).eps)
-        + 1e-300
-    )
+    # Padded prefilter, then the exact atan2 test. The pad is absolute as well
+    # as relative: the atan2 separation of two unit vectors can imply a chord
+    # up to a few tenths of an ulp of 1 shorter than |a - b|, which no relative
+    # pad covers at arcsecond radii (it dropped about half of the pairs whose
+    # separation equals the radius).
+    eps = torch.finfo(chord2.dtype).eps
+    pre = chord2 <= (2.0 * torch.sin(half) * (1.0 + 32.0 * eps) + 16.0 * eps) ** 2
     keep = in_range & pre & (separation_arcsec(li, rj) <= thr)
     return i, j, chord2, keep
 

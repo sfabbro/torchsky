@@ -22,6 +22,7 @@ import torch.nn as nn
 from torch import Tensor
 
 from ..wcs import TangentPlaneFrame, WCS
+from ..wcs.core import _sky_wcs
 from ..device import _to
 
 if TYPE_CHECKING:
@@ -98,7 +99,7 @@ class ExposurePose(nn.Module):
             center_dec_deg=center_dec_deg,
         )
         world = torch.stack((ra_p, dec_p), dim=-1)
-        pixels = wcs.world_to_pixel_differentiable(world)
+        pixels = _sky_wcs(wcs).world_to_pixel_differentiable(world)
         return pixels[..., 0], pixels[..., 1]
 
 

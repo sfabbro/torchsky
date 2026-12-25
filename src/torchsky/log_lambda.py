@@ -1,12 +1,19 @@
 """Unit-integral Gaussian convolution on a uniformly spaced ln λ grid.
 
-Used for LOSVD broadening and published resolving-power LSFs. The kernel is
-normalized to sum to one. ``sigma → 0`` is the identity on the sampled grid
-(an honest sub-pixel statement, not a continuous Dirac identity).
+Used for LOSVD broadening and published resolving-power LSFs. The kernel sums to
+one and is exact for a spectrum that its grid samples well, at any width and any
+shift: a kernel that is narrower than two pixels is the convolution of the Gaussian
+with the function that interpolates the samples, a windowed sinc. Its lobes can be
+slightly negative next to features that the grid does not resolve.
+``sigma → 0`` is the identity on the sampled grid.
 """
 
 from __future__ import annotations
 
+import functools
+import math
+
+import numpy as np
 import torch
 from torch import Tensor
 from torch.nn import functional as F
@@ -14,14 +21,20 @@ from torch.nn import functional as F
 from .redshift import C_KM_S
 from .device import _as_tensor
 
-# Gaussian FWHM / σ. Formulation uses 2.355.
-_FWHM_OVER_SIGMA = 2.355
+_FWHM_OVER_SIGMA = math.sqrt(8.0 * math.log(2.0))
+# The kernel reaches this many sigma. From _SAMPLED pixels on, a sampled Gaussian
+# holds no more than exp(-2 pi**2) = 3e-9 above the grid's highest frequency.
+_REACH = 6.0
+_SAMPLED = 2.0
+# Exponential-of-semicircle window of the interpolating sinc: radius (pixels), shape.
+_WINDOW_RADIUS = 8.0
+_WINDOW_SHAPE = 8.0
 
 
 def sigma_R_kms(resolving_power: Tensor | float) -> Tensor:
     """Velocity width of a Gaussian LSF for published resolving power ``R``.
 
-    ``σ = c / (2.355 R)`` so the FWHM is ``c / R``.
+    ``σ = c / (sqrt(8 ln 2) R)`` so the FWHM is ``c / R``.
     """
     r = torch.as_tensor(resolving_power)
     return C_KM_S / (_FWHM_OVER_SIGMA * r.clamp_min(1.0e-12))
@@ -33,9 +46,8 @@ def convolve_log_lambda(
     sigma_kms: Tensor | float | None = None,
     *,
     sigma_px: Tensor | float | None = None,
-    kernel_radius: int = 8,
+    kernel_radius: int | None = None,
     mean_kms: Tensor | float = 0.0,
-    zero_mean: bool = False,
 ) -> Tensor:
     """Convolve ``flux`` with a unit-sum Gaussian in ln λ.
 
@@ -47,15 +59,15 @@ def convolve_log_lambda(
             per-pixel ``flux[..., n]``. Mutually exclusive with ``sigma_px``.
         sigma_px: Gaussian width in grid pixels, broadcastable to ``flux[..., 1]``
             or per-pixel ``flux[..., n]``. Mutually exclusive with ``sigma_kms``.
-        kernel_radius: half-width of the discrete kernel in pixels.
+        kernel_radius: half-width of the discrete kernel in pixels. By default
+            the kernel reaches 6 sigma beyond its mean. A smaller radius cuts it off
+            and rescales it to a unit sum, which makes it narrower than asked.
         mean_kms: optional kernel mean in km/s (LOSVD streaming), broadcastable
-            to ``flux[..., 1]`` or ``flux[..., n]``. The adjoint of a mean-``μ``
+            to ``flux[..., 1]`` or ``flux[..., n]``. A positive mean moves the
+            spectrum to longer wavelengths. The adjoint of a mean-``μ``
             kernel is the mean-``-μ`` kernel.
-        zero_mean: if True, rebuild the kernel so the discrete first moment
-            is zero (truncated-Gaussian centering). Incompatible with a
-            nonzero ``mean_kms``.
     """
-    if kernel_radius < 0:
+    if kernel_radius is not None and kernel_radius < 0:
         raise ValueError("kernel_radius must be non-negative")
     if (sigma_kms is None) == (sigma_px is None):
         raise ValueError("Specify exactly one of sigma_kms or sigma_px")
@@ -100,8 +112,6 @@ def convolve_log_lambda(
         )
 
     mean = _align(mean_kms)
-    if zero_mean and bool((mean.abs() > 0).any()):
-        raise ValueError("zero_mean=True requires mean_kms=0")
 
     dln: Tensor | None = None
     if dln_lambda is not None:
@@ -124,7 +134,10 @@ def convolve_log_lambda(
         assert sigma_kms is not None and dln is not None
         sigma_px_t = _align(sigma_kms).clamp_min(0.0) / (C_KM_S * dln)
 
-    radius = int(kernel_radius)
+    if kernel_radius is None:
+        radius = _kernel_radius(sigma_px_t, mean_px, n_pix)
+    else:
+        radius = int(kernel_radius)
     offsets = torch.arange(
         -radius, radius + 1, device=flux_t.device, dtype=flux_t.dtype
     )
@@ -134,43 +147,79 @@ def convolve_log_lambda(
     if per_pixel:
         sigma_px_grid = sigma_px_t.expand(batch, n_pix).unsqueeze(-1)
         mean_px_grid = mean_px.expand(batch, n_pix).unsqueeze(-1)
-        kernel = _unit_gaussian_kernel(
-            offsets, sigma_px_grid, mean_px_grid, zero_mean=zero_mean
-        )
+        kernel = _unit_gaussian_kernel(offsets, sigma_px_grid, mean_px_grid)
         padded = F.pad(flux_flat, (radius, radius))
         windows = padded.unfold(-1, 2 * radius + 1, 1)
         out = (windows * kernel).sum(dim=-1).reshape_as(flux_t)
         return out
 
-    kernel = _unit_gaussian_kernel(offsets, sigma_px_t, mean_px, zero_mean=zero_mean)
+    kernel = _unit_gaussian_kernel(offsets, sigma_px_t, mean_px)
     padded = F.pad(flux_flat.unsqueeze(0), (radius, radius))
     weight = kernel.unsqueeze(1)
     out = F.conv1d(padded, weight, groups=batch).reshape_as(flux_t)
     return out
 
 
-def _unit_gaussian_kernel(
-    offsets: Tensor,
-    sigma_px: Tensor,
-    mean_px: Tensor,
-    *,
-    zero_mean: bool,
-) -> Tensor:
-    """``(..., 2R+1)`` kernels. Tiny ``σ`` is a discrete delta at ``round(μ)``."""
-    tiny = sigma_px <= 1.0e-6
-    safe_sigma = sigma_px.clamp_min(1.0e-6)
-    z = (offsets - mean_px) / safe_sigma
+def _kernel_radius(sigma_px: Tensor, mean_px: Tensor, n_pix: int) -> int:
+    """Pixels that the kernels need, at most the length of the spectrum."""
+    sigma, mean = sigma_px.detach(), mean_px.detach().abs()
+    reach = _REACH * sigma + mean + _WINDOW_RADIUS * (sigma < _SAMPLED)
+    widest = float(reach.max()) if reach.numel() else 0.0
+    if not math.isfinite(widest):
+        raise ValueError("sigma and mean parameters must be finite")
+    return min(math.ceil(widest), n_pix)
+
+
+def _unit_gaussian_kernel(offsets: Tensor, sigma_px: Tensor, mean_px: Tensor) -> Tensor:
+    """``(..., 2R+1)`` weights of the pixels at ``offsets``, with unit sum.
+
+    The kernel at velocity ``v`` weighs the pixel at ``-v``. ``σ = 0``, ``μ = 0`` is a
+    discrete delta.
+    """
+    distance = offsets + mean_px
+    transformed = torch._C._are_functorch_transforms_active()
+    narrow = sigma_px < _SAMPLED
+    z = distance / torch.where(narrow, _SAMPLED, sigma_px)
     kernel = torch.exp(-0.5 * z * z)
-    kernel = kernel / kernel.sum(dim=-1, keepdim=True).clamp_min(1.0e-12)
-    if zero_mean:
-        moment = (offsets * kernel).sum(dim=-1, keepdim=True)
-        z = (offsets - (mean_px - moment)) / safe_sigma
-        kernel = torch.exp(-0.5 * z * z)
-        kernel = kernel / kernel.sum(dim=-1, keepdim=True).clamp_min(1.0e-12)
-    nearest = torch.argmin((offsets - mean_px).abs(), dim=-1, keepdim=True)
-    delta = torch.zeros_like(kernel)
-    delta.scatter_(-1, nearest, 1.0)
-    return torch.where(tiny, delta, kernel)
+    if transformed or bool(narrow.any()):
+        kernel = torch.where(narrow, _interpolated_gaussian(distance, sigma_px), kernel)
+    total = kernel.sum(dim=-1, keepdim=True)
+    if not transformed and not bool((total > 0.0).all()):
+        raise ValueError("kernel_radius is too small to reach the mean of the kernel")
+    kernel = kernel / total
+    # Without a width or a shift the spectrum stays as it is, to the last bit.
+    delta = (offsets == 0).to(kernel.dtype).expand_as(kernel)
+    return torch.where((sigma_px == 0) & (mean_px == 0), delta, kernel)
+
+
+@functools.lru_cache(maxsize=1)
+def _interpolant_spectrum() -> tuple[list[float], list[float]]:
+    """Frequencies (radians per pixel) and weights of the windowed sinc.
+
+    ``sum(weights * cos(frequencies * x))`` is the sinc under its window at ``x``. The
+    nodes resolve offsets to ``_REACH * _SAMPLED + _WINDOW_RADIUS`` pixels, and the
+    range holds the edge that the window gives the band.
+    """
+    node, weight = np.polynomial.legendre.leggauss(256)
+    x = 0.5 * _WINDOW_RADIUS * (node + 1.0)
+    window = np.exp(_WINDOW_SHAPE * (np.sqrt(1.0 - (x / _WINDOW_RADIUS) ** 2) - 1.0))
+    samples = _WINDOW_RADIUS * weight * np.sinc(x) * window
+    node, weight = np.polynomial.legendre.leggauss(64)
+    top = math.pi + 1.6 * _WINDOW_SHAPE / _WINDOW_RADIUS
+    omega = 0.5 * top * (node + 1.0)
+    transform = np.cos(omega[:, None] * x) @ samples
+    return omega.tolist(), (0.5 * top * weight * transform / math.pi).tolist()
+
+
+def _interpolated_gaussian(distance: Tensor, sigma: Tensor) -> Tensor:
+    """The windowed sinc convolved with a Gaussian of width ``sigma``, at ``distance``."""
+    omega, weight = (
+        torch.tensor(a, dtype=distance.dtype, device=distance.device)
+        for a in _interpolant_spectrum()
+    )
+    spectrum = weight * torch.exp(-0.5 * (sigma.unsqueeze(-1) * omega).square())
+    value = (spectrum * torch.cos(distance.unsqueeze(-1) * omega)).sum(-1)
+    return torch.where(distance.abs() < _REACH * sigma + _WINDOW_RADIUS, value, 0.0)
 
 
 __all__ = [

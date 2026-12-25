@@ -77,9 +77,9 @@ def test_the_response_is_fitted_and_keeps_its_own_flux_scale(sky_and_response):
         "dil" not in P
     )  # the common-blur rule is off: the kernel is identified by the sky
     assert float(P["m"].abs().max()) == 0.0  # no mean is removed from the throughput
-    assert float(op.bkg[op.ref_eids].abs().sum()) > 0
+    assert float(op.bkg[op.ref_eids].abs().detach().sum()) > 0
     assert (
-        float(op.affine[op.ref_eids, 4:6].abs().sum()) > 0
+        float(op.affine[op.ref_eids, 4:6].abs().detach().sum()) > 0
     )  # translations moved and were not re-centred to zero mean
 
 

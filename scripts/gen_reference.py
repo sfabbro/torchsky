@@ -21,6 +21,7 @@ derived from ``torchsky``. Run from the repository root:
 from __future__ import annotations
 
 import argparse
+import functools
 import importlib
 import inspect
 import json
@@ -162,6 +163,19 @@ def _member_directive(namespace: str, members: list[str]) -> list[str]:
     return lines
 
 
+@functools.cache
+def _static_package(package: str) -> griffe.GriffeLoader:
+    """Parse one package from the source tree, once."""
+    loader = griffe.GriffeLoader(search_paths=[str(SRC)])
+    loader.load(package)
+    return loader
+
+
+def _static_module(path: str) -> griffe.Object | griffe.Alias:
+    """Return the static description of the module at a dotted path."""
+    return _static_package(path.partition(".")[0]).modules_collection[path]
+
+
 def _is_typing_alias(obj: object) -> bool:
     return type(obj).__module__ == "typing" or str(obj).startswith("typing.")
 
@@ -218,9 +232,7 @@ def _render_members(
         canonical = _canonical_path(obj)
         canonical_member = griffe_module
         try:
-            canonical_member = griffe.load(
-                canonical.rsplit(".", 1)[0], search_paths=[str(SRC)]
-            )
+            canonical_member = _static_module(canonical.rsplit(".", 1)[0])
         except Exception:
             canonical_member = None
         if (
@@ -301,7 +313,7 @@ def _render_namespace(
     module = importlib.import_module(namespace)
     resolved = _resolve(namespace, manifest[namespace])
     objects = dict(resolved)
-    griffe_module = griffe.load(namespace, search_paths=[str(SRC)])
+    griffe_module = _static_module(namespace)
     groups: dict[str, list[str]] = {}
     for name, obj in resolved:
         groups.setdefault(_group_for(obj, namespace), []).append(name)
@@ -388,7 +400,7 @@ def _render_module(entry: dict, registry: dict) -> str:
         names = selected
     resolved = _resolve(namespace, names)
     objects = dict(resolved)
-    griffe_module = griffe.load(namespace, search_paths=[str(SRC)])
+    griffe_module = _static_module(namespace)
     groups: dict[str, list[str]] = {}
     for name, obj in resolved:
         groups.setdefault(_group_for(obj, namespace), []).append(name)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 
+import pytest
 import torch
 
 from torchsky.map import (
@@ -12,6 +13,7 @@ from torchsky.map import (
     coadd,
     coadd_cube,
     coadd_healpix,
+    resample,
     resample_healpix,
 )
 from torchsky.sphere import BMOC, MOC, SparseHealpixMap, sample_randoms
@@ -425,3 +427,96 @@ def test_clean_api_aliases_across_wcs_sphere_catalogs_map() -> None:
     assert tmap.CubeResult is tmap.CubeResult
     assert tmap.MultibandResult is tmap.MultibandResult
     assert tmap.ApertureUncertainty is tmap.ApertureUncertainty
+
+
+def _latitude_first(header: dict) -> dict:
+    """The same mapping with declination listed as the first world axis."""
+    swapped = dict(header)
+    for name in ("CTYPE", "CRVAL"):
+        swapped[f"{name}1"], swapped[f"{name}2"] = (
+            header[f"{name}2"],
+            header[f"{name}1"],
+        )
+    for pixel in (1, 2):
+        swapped[f"CD1_{pixel}"] = header[f"CD2_{pixel}"]
+        swapped[f"CD2_{pixel}"] = header[f"CD1_{pixel}"]
+    return swapped
+
+
+SKEWED = {
+    "NAXIS": 2,
+    "NAXIS1": 48,
+    "NAXIS2": 40,
+    "CTYPE1": "RA---CAR",
+    "CTYPE2": "DEC--CAR",
+    "CRPIX1": 20.0,
+    "CRPIX2": 22.0,
+    "CRVAL1": 150.0,
+    "CRVAL2": 0.0,
+    "CD1_1": -0.02,
+    "CD1_2": 0.003,
+    "CD2_1": 0.001,
+    "CD2_2": 0.025,
+}
+
+
+@pytest.mark.parametrize("kernel", ["nearest", "lanczos3", "drizzle_square"])
+def test_images_that_list_declination_first_are_resampled(kernel: str) -> None:
+    generator = torch.Generator().manual_seed(4)
+    image = torch.randn(40, 48, generator=generator)
+    target = {**SKEWED, "CRPIX1": 21.3, "CRPIX2": 20.6}
+    results = [
+        resample(
+            Observation(data=image, header=source, weight_map=torch.ones_like(image)),
+            Target(grid),
+            kernel=kernel,
+        )
+        for source in (SKEWED, _latitude_first(SKEWED))
+        for grid in (target, _latitude_first(target))
+    ]
+    assert float(results[0].weight.sum()) > 1000.0
+    for other in results[1:]:
+        torch.testing.assert_close(other.data, results[0].data, rtol=0, atol=2e-5)
+        torch.testing.assert_close(other.weight, results[0].weight, rtol=1e-5, atol=0)
+
+
+def test_footprints_of_images_that_list_declination_first() -> None:
+    wcs, swapped = WCS(SKEWED), WCS(_latitude_first(SKEWED))
+    assert MOC.from_wcs(swapped, max_order=8) == MOC.from_wcs(wcs, max_order=8)
+    maps = [
+        SparseHealpixMap.from_wcs(w, 256, weight=torch.ones(40, 48))
+        for w in (wcs, swapped)
+    ]
+    assert torch.equal(maps[0].valid_pixels, maps[1].valid_pixels)
+    image = torch.arange(40.0 * 48.0).reshape(40, 48)
+    coadds = [
+        coadd_healpix([Observation(data=image, header=header)], nside=256, sparse=False)
+        for header in (SKEWED, _latitude_first(SKEWED))
+    ]
+    torch.testing.assert_close(coadds[0].data, coadds[1].data, equal_nan=True)
+    # The caller keeps the world axes of the header.
+    lat, lon = swapped.pixel_to_world(torch.tensor([3.0]), torch.tensor([5.0]))
+    torch.testing.assert_close(
+        torch.stack(wcs.pixel_to_world(torch.tensor([3.0]), torch.tensor([5.0]))),
+        torch.stack((lon, lat)),
+    )
+
+
+@pytest.mark.parametrize("latitude_first", [False, True])
+def test_pixel_areas_add_up_around_the_pole(latitude_first: bool) -> None:
+    header = {
+        **SKEWED,
+        "CTYPE1": "RA---ZEA",
+        "CTYPE2": "DEC--ZEA",
+        "CRVAL2": 90.0,
+        "CD1_1": -0.05,
+        "CD1_2": 0.0,
+        "CD2_1": 0.0,
+        "CD2_2": 0.05,
+    }
+    wcs = WCS(_latitude_first(header) if latitude_first else header)
+    area = wcs.pixel_area_map()
+    # ZEA is an equal-area projection.
+    torch.testing.assert_close(
+        area, torch.full_like(area, 0.05**2), rtol=1e-6, atol=0.0
+    )

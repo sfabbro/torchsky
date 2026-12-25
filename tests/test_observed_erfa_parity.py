@@ -153,3 +153,25 @@ def test_refraction_model_and_site_humidity_reach_every_entry_point():
     )
     dry_alt = observed_altaz(state, site=dry, **kw)[1]
     assert not torch.equal(dry_alt, ref_alt)
+
+
+def test_observed_altaz_on_a_day_with_a_leap_second():
+    day = np.array([0.0, 0.25, 0.5, 0.75, 0.9999])
+    mjd = 57753.0 + day  # 2016-12-31 has 86401 seconds
+    ra, dec, zeros = 80.0 + 60.0 * day, np.linspace(-40.0, 70.0, 5), np.zeros(5)
+    aob, zob, *_ = erfa.atco13(
+        np.radians(ra), np.radians(dec), zeros, zeros, zeros, zeros,
+        2400000.5 * np.ones(5), mjd, -0.4, np.radians(-155.47), np.radians(19.83),
+        4200.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.55,
+    )  # fmt: skip
+    az, alt = observed_altaz(
+        CatalogState(lon=torch.tensor(ra), lat=torch.tensor(dec), frame="ICRS"),
+        obstime_mjd_utc=torch.tensor(mjd),
+        site=Site(lon_deg=-155.47, lat_deg=19.83, height_m=4200.0),
+        eop=EarthOrientation(dut1_s=-0.4),
+        aberration=True,
+    )
+    alt_e = 90.0 - np.degrees(zob)
+    east = ((az.numpy() - np.degrees(aob) + 180.0) % 360.0 - 180.0) * MAS
+    assert np.abs(east * np.cos(np.radians(alt_e))).max() < 1.0
+    assert np.abs(alt.numpy() - alt_e).max() * MAS < 1.0

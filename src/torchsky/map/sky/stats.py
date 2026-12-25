@@ -1,7 +1,28 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 from torch import Tensor
+
+from ..._robust import huber_weights, nan_median_and_sigma, tukey_weights
+
+
+def _reweighted_location(
+    x: Tensor,
+    weight_fn: Callable[..., Tensor],
+    *,
+    dim: int,
+    delta: float,
+    keepdim: bool,
+) -> Tensor:
+    with torch.no_grad():
+        finite = torch.isfinite(x)
+        usable = torch.where(finite, x, torch.nan)
+        median, sigma = nan_median_and_sigma(usable, dim, keepdim=True)
+        weight = weight_fn(usable - median, sigma, delta)
+    total = (weight * torch.where(finite, x, 0.0)).sum(dim=dim, keepdim=keepdim)
+    return total / weight.sum(dim=dim, keepdim=keepdim)
 
 
 def huber_location(
@@ -13,28 +34,12 @@ def huber_location(
 ) -> Tensor:
     """One-step Huber robust location estimate along *dim*.
 
-    Uses the median as initial location, MAD as scale, then one
-    reweighted step.  Vectorised over all batch dimensions.
+    Starts from the median with the MAD as scale, then takes one reweighted
+    step.  Non-finite values are ignored, and a slice without a finite value
+    gives NaN.  The estimate follows the units of *x* exactly:
+    ``huber_location(a * x + b) == a * huber_location(x) + b``.
     """
-    with torch.no_grad():
-        mid = x.shape[dim] // 2
-        med = torch.select(torch.sort(x, dim=dim).values, dim, mid).unsqueeze(dim)
-        r = x - med
-        mad = (
-            torch.select(torch.sort(r.abs(), dim=dim).values, dim, mid)
-            .unsqueeze(dim)
-            .clamp(min=1e-10)
-        )
-    scale = mad * 1.4826
-    thresh = delta * scale
-    w = torch.where(
-        r.abs() <= thresh,
-        torch.ones_like(r),
-        thresh / r.abs().clamp_min(1e-10),
-    )
-    num = (w * x).sum(dim=dim, keepdim=keepdim)
-    den = w.sum(dim=dim, keepdim=keepdim).clamp(min=1e-10)
-    return num / den
+    return _reweighted_location(x, huber_weights, dim=dim, delta=delta, keepdim=keepdim)
 
 
 def tukey_location(
@@ -44,20 +49,8 @@ def tukey_location(
     delta: float = 4.685,
     keepdim: bool = False,
 ) -> Tensor:
-    """One-step Tukey bisquare robust location estimate along *dim*."""
-    with torch.no_grad():
-        mid = x.shape[dim] // 2
-        med = torch.select(torch.sort(x, dim=dim).values, dim, mid).unsqueeze(dim)
-        r = x - med
-        mad = (
-            torch.select(torch.sort(r.abs(), dim=dim).values, dim, mid)
-            .unsqueeze(dim)
-            .clamp(min=1e-10)
-        )
-    scale = mad * 1.4826
-    u = r / (delta * scale)
-    u_sq = u**2
-    w = torch.where(u_sq < 1.0, (1.0 - u_sq) ** 2, torch.zeros_like(u))
-    num = (w * x).sum(dim=dim, keepdim=keepdim)
-    den = w.sum(dim=dim, keepdim=keepdim).clamp(min=1e-10)
-    return num / den
+    """One-step Tukey bisquare robust location estimate along *dim*.
+
+    Handles non-finite values and units as :func:`huber_location` does.
+    """
+    return _reweighted_location(x, tukey_weights, dim=dim, delta=delta, keepdim=keepdim)

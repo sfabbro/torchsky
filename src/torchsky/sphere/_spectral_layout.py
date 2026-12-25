@@ -20,6 +20,16 @@ from ._spectral_config import (
 from ..device import _to
 
 
+def _integer_sqrt(value: int) -> int:
+    """``math.isqrt``, which torch.compile cannot trace on Python 3.15."""
+    root = int(value**0.5)
+    while root * root > value:
+        root -= 1
+    while (root + 1) * (root + 1) <= value:
+        root += 1
+    return root
+
+
 def _infer_lmax_mmax_from_nalm(
     nalm: int, lmax: int | None, mmax: int | None
 ) -> tuple[int, int]:
@@ -27,7 +37,7 @@ def _infer_lmax_mmax_from_nalm(
         raise ValueError("nalm must be positive")
     if lmax is None and mmax is None:
         disc = 1 + 8 * nalm
-        root = int(math.isqrt(disc))
+        root = _integer_sqrt(disc)
         if root * root != disc:
             raise ValueError("cannot infer lmax from nalm")
         ell = (root - 3) // 2
@@ -35,7 +45,8 @@ def _infer_lmax_mmax_from_nalm(
             raise ValueError("cannot infer lmax from nalm")
         return int(ell), int(ell)
     if lmax is None:
-        raise ValueError("lmax must be provided when mmax is provided")
+        assert mmax is not None
+        return _infer_lmax_for_fixed_mmax(nalm, mmax), int(mmax)
     mm = int(lmax if mmax is None else mmax)
     if _core_mod.alm_size(int(lmax), mm) != nalm:
         raise ValueError("nalm does not match provided lmax/mmax")
@@ -48,7 +59,7 @@ def _infer_lmax_for_fixed_mmax(nalm: int, mmax: int) -> int:
     mm = int(mmax)
     if mm < 0:
         raise ValueError("mmax must be non-negative")
-    num = nalm + (mm * (mm - 1)) // 2
+    num = nalm + (mm * (mm + 1)) // 2
     den = mm + 1
     if num % den != 0:
         raise ValueError("cannot infer lmax from nalm/mmax")

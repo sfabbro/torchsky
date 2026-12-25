@@ -305,38 +305,56 @@ def _photometry_unit(output: PhotometryOutput) -> str:
     return "microJy"
 
 
-def _integrate_one_grid(
+def _integrate(
     wave: torch.Tensor,
     batch: torch.Tensor,
     passband: Passband,
     *,
     output: PhotometryOutput,
     min_coverage: float,
-    weighting: Weighting = "photon",
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, str]:
-    grid, response, coverage = _covered_grid(wave, passband, weighting=weighting)
-    values = torch.full(
-        (batch.shape[0],), torch.nan, dtype=batch.dtype, device=batch.device
-    )
-    valid = (coverage >= min_coverage) & (grid.numel() >= 2)
-    unit = _photometry_unit(output)
-    if bool(torch.any(valid)):
-        sampled_flux = _linear_interpolate(wave, batch, grid)
-        lambda_weight, nu_weight = _band_weights(response, grid, weighting)
-        numerator = torch.trapezoid(sampled_flux * lambda_weight, grid, dim=-1)
-        if output == "mean_f_lambda":
-            denominator = torch.trapezoid(lambda_weight, grid)
-            values = torch.where(valid, numerator / denominator, values)
-        else:
-            # Same quadrature as the numerator so a constant F_ν is recovered
-            # after the spectrum samples are unioned into the passband grid.
-            denominator = _C_ANGSTROM_PER_SECOND * torch.trapezoid(nu_weight, grid)
-            values = torch.where(valid, numerator / denominator * 1.0e29, values)
-            if output == "ab_mag":
-                values = torch.where(
-                    values > 0, -2.5 * torch.log10(values / _AB_ZERO_UJY), torch.nan
-                )
-    return values, coverage, valid, unit
+    mask: torch.Tensor | None,
+    weighting: Weighting,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Values, coverage and validity of the rows of ``batch`` on one grid.
+
+    A spectrum exists between two adjacent samples if both do, so nothing is
+    interpolated over a hole in ``mask``.
+    """
+    grid, response, full_weight = _covered_grid(wave, passband, weighting=weighting)
+    rows = batch.shape[:1]
+    if grid.numel() < 2:
+        return (
+            batch.new_full(rows, torch.nan),
+            batch.new_zeros(rows),
+            torch.zeros(rows, dtype=torch.bool, device=batch.device),
+        )
+    if mask is not None:
+        batch = torch.where(mask, batch, 0.0)
+        middle = 0.5 * (grid[1:] + grid[:-1])
+        after = torch.searchsorted(wave, middle).clamp(1, wave.numel() - 1)
+        exists = mask[:, after - 1] & mask[:, after]
+
+    def integral(value: torch.Tensor) -> torch.Tensor:
+        if mask is None:
+            return torch.trapezoid(value, grid, dim=-1)
+        cells = 0.5 * (value[..., 1:] + value[..., :-1]) * grid.diff()
+        return torch.where(exists, cells, 0.0).sum(-1)
+
+    lambda_weight, nu_weight = _band_weights(response, grid, weighting)
+    denominator = integral(lambda_weight)
+    coverage = (denominator / full_weight).expand(rows)
+    valid = (coverage >= min_coverage) & (denominator > 0)
+    if output != "mean_f_lambda":
+        # Same quadrature as the numerator so a constant F_ν is recovered
+        # after the spectrum samples are unioned into the passband grid.
+        denominator = _C_ANGSTROM_PER_SECOND * 1.0e-29 * integral(nu_weight)
+    numerator = integral(_linear_interpolate(wave, batch, grid) * lambda_weight)
+    values = numerator / torch.where(valid, denominator, 1.0)
+    if output == "ab_mag":
+        valid_flux = valid & (values > 0)
+        values = -2.5 * torch.log10(torch.where(valid_flux, values, 1.0) / _AB_ZERO_UJY)
+        return torch.where(valid_flux, values, torch.nan), coverage, valid
+    return torch.where(valid, values, torch.nan), coverage, valid
 
 
 def synthetic_photometry(
@@ -418,8 +436,7 @@ def synthetic_photometry(
         mask_t = _as_tensor(mask, dtype=torch.bool, device=wave.device)
         if mask_t.shape != flux.shape:
             raise ValueError("mask must have the same shape as flux_lambda")
-        mask_t = mask_t.reshape(-1, n_wave)
-        shared = shared and bool(mask_t.all())
+        mask_t = None if bool(mask_t.all()) else mask_t.reshape(-1, n_wave)
     if (
         n_wave < 2
         or not torch.all(torch.isfinite(waves))
@@ -434,51 +451,41 @@ def synthetic_photometry(
             "flux_lambda must be finite; represent missing samples with mask=False"
         )
 
+    if bool((waves <= 0).any()):
+        raise ValueError("spectrum wavelengths must be positive")
     if shared:
-        values, coverage, valid, unit = _integrate_masked(
-            _to_angstrom(waves[0]),
+        values, coverage, valid = _integrate(
+            waves[0],
             batch,
             passband,
             output=output,
             min_coverage=min_coverage,
-            mask=None if mask_t is None else mask_t[0],
+            mask=mask_t,
             weighting=weighting,
         )
-        cov_out = coverage.expand(result_shape)
-        valid_out = valid.expand(result_shape)
     else:
-        values = torch.empty(batch.shape[0], dtype=batch.dtype, device=batch.device)
-        covs = torch.empty(batch.shape[0], dtype=batch.dtype, device=batch.device)
-        valids = torch.empty(batch.shape[0], dtype=torch.bool, device=batch.device)
-        unit = _photometry_unit(output)
-        for i in range(batch.shape[0]):
-            keep = mask_t[i] if mask_t is not None else None
-            row_wave = waves[i]
-            row_flux = batch[i : i + 1]
-            if keep is not None and int(keep.sum()) < 2:
-                values[i] = torch.nan
-                covs[i] = 0.0
-                valids[i] = False
-                continue
-            row, cov, ok, _ = _integrate_masked(
-                _to_angstrom(row_wave),
-                row_flux,
+        pieces = [
+            _integrate(
+                waves[i],
+                batch[i : i + 1],
                 passband,
                 output=output,
                 min_coverage=min_coverage,
-                mask=keep,
+                mask=None if mask_t is None else mask_t[i : i + 1],
                 weighting=weighting,
             )
-            values[i] = row[0]
-            covs[i] = cov
-            valids[i] = bool(ok)
-        cov_out = covs.reshape(result_shape)
-        valid_out = valids.reshape(result_shape)
+            for i in range(batch.shape[0])
+        ]
+        if pieces:
+            values, coverage, valid = (torch.cat(p) for p in zip(*pieces, strict=True))
+        else:
+            values = coverage = batch.new_zeros(0)
+            valid = torch.zeros(0, dtype=torch.bool, device=batch.device)
     return PhotometryResult(
         value=values.reshape(result_shape),
-        unit=unit,
-        coverage=cov_out,
-        valid=valid_out,
+        unit=_photometry_unit(output),
+        coverage=coverage.reshape(result_shape),
+        valid=valid.reshape(result_shape),
     )
 
 
@@ -643,129 +650,20 @@ def vega_zero_point(
     ).value
 
 
-def _boolean_run_slices(mask: torch.Tensor) -> list[tuple[int, int]]:
-    """Inclusive-exclusive ``[start, stop)`` runs of True in a 1-D mask."""
-    if mask.ndim != 1:
-        raise ValueError("mask runs are computed on a 1-D mask")
-    padded = torch.cat(
-        (
-            mask.new_zeros((1,), dtype=torch.bool),
-            mask,
-            mask.new_zeros((1,), dtype=torch.bool),
-        )
-    )
-    delta = padded[1:].to(torch.int8) - padded[:-1].to(torch.int8)
-    starts = (delta == 1).nonzero(as_tuple=False).flatten()
-    stops = (delta == -1).nonzero(as_tuple=False).flatten()
-    return list(zip(starts.tolist(), stops.tolist(), strict=True))
-
-
-def _integrate_masked(
-    wave: torch.Tensor,
-    batch: torch.Tensor,
-    passband: Passband,
-    *,
-    output: PhotometryOutput,
-    min_coverage: float,
-    mask: torch.Tensor | None,
-    weighting: Weighting = "photon",
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, str]:
-    """Integrate, splitting at mask holes so invalid samples are not interpolated."""
-    if mask is None or bool(mask.all()):
-        return _integrate_one_grid(
-            wave,
-            batch,
-            passband,
-            output=output,
-            min_coverage=min_coverage,
-            weighting=weighting,
-        )
-    unit = _photometry_unit(output)
-    values = torch.full(
-        (batch.shape[0],), torch.nan, dtype=batch.dtype, device=batch.device
-    )
-    zero = torch.zeros((), dtype=batch.dtype, device=batch.device)
-    runs = [
-        (start, stop) for start, stop in _boolean_run_slices(mask) if stop - start >= 2
-    ]
-    if not runs:
-        return (
-            values,
-            zero,
-            torch.zeros((), dtype=torch.bool, device=batch.device),
-            unit,
-        )
-
-    numerator = torch.zeros(batch.shape[0], dtype=batch.dtype, device=batch.device)
-    den_lambda = zero.clone()
-    den_nu = zero.clone()
-    covered = zero.clone()
-    full_weight = _passband_weight(passband, wave, weighting)
-    for start, stop in runs:
-        grid, response, piece_coverage = _covered_grid(
-            wave[start:stop], passband, full_weight, weighting=weighting
-        )
-        if grid.numel() < 2:
-            continue
-        sampled_flux = _linear_interpolate(wave[start:stop], batch[:, start:stop], grid)
-        lambda_weight, nu_weight = _band_weights(response, grid, weighting)
-        numerator = numerator + torch.trapezoid(
-            sampled_flux * lambda_weight, grid, dim=-1
-        )
-        den_lambda = den_lambda + torch.trapezoid(lambda_weight, grid)
-        den_nu = den_nu + _C_ANGSTROM_PER_SECOND * torch.trapezoid(nu_weight, grid)
-        covered = covered + piece_coverage * full_weight
-    coverage = covered / full_weight
-    valid = (coverage >= min_coverage) & (den_lambda > 0)
-    if output == "mean_f_lambda":
-        values = torch.where(valid, numerator / den_lambda, values)
-    else:
-        values = torch.where(valid, numerator / den_nu * 1.0e29, values)
-        if output == "ab_mag":
-            values = torch.where(
-                values > 0, -2.5 * torch.log10(values / _AB_ZERO_UJY), torch.nan
-            )
-    return values, coverage, valid, unit
-
-
-def _to_angstrom(wavelength: torch.Tensor) -> torch.Tensor:
-    """Validate the Angstrom-native spectral grid."""
-    if wavelength.numel() and bool((wavelength <= 0).any()):
-        raise ValueError("spectrum wavelengths must be positive")
-    return wavelength
-
-
-def _passband_weight(
-    passband: Passband, wave: torch.Tensor, weighting: Weighting = "photon"
-) -> torch.Tensor:
-    """Full reference weight, ``int R lambda dlambda`` (photon) or ``int R dlambda``."""
-    pb_wave = _to(passband.wavelength, device=wave.device, dtype=wave.dtype)
-    pb_response = _to(passband.throughput, device=wave.device, dtype=wave.dtype)
-    return torch.trapezoid(_band_weights(pb_response, pb_wave, weighting)[0], pb_wave)
-
-
 def _covered_grid(
-    wave: torch.Tensor,
-    passband: Passband,
-    full_weight: torch.Tensor | None = None,
-    *,
-    weighting: Weighting = "photon",
+    wave: torch.Tensor, passband: Passband, *, weighting: Weighting
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Union grid of the spectrum and passband support with linear responses."""
+    """Union grid of the spectrum and passband support, the response on it, and the
+    weight of the whole passband: ``int R lambda dlambda`` or ``int R dlambda``."""
     pb_wave = _to(passband.wavelength, device=wave.device, dtype=wave.dtype)
     pb_response = _to(passband.throughput, device=wave.device, dtype=wave.dtype)
-    if full_weight is None:
-        full_weight = torch.trapezoid(
-            _band_weights(pb_response, pb_wave, weighting)[0], pb_wave
-        )
+    full_weight = torch.trapezoid(
+        _band_weights(pb_response, pb_wave, weighting)[0], pb_wave
+    )
     left = torch.maximum(wave[0], pb_wave[0])
     right = torch.minimum(wave[-1], pb_wave[-1])
     if not bool(right > left):
-        return (
-            pb_wave[:0],
-            pb_response[:0],
-            torch.zeros((), dtype=wave.dtype, device=wave.device),
-        )
+        return pb_wave[:0], pb_response[:0], full_weight
     pb_inside = pb_wave[(pb_wave > left) & (pb_wave < right)]
     spectrum_inside = wave[(wave > left) & (wave < right)]
     # Sorted, not deduplicated: coincident spectrum and passband samples must
@@ -774,10 +672,7 @@ def _covered_grid(
         torch.cat((left[None], pb_inside, spectrum_inside, right[None]))
     ).values
     response = _linear_interpolate(pb_wave, pb_response.unsqueeze(0), grid).squeeze(0)
-    coverage = (
-        torch.trapezoid(_band_weights(response, grid, weighting)[0], grid) / full_weight
-    )
-    return grid, response, coverage
+    return grid, response, full_weight
 
 
 def _linear_interpolate(

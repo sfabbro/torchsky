@@ -543,6 +543,10 @@ def _csc_x2s(xi: Tensor, eta: Tensor) -> Tuple[Tensor, Tensor]:
         torch.where(face == 5, -t, psi * t),
     )
     phi, theta = _lmn_to_native(lx, m, n)
+    if n.dtype == torch.float64:
+        # The float32 sum leaves (l, m, n) a little off unit length, which atan2
+        # removes; WCSLIB takes asin(n), 0.03 mas away.
+        theta = torch.asin(n) * R2D
     nan = torch.full_like(phi, float("nan"))
     return torch.where(valid, phi, nan), torch.where(valid, theta, nan)
 

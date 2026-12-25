@@ -12,7 +12,7 @@ from ...device import resolve_device, _to
 
 from ..solvers import SurveyInstrumentComponentMixer
 
-from .losses import _field_residual_loss
+from .losses import _field_residual_loss, _nonzero
 from .observation_ops import (
     observation_support_mask as _observation_support_mask,
 )
@@ -309,9 +309,7 @@ def field_component_anchor_loss(
                 logvar=None,
             )
         )
-        term_loss = float(term.loss_weight) * (
-            weighted_loss / torch.clamp(weight.sum(), min=1.0e-8)
-        )
+        term_loss = float(term.loss_weight) * (weighted_loss / _nonzero(weight.sum()))
         total = term_loss if total is None else total + term_loss
     if total is None:
         return torch.zeros(

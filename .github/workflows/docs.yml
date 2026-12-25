@@ -17,10 +17,12 @@ concurrency:
 jobs:
   build:
     name: Build site
+    # A fork has no site to publish: it builds only when started by hand.
+    if: github.repository == 'astroai/torchsky' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa
         with:
           pixi-version: v0.82.0
       - name: Install docs environment
@@ -29,11 +31,11 @@ jobs:
         run: pixi install --frozen -e test
       - name: Docs contract (strict build, links, anchors, generated pages, snippets, tests)
         run: pixi run docs-contract
-      # Pages exists only on astroai/torchsky; forks still run the docs contract.
+      # Pages exists only on astroai/torchsky.
       - if: github.repository == 'astroai/torchsky'
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d
       - if: github.repository == 'astroai/torchsky'
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf
         with:
           path: site/
 

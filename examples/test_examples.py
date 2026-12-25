@@ -39,8 +39,10 @@ SKIP = 77
 # The TAP cones of the catalogue example can take minutes on the first, uncached run.
 # legacy_field_fit.py fits one network to six images for 240 steps (fewer
 # steps miss its own loss check): measured 116 s on an M2 CPU under load.
+# jwst_learned_sky.py solves nine JWST exposures: measured 95 s on one CPU core.
 TIMEOUTS: dict[str, int] = {
     "crossmatch_gaia_2mass_allwise.py": 600,
+    "jwst_learned_sky.py": 360,
     "legacy_field_fit.py": 360,
 }
 
