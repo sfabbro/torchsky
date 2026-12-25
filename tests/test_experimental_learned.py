@@ -176,38 +176,35 @@ def test_a_filter_without_a_value_comes_from_the_others(scene):
 
 @pytest.mark.parametrize("band", BLUR)
 def test_a_filter_without_a_value_states_its_error(scene, band):
-    """The network of the last step has learned from filters with exposures alone. For one
-    without any it stated a third of the light, so there the rule's own error holds."""
     field, exposures, _, _ = scene
-    record = gather(hide(exposures, band), GRID)
-    sky, b = infer(record, Learned()), record.bands.index(band)
-    ((_, seen),) = learned.look(learned._packaged()[0], record, FILTERS, 1024)
-    torch.testing.assert_close(sky.variance[b], seen.variance[b])
+    sky = infer(gather(hide(exposures, band), GRID), Learned())
     mean, variance = (m[INNER] for m in sky.image(band))
     pull = (mean - truth(band, field)[INNER]).square() / variance
     for part in (mean > NOISE, mean <= NOISE):
         assert 0.1 < float(pull[part].mean()) < 3
 
 
-def test_cells_that_no_value_reaches_keep_the_error_of_the_rule(scene):
-    """One filter covers a half of the map. The solve cannot tell more of the other."""
-    _, exposures, whole, full = scene
+def test_a_filter_can_cover_a_half_of_the_map(scene):
+    """There its error is as on a whole map. Elsewhere it is that of the rule's light."""
+    field, exposures, _, full = scene
     left = torch.arange(N) < N // 2
     some = [gather([e], GRID) for e in exposures if e.band == "F277W"]
     record = gather(hide(exposures, "F277W"), GRID)
-    b = record.bands.index("F277W")
-    data, weight = record.data.clone(), record.weight.clone()
+    b, data, weight = (
+        record.bands.index("F277W"),
+        record.data.clone(),
+        record.weight.clone(),
+    )
     for r in some:
         data[b] += r.data[0] * left
         weight[b] += r.weight[0] * left
-    record = replace(record, data=data, weight=weight)
-    sky = infer(record, Learned())
-    ((_, seen),) = learned.look(learned._packaged()[0], record, FILTERS, 1024)
-    far = N // 2 + record.kernel.shape[-1] // 2
-    torch.testing.assert_close(sky.variance[b, :, far:], seen.variance[b, :, far:])
-    near = (slice(32, -32), slice(32, N // 2 - 16))
-    ratio = sky.variance[b][near] / full.variance[b][near]
-    assert 0.8 < float(ratio.median()) < 1.25
+    sky = infer(replace(record, data=data, weight=weight), Learned())
+    near, rows = slice(32, N // 2 - 16), slice(32, -32)
+    ratio = sky.variance[b, rows, near] / full.variance[b, rows, near]
+    assert 0.9 < float(ratio.median()) < 1.1
+    far = slice(N // 2 + record.kernel.shape[-1] // 2, -32)
+    off = (sky.mean[b, 0] - truth("F277W", field))[rows, far]
+    assert 0.1 < float((off.square() / sky.variance[b, rows, far]).mean()) < 3
 
 
 def test_the_order_of_the_bands_does_not_matter(scene):

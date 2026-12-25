@@ -1205,7 +1205,7 @@ class Squares(nn.Module):
     middle: Tensor  # ``(ASKED,)``, the mean of its numbers over the examples
     spread: Tensor
 
-    def __init__(self, width: int = 32) -> None:
+    def __init__(self, width: int = 48) -> None:
         super().__init__()
         self.register_buffer("middle", torch.zeros(ASKED))
         self.register_buffer("spread", torch.ones(ASKED))
