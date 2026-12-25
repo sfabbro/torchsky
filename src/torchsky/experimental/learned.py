@@ -28,11 +28,11 @@ about its own result, because the first sums hold their light to about 1% only::
    a star among dust can differ from what the others tell.
 3. The last solve (:class:`~torchsky.experimental.record.Around`) compares this sky with
    the data through the blur of every exposure, with the photon noise of the light found.
-4. A second network (:class:`Sure`) says how much of this last step to take in every cell,
-   and how wrong the solve is. The error goes from the rule's to that one as the sky does.
-5. A third network (:class:`Squares`) says how wrong the mean light of squares of 2, 4, 8 ...
-   cells is. From this follows how far cells share their errors, and so the error of any
-   sum over the sky (:meth:`Sky.sum <torchsky.experimental.record.Sky.sum>`).
+4. A second network (:class:`Sure`) says how much of this last step to take in every cell.
+5. A third network (:class:`Squares`) says how wrong every cell is, and the mean light of
+   squares of 2, 4, 8 ... cells. From this follows how far cells share their errors, and so
+   the error of any sum over the sky
+   (:meth:`Sky.sum <torchsky.experimental.record.Sky.sum>`).
 
 The weights are the same for every place, scale, band and telescope. What tells bands apart
 is a short description of the instrument: wavelength, width of the filter, blur and noise.
@@ -50,6 +50,9 @@ the errors that cells share.
 
 **Training.** The weights come from public exposures alone. A record of some of them must
 predict others that it has not seen; no catalogue, simulation or finished image was used.
+The errors have a second teacher, the sky itself. The exposures enter a record through its
+sums alone, so for any prior the variance of a sum of the light is how much this sum grows
+if the data get a little more of it.
 The training and the tests are in campaign ``sky_record`` of ``torchsky-harness``.
 """
 
@@ -220,6 +223,8 @@ FWHM = math.sqrt(8 * math.log(2))
 ROOM = 16  # cells of margin around a map that is blurred, or a multiple of it for a wide blur
 KNOTS = 12  # of the mean spectrum, from 0.22 to 30 micron
 NUMBERS = 10  # that describe the last solve in a cell
+KNOWN = 7  # maps of what is known of the cells of the final sky
+ASKED = 9  # numbers from which the error of a square follows
 FREE = 100.0  # variance of the level of a spectrum
 NOTHING = 1e4  # variance of the log of a light that nobody measured
 # The error of the rule's sky is what it states and a share of the light. The smaller share
@@ -1067,17 +1072,14 @@ def complete(seen: Seen, record: Record) -> tuple[Sky, Tensor]:
 
 
 class Sure(nn.Module):
-    """The second network: what to make of the last solve in a cell.
-
-    It gives the share of the step to take, and how wrong the solve is. It is not told
+    """The second network: how much of the last solve to take in a cell. It is not told
     which filter it looks at."""
 
     def __init__(self, hidden: int, width: int = 48) -> None:
         super().__init__()
-        last = nn.Linear(width, 2)
+        last = nn.Linear(width, 1)
         nn.init.zeros_(last.weight)
-        # it starts near the rule's sky, and with the error of the formula
-        last.bias.data = torch.tensor([-2.0, 0.0])
+        nn.init.constant_(last.bias, -2.0)  # it starts near the rule's sky
         self.net = nn.Sequential(
             nn.Linear(NUMBERS + hidden, width),
             nn.GELU(),
@@ -1086,11 +1088,9 @@ class Sure(nn.Module):
             last,
         )
 
-    def forward(self, x: Tensor, least: Tensor) -> tuple[Tensor, Tensor]:
-        """The shares ``(N,)``, 0 to 1, and the errors ``(N,)`` of the solve, for rows
-        ``x`` of numbers. ``least`` is the error that the solve leaves by formula."""
-        share, more = self.net(x).unbind(1)
-        return torch.sigmoid(share), least * torch.exp(2.5 * torch.tanh(more / 5))
+    def forward(self, x: Tensor) -> Tensor:
+        """The shares ``(N,)``, 0 to 1, for rows ``x`` of numbers."""
+        return torch.sigmoid(self.net(x)[:, 0])
 
 
 class Solved(NamedTuple):
@@ -1110,39 +1110,50 @@ def last_solve(seen: Seen, record: Record) -> Solved:
     return Solved(seen, first, final, record._lit(first))
 
 
-def evidence(solved: Solved, b: int, cells: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-    """What :class:`Sure` is told of the flat ``cells`` of band ``b``, the error that the
-    rule states, and the error that the solve leaves by formula, in units of the noise."""
+class Said(NamedTuple):
+    """What the two skies and the exposures say of the cells of a band, as maps ``(H, W)``
+    in units of the noise."""
+
+    solve: Tensor  # the light after the last solve
+    rule: Tensor  # and before it
+    told: Tensor  # the variance that the rule states
+    left: Tensor  # the variance that the solve leaves by formula
+    weight: Tensor  # of the exposures within one blur
+    over: Tensor  # its mean over the blur
+
+
+def evidence(solved: Solved, b: int) -> Said:
+    """What is said of band ``b``."""
     seen, first, final, record = solved
-    unit, kernel = seen.unit[b], record.kernel[b, 0]
-    z, s = final.mean[b, 0] / unit, first.mean[b, 0] / unit
-    v, left = (stated(sky)[b] / unit**2 for sky in (first, final))
-    # the weight within one blur: here, and as a mean over the blur
-    w = record.weight[b, 0, 0] * (unit * widths(record)[b].to(unit)) ** 2
-    over, w = _nearby(w, kernel), w.clamp(min=0)
+    unit = seen.unit[b]
+    solve, rule = (sky.mean[b, 0] / unit for sky in (final, first))
+    told, left = (stated(sky)[b] / unit**2 for sky in (first, final))
+    weight = record.weight[b, 0, 0] * (unit * widths(record)[b].to(unit)) ** 2
+    over = _nearby(weight, record.kernel[b, 0])
+    maps = solve, rule, told.clamp(min=1e-7), left.clamp(min=1e-7), weight, over
+    return Said(*(m.to(torch.float32) for m in maps))
+
+
+def numbers(said: Said) -> Tensor:
+    """The numbers ``(NUMBERS, H, W)`` from which :class:`Sure` tells its share."""
+    z, s, v, left, w, over = said
     mean, square = (F.avg_pool2d(m[None, None], 3, 1, 1)[0, 0] for m in (z, z**2))
-    z, s, v, left, w, over, rough = (
-        m.flatten()[cells] for m in (z, s, v, left, w, over, square - mean**2)
-    )
-    left, v = left.clamp(min=1e-7), v.clamp(min=1e-7)
-    w, over = w + 0.02, over + 0.02
+    w, over = w.clamp(min=0) + 0.02, over + 0.02
     least = left + (0.005 * z) ** 2
-    numbers = [
-        torch.asinh(z * over.sqrt()),
-        torch.asinh(z),
-        torch.log(left * over) / 3,
-        torch.log(over) / 2,
-        torch.log(w / over) / 2,
-        torch.log(left) / 3,
-        torch.log1p((0.005 * z) ** 2 / left) / 2,
-        torch.log(v / left) / 2,
-        torch.asinh((z - s) / least.sqrt()),
-        torch.log1p(rough.clamp(min=0) / least) / 3,
-    ]
-    numbers = torch.stack(numbers, 1).to(torch.float32)
-    hidden = seen.hidden[b].flatten(1)[:, cells].T.to(torch.float32)
-    before, least = (m.sqrt().to(torch.float32) for m in (v, least))
-    return torch.cat([numbers, hidden], 1), before, least
+    return torch.stack(
+        [
+            torch.asinh(z * over.sqrt()),
+            torch.asinh(z),
+            torch.log(left * over) / 3,
+            torch.log(over) / 2,
+            torch.log(w / over) / 2,
+            torch.log(left) / 3,
+            torch.log1p((0.005 * z) ** 2 / left) / 2,
+            torch.log(v / left) / 2,
+            torch.asinh((z - s) / least.sqrt()),
+            torch.log1p((square - mean**2).clamp(min=0) / least) / 3,
+        ]
+    )
 
 
 def _reached(weight: Tensor, kernel: Tensor) -> Tensor:
@@ -1154,96 +1165,111 @@ def _reached(weight: Tensor, kernel: Tensor) -> Tensor:
     return some[0]
 
 
+def by_cells(net: Callable[[Tensor], Tensor], maps: Tensor) -> Tensor:
+    """What a network says of every cell, as a map, from what ``maps`` ``(N, H, W)`` hold
+    there."""
+    rows = maps.flatten(1).T.split(_CHUNK)
+    return torch.cat([net(x) for x in rows]).view(maps.shape[1:])
+
+
 def settle(solved: Solved, sure: Sure) -> tuple[Tensor, Tensor]:
-    """The mean ``(B, Q, H, W)`` and the variance ``(B, H, W)`` of the final sky.
+    """The mean ``(B, Q, H, W)`` of the final sky, and what is known of its cells, as maps
+    ``(B, KNOWN, H, W)`` in units of the noise: the light, the last step and the share of it
+    that is taken, and what :class:`Said` has beside the two skies.
 
     The rule has already read the exposures, so in the last solve faint light gets some of
-    their noise back. ``sure`` says how much of this step to take. The error goes from the
-    rule's to that of the solve just as the light does. Cells that no value reaches, such as
-    all those of a band without exposures, stay as the rule told them, error and all."""
+    their noise back. ``sure`` says how much of this step to take. Cells that no value
+    reaches, such as all those of a band without exposures, stay as the rule told them."""
     seen, first, final, record = solved
-    share, error = (torch.empty_like(first.mean[:, 0]) for _ in range(2))
-    every = torch.arange(share[0].numel(), device=share.device)
+    shares, known = [], []
     for b in range(len(first.bands)):
-        reached = _reached(record.weight[b, 0, 0], record.kernel).flatten()
-        for cells in every.split(_CHUNK):
-            told, before, least = evidence(solved, b, cells)
-            take, after = sure(told, least)
-            take = take * reached[cells]
-            found = torch.lerp(before, after, take)
-            share[b].view(-1)[cells] = take.to(share.dtype)
-            error[b].view(-1)[cells] = found.to(share.dtype) * seen.unit[b]
-    return torch.lerp(first.mean, final.mean, share[:, None]), error**2
+        said = evidence(solved, b)
+        share = by_cells(sure, torch.cat([numbers(said), seen.hidden[b].float()]))
+        share = share * _reached(record.weight[b, 0, 0], record.kernel)
+        light, step = torch.lerp(said.rule, said.solve, share), said.solve - said.rule
+        shares.append(share)
+        known.append(torch.stack([light, step, share, *said[2:]]))
+    share = torch.stack(shares).to(first.mean.dtype)[:, None]
+    return torch.lerp(first.mean, final.mean, share), torch.stack(known)
 
 
 class Squares(nn.Module):
-    """The third network: how wrong the mean light of a square of cells is.
+    """The third network: how wrong the mean light of a square of cells is, from one cell on.
 
     A plain formula holds at both ends. Within one blur all cells of a square err alike. Of
     a square many blurs wide only that is wrong which the exposures leave open of its light
-    as a whole. The network says by what factor the variance differs from this formula. It
-    knows how many blurs wide the square is, how much the exposures say of it, and how
-    bright it is."""
+    as a whole. The network gives two factors for the variance of this formula. One is for
+    what the noise and the prior leave open, and one for all other errors, such as those of
+    the blur, and noise that pixels share. The two variances add up."""
 
-    middle: Tensor  # ``(3,)``, the mean of its three numbers over the examples
+    middle: Tensor  # ``(ASKED,)``, the mean of its numbers over the examples
     spread: Tensor
 
-    def __init__(self, width: int = 24) -> None:
+    def __init__(self, width: int = 32) -> None:
         super().__init__()
-        self.register_buffer("middle", torch.zeros(3))
-        self.register_buffer("spread", torch.ones(3))
+        self.register_buffer("middle", torch.zeros(ASKED))
+        self.register_buffer("spread", torch.ones(ASKED))
         self.net = nn.Sequential(
-            nn.Linear(3, width),
+            nn.Linear(ASKED, width),
             nn.GELU(),
             nn.Linear(width, width),
             nn.GELU(),
-            silent(nn.Linear(width, 1)),
+            silent(nn.Linear(width, 2)),
         )
 
     @staticmethod
-    def numbers(
-        side: Tensor, light: Tensor, variance: Tensor, weight: Tensor
-    ) -> tuple[Tensor, Tensor]:
-        """The three numbers ``(..., 3)``, and the variance by the plain formula."""
-        plain = 1 / (1 / variance + weight)
-        told = [
-            side.log().expand_as(plain),
-            torch.log1p(variance * weight) / 3,
-            torch.asinh(light / plain.sqrt()),
+    def numbers(known: Tensor, side: Tensor, width: Tensor) -> tuple[Tensor, Tensor]:
+        """The numbers ``(N, ASKED)`` that it reads, and the variance ``(N,)`` by the plain
+        formula."""
+        light, step, share, told, left, weight, over = known.unbind(1)
+        size, over = side / width, over + 0.02
+        total = weight.clamp(min=1e-6) * size**2  # of the exposures, in the square
+        cell = torch.lerp(told.sqrt(), left.sqrt(), share) ** 2
+        asked = [
+            size.log().expand_as(light),
+            side.log().expand_as(light),
+            torch.asinh(light * total.sqrt()),
+            torch.log(told * over) / 3,
+            torch.log(left * over) / 3,
+            torch.log(over) / 2,
+            torch.log(weight.clamp(min=0) / over + 0.01) / 2,
+            share,
+            torch.asinh(step * over.sqrt()),
         ]
-        return torch.stack(told, -1), plain
+        return torch.stack(asked, 1), 1 / (1 / cell + total)
 
-    def forward(
-        self, side: Tensor, light: Tensor, variance: Tensor, weight: Tensor
-    ) -> Tensor:
-        """The variance of the mean light of squares.
+    def both(self, known: Tensor, side: Tensor, width: Tensor) -> Tensor:
+        """The two variances ``(N, 2)`` of the mean light of squares, in units of the noise.
 
         Args:
-            side: over the width of the blur.
-            light: mean over the cells of a square.
-            variance: mean of the variance of its cells.
-            weight: of all exposures, summed over its cells."""
-        told, plain = self.numbers(side, light, variance, weight)
-        more = self.net((told - self.middle) / self.spread)[..., 0]
-        return plain * torch.exp(6 * torch.tanh(more / 6))
+            known: ``(N, KNOWN)`` means over the cells of each square, see :func:`settle`.
+            side: of a square, in cells.
+            width: of the blur, in cells."""
+        asked, plain = self.numbers(known, side, width)
+        more = self.net((asked - self.middle) / self.spread)
+        return plain[:, None] * torch.exp(6 * torch.tanh(more / 6))
+
+    def forward(self, known: Tensor, side: int, width: Tensor) -> Tensor:
+        """The variance ``(B, H, W)`` of the mean light of squares of ``side`` cells, from
+        the means ``(B, KNOWN, H, W)`` over them and the width ``(B,)`` of the blurs."""
+        at = known.new_tensor(float(side))
+        blurs = _to(width, known.device, known.dtype)
+        each = [
+            by_cells(lambda x, w=w: self.both(x, at, w).sum(1), maps)
+            for maps, w in zip(known, blurs, strict=True)
+        ]
+        return torch.stack(each)
 
     @torch.no_grad()
-    def shared(
-        self, sky: Tensor, variance: Tensor, weight: Tensor, width: Tensor
-    ) -> tuple[Tensor, ...]:
-        """How far the cells of maps ``(B, H, W)`` share their errors, as
-        :class:`~torchsky.experimental.record.Sky` keeps it. ``width`` is that of the blur of
-        each band, in cells."""
-        maps = [m.to(torch.float32) for m in (sky, variance, weight.clamp(min=0))]
-        width = _to(width, sky.device, torch.float32)[:, None, None]
+    def shared(self, cells: Tensor, known: Tensor, width: Tensor) -> tuple[Tensor, ...]:
+        """How far cells share their errors, as :class:`~torchsky.experimental.record.Sky`
+        keeps it, from the variance ``(B, H, W)`` of the cells and what is known of squares of
+        two by two cells."""
         squares, side = [], 2
-        while side <= min(WIDEST, *sky.shape[1:]):
-            maps = [_sums.halve(m) for m in maps]
-            light, error, total = maps
-            squares.append(self(side / width, light, error, total * side**2))
-            side *= 2
-        found = _sums.parts(variance.to(torch.float32), squares)
-        return tuple(part.to(variance.dtype) for part in found)
+        while side <= min(WIDEST, *cells.shape[1:]):
+            squares.append(self(known, side, width))
+            known, side = _sums.halve(known), 2 * side
+        return _sums.parts(cells.to(torch.float32), squares)
 
 
 @lru_cache(maxsize=1)
@@ -1278,8 +1304,7 @@ class Learned:
         rule: the network that reads the record. ``None`` takes the weights that come with
             torchsky.
         sure: the network that weighs the last solve. ``None`` does the same.
-        squares: the network that knows how far cells share their errors. ``None`` does the
-            same.
+        squares: the network that knows how wrong the sky is. ``None`` does the same.
     """
 
     filters: Mapping[str, tuple[float, float]] = field(default_factory=lambda: FILTERS)
@@ -1300,12 +1325,22 @@ class Learned:
         rule = _to(self.rule or rule, device)
         sure = _to(self.sure or sure, device)
         squares = _to(self.squares or squares, device)
+        width, (rows, columns) = widths(record), record.target.shape
         mean = torch.empty_like(record.data)
-        variance, weight = (torch.empty_like(mean[:, 0]) for _ in range(2))
+        variance = torch.empty_like(mean[:, 0])  # in units of the noise
+        noise = torch.ones_like(variance[:, :1, :1])
+        known = variance.new_empty(  # of squares of two by two cells
+            (len(mean), KNOWN, -(-rows // 2), -(-columns // 2)), dtype=torch.float32
+        )
         for tile, seen in look(rule, record, self.filters, self.tile):
-            solved = last_solve(seen, part(record, tile.box))
-            found = (*settle(solved, sure), solved.record.weight[:, 0, 0].detach())
-            for whole, new in zip((mean, variance, weight), found, strict=True):
-                cut(whole, tile.place).copy_(cut(new, tile.keep))
-        shared = squares.shared(mean[:, 0], variance, weight, widths(record))
-        return mean, variance, shared
+            light, cells = settle(last_solve(seen, part(record, tile.box)), sure)
+            wrong, halved = squares(cells, 1, width), _sums.halve(cells.detach())
+            for whole, new, level in (
+                (mean, light, 0),
+                (variance, wrong, 0),
+                (known, halved, 1),
+            ):
+                cut(whole, tile.place, level).copy_(cut(new, tile.keep, level))
+            noise = _to(seen.unit, device, noise.dtype)[:, None, None] ** 2
+        shared = squares.shared(variance, known, width)
+        return mean, variance * noise, tuple(s.to(noise) * noise for s in shared)
