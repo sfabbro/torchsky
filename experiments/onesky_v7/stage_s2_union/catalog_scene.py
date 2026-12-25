@@ -519,15 +519,15 @@ def match_one_to_one(
     )
     kw = dict(
         radius_arcsec=radius_arcsec,
-        matcher="sky",
-        join_type="1and2",
+        match_method="angular-separation",
+        keep_rows="matched",
         engine="fast",
         ra_column_1="ra_l",
         dec_column_1="dec_l",
         ra_column_2="ra_r",
         dec_column_2="dec_r",
     )
-    m = CrossMatch().crossmatch(a, b, find="all", **kw)
+    m = CrossMatch().crossmatch(a, b, matches="all", **kw)
     if m is None or m.height == 0:
         return empty
     counts = m.group_by("ri").len()

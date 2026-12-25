@@ -2175,7 +2175,9 @@ def cmd_photoz_check(a: argparse.Namespace) -> dict[str, Any]:
     try:
         import xmatcher
     except ImportError as e:
-        raise SystemExit(f"photo-z matching needs xmatcher (pip install xmatcher): {e}")
+        raise SystemExit(
+            f"photo-z matching needs xmatcher (pip install 'xmatcher>=0.8.0'): {e}"
+        )
     print(f"xmatcher {getattr(xmatcher, '__version__', '?')}")
     rep = check_photoz([parse_photoz(x) for x in a.photoz])
     for n, c in rep.items():
