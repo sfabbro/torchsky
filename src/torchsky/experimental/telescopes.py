@@ -788,6 +788,12 @@ def _made(
 
 
 # ------------------------------------------------------------------ exposures
+def _empty(shape: tuple[int, int]) -> _Values:
+    """Values that only have a shape."""
+    data = torch.empty(shape, device="meta")
+    return _Values(data, data, data > 0, 0.0)
+
+
 def open_exposures(
     files: _Path | Iterable[_Path],
     blur: Response | _Path,
@@ -822,17 +828,21 @@ def open_exposures(
             different places of the detector. With three modes stars of ACS F606W differ
             from their blur by 3% instead of 8%, while those of F814W gain nothing. The
             record then holds that many kernels, and takes longer.
-        device: where the values go. ``None`` is the CPU.
+        device: where the values go. ``None`` is the CPU. On ``"meta"`` the exposures have a
+            shape and a WCS but no values, which are not read. This is enough to
+            :func:`~torchsky.map.plan` a target, and to find the
+            :class:`~torchsky.experimental.tiles.Tiles` of a survey.
 
     Returns:
         Exposures in MJy/sr, in the order of the files and of the detectors in them. One
-        without a good part is left out. The values that the archive of Hubble or Euclid
-        takes for cosmic rays are in doubt: some are the middles of bright stars. They
-        count once :func:`~torchsky.experimental.record.calibrate` finds that they agree
-        with a sky.
+        without a good part is left out, but for ``"meta"``. The values that the archive of
+        Hubble or Euclid takes for cosmic rays are in doubt: some are the middles of bright
+        stars. They count once :func:`~torchsky.experimental.record.calibrate` finds that
+        they agree with a sky.
     """
     if not isinstance(blur, Response) and not Path(blur).is_dir():
         raise NotADirectoryError(f"no such folder: {blur}")
+    hollow = device is not None and torch.device(device).type == "meta"
     out = []
     for image in _images(files):
         rows, columns = (slice(0, n) for n in image.shape)
@@ -846,7 +856,7 @@ def open_exposures(
             response = blur
         else:
             response = _public(image, Path(blur), modes)
-        values = image.read()
+        values = _empty(image.shape) if hollow else image.read()
         if values is None:
             continue
         whole = (rows.stop - rows.start, columns.stop - columns.start) == image.shape

@@ -31,6 +31,8 @@ Modules (imported on first access):
   births and removals by likelihood ratio.
 * :mod:`torchsky.experimental.telescopes`: the public exposures of JWST, Hubble, Euclid
   and WISE, opened by one function with the public tables of their blur.
+* :mod:`torchsky.experimental.tiles`: a flat target for every pixel of a HEALPix grid, so
+  that the sky of a survey can be made in parts that join without gaps or doubles.
 """
 
 from __future__ import annotations
@@ -47,6 +49,7 @@ _MODULES = (
     "render",
     "scene_fit",
     "telescopes",
+    "tiles",
 )
 
 __all__ = list(_MODULES)
@@ -74,4 +77,5 @@ if TYPE_CHECKING:
         render as render,
         scene_fit as scene_fit,
         telescopes as telescopes,
+        tiles as tiles,
     )

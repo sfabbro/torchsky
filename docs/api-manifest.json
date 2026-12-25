@@ -166,7 +166,8 @@
     "record",
     "render",
     "scene_fit",
-    "telescopes"
+    "telescopes",
+    "tiles"
   ],
   "torchsky.extinction": [
     "ExtinctionLaw",

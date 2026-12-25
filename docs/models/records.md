@@ -159,6 +159,9 @@ record = gather(exposures, target)
   `gather((e for f in files for e in open_exposures(f, "blurs", target=target)), target)`.
 - **Shapes, or exposures from different places of a detector:** with `modes=3` the blur of
   JWST and Hubble [changes over the detector](#a-blur-that-changes-over-the-detector).
+- **The classical way too:** [`coadd`](../maps/coadds.md) and the other functions of
+  `torchsky.map` take these exposures as they are. `coadd(exposures, target,
+  kernel="drizzle_square")` drizzles what `gather(exposures, target)` gathers.
 - **A blur of your own:** give a `Response` in place of the folder, for example one
   [measured from the stars](measure-psf.md). Do this for bright stars in Euclid's visible
   camera, and plan cells of 0.06 arcseconds. Its public table has one value per pixel, and
@@ -215,6 +218,27 @@ stars = record.measure("F277W", ra, dec, sky=model)
 print(stars.flux, stars.error)  # an infinite error: the data cannot tell this source apart
 ```
 
+The sources lie on a level that is solved with them. By default, all of them within a square
+of ten radii of the blur share one, which is best in a crowd of stars. But a galaxy has more
+light than a point can take. The rest of it lifts the common level, and the other sources
+come out too faint. With `background="own"`, every source has a level of its own over the
+cells that it is nearest to. In a tile of Euclid, the errors are then 1 to 4% larger.
+
+A galaxy is no point, and how much of its light a point takes depends on the pixels that see
+it. So the same galaxy has another flux in other exposures. Give a sky that has the sources
+too, and this goes away: the points are fitted to its image, where all cells count alike, and
+the data correct this to first order.
+
+```python
+# fragment: `record` as above; `sky` is its Sky, with the sources
+sources = record.measure("F277W", ra, dec, about=sky, background="own")
+```
+
+| Euclid's near infrared, one filter and dither at a time | Scatter over the stated error |
+| --- | --- |
+| Sources of 20 to 50 times the noise, as points | 2.2 to 3.3 |
+| The same, about a sky | 0.9 to 1.1 |
+
 The errors count the photon noise of the light that the record knows, and what [a wrong
 blur](#state-the-error-of-a-blur) moves of it. Gather the record about a sky that has your
 sources, `gather(exposures, target, sky=sky)`, so that their own light counts.
@@ -261,7 +285,8 @@ it for new noise each time. Exposures that look at one place with the same pixel
 agree on light that is not there.
 
 `whiten` finds this part where the same pixels look at different places, and takes from
-each exposure what the others tell about it.
+each exposure what the others tell about it. It also deals with the noise that the values
+of one exposure share, [see below](#noise-that-rows-columns-and-neighbours-share).
 
 <!-- docs: run -->
 ```python
@@ -328,6 +353,20 @@ ratio between 3 and 10. It fades at bright sources, whose own photons make most 
   more than it knows. How much they share shows at the highest frequencies of the pixels,
   where the blur lets almost no light through. Two such exposures alone give 37% for F277W
   and 24% for F444W in the first star field, as all eight do in the table.
+
+#### Noise That Rows, Columns and Neighbours Share
+
+The electronics drift while they read a detector. So the values of a row share a level, the
+values of each half of it share one more, and so on. `whiten` takes from each value what the
+rest of its row and of its column tells about these levels. Values so close that they can
+hold the same source do not tell of each other, so a source that the sky lacks keeps its
+light.
+
+Neighbours can share noise that no other value tells. Then the light of a point scatters more
+than its values say, and `whiten` raises the variances of the filter by as much. It compares
+the exposures of one place with each other for this, so it does not matter how closely the
+sky follows them. At one place that Euclid saw in 24 exposures, the light of a point had 1.21
+times its stated variance in H and 1.14 times in J before, and 1.02 and 1.01 times after.
 
 ### Find What Changed
 
@@ -469,6 +508,56 @@ states these numbers:
 
 The exposures of one record count as sharing their error, because they often share their
 blur. Those of the two dates in `change` do not. The variance of a `Sky` leaves it out.
+
+### Map a Survey in Tiles
+
+A target is flat, and the sky on it is made in one go. So a survey is made in parts.
+[`Tiles`](../reference/experimental-tiles.md#torchsky.experimental.tiles.Tiles) takes the
+pixels of a HEALPix grid for these parts, and gives each of them a target. Every position
+belongs to one tile, so a source that lies in the overlap of two targets counts once.
+
+The files of a survey do not fit into memory. `open_exposures` on the device `"meta"` reads
+only their headers, which is enough to find the tiles of each file. Then every tile opens its
+own files, in any order and on any number of machines:
+
+```python
+# fragment: files is a list of exposures of one or several telescopes
+from collections import defaultdict
+
+import torch
+import torchfits
+
+from torchsky.experimental.learned import Learned
+from torchsky.experimental.record import gather, infer
+from torchsky.experimental.telescopes import open_exposures
+from torchsky.experimental.tiles import Tiles
+
+tiles = Tiles(order=12, pixel_scale_arcsec=0.05)
+where = defaultdict(list)
+for file in files:
+    for tile in tiles.seen_by(open_exposures(file, "blurs", device="meta")):
+        where[tile].append(file)
+
+for tile, some in where.items():
+    target = tiles.target(tile)
+    exposures = open_exposures(some, "blurs", target=target)
+    record = gather(exposures, target)
+    sky = infer(record, Learned())
+    found = record.detect("Euclid VIS", snr=5, beside=True, background="own")
+    mine = tiles.at(found["ra_deg"], found["dec_deg"]) == tile
+    image, variance = sky.image("Euclid VIS")
+    image = image.where(tiles.owned(tile), torch.nan)
+    torchfits.write(f"sky_{tile}.fits", image, header=target.header)
+```
+
+- **The size.** Four tiles make one of the next lower order. Take an order whose targets fit
+  into memory: order 12 with cells of 0.05 arcsec has 1,200 by 1,400 cells with its margin.
+- **The margin.** A sky is less certain near the border of its target. In four filters of
+  NIRCam it differs from that of a wider target by 0.3 of its error at 10 cells from the
+  border, and by 0.2 at 100 cells, the default.
+- **The list.** With `beside=True`, a source stays only if the light needs it beside its
+  neighbours, each on [a level of its own](#measure-fluxes-under-a-model). Otherwise the wings
+  of a star count as sources beyond a gap between detectors.
 
 ## Accuracy
 

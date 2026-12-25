@@ -24,7 +24,8 @@ from torchsky.experimental.learned import FILTERS
 from torchsky.experimental.record import Response, gather
 from torchsky.experimental.render import PSFModes
 from torchsky.experimental.telescopes import blur_files, open_exposures
-from torchsky.map import Target
+from torchsky.experimental.tiles import Tiles
+from torchsky.map import Target, plan
 from torchsky.wcs import WCS
 
 F64 = torch.float64
@@ -286,6 +287,26 @@ def test_the_exposures_of_every_camera_mean_the_same(make, tmp_path):
     truth = WCS(made.frame).pixel_to_world(x + made.ahead, y)
     for a, b in zip(mine, truth, strict=True):
         torch.testing.assert_close(a, b, atol=1e-10, rtol=0)
+
+
+@pytest.mark.parametrize("make", CAMERAS)
+def test_exposures_without_values_still_say_where_they_look(make, tmp_path):
+    files = make(tmp_path).files
+    whole, hollow = (
+        open_exposures(files, BLUR),
+        open_exposures(files, BLUR, device="meta"),
+    )
+    for e, h in zip(whole, hollow, strict=True):
+        assert h.data.is_meta and h.variance.is_meta and h.mask.is_meta
+        assert (h.data.shape, h.band, h.time_mjd) == (e.data.shape, e.band, e.time_mjd)
+    target, same = plan(whole), plan(hollow)
+    assert target.header == same.header
+    tiles = Tiles(12, 0.1)
+    assert tiles.seen_by(whole) == tiles.seen_by(hollow) != []
+    # a part of a detector as well
+    [cut, *_] = open_exposures(files, BLUR, target=target)
+    [part, *_] = open_exposures(files, BLUR, target=target, device="meta")
+    assert part.data.shape == cut.data.shape
 
 
 def test_only_the_part_of_a_detector_that_shows_the_target_is_kept(tmp_path):

@@ -6,6 +6,7 @@ masked, with unequal noise, and with a blur that changes over the detector.
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections.abc import Callable
 from dataclasses import replace
@@ -31,7 +32,19 @@ from torchsky.experimental.record import (
     whiten,
 )
 from torchsky.experimental.render import PSFModes
-from torchsky.map import Target, plan
+from torchsky.map import (
+    Observation,
+    OutlierConfig,
+    Target,
+    aperture_uncertainty,
+    blot,
+    coadd,
+    coadd_healpix,
+    detect_outliers,
+    match_sky,
+    plan,
+    resample,
+)
 from torchsky.wcs import WCS
 
 N, RA, DEC, PITCH, BAND = 320, 110.8, -73.45, 0.03, "F277W"
@@ -630,22 +643,129 @@ def test_joint_fluxes_are_unbiased_even_with_a_wrong_sky():
         assert 0.85 < float(pulls.std()) < 1.15
 
 
-def test_tiles_give_the_same_fluxes_as_one_solve(monkeypatch):
+def test_parts_give_the_same_fluxes_as_one_solve():
     x, y, f = sources(120, seed=4, low=0.5, dex=1.5)
     record = gather(observe(blurred(ROUND, x, y, f), ROUND), GRID)
     ra, dec = GRID.wcs.pixel_to_world(x.double(), y.double())
     many = record.measure(BAND, ra, dec, background=False, radius_arcsec=0.4)
-    solve = rec._solve_fluxes
-    monkeypatch.setattr(
-        rec,
-        "_solve_fluxes",
-        lambda *a: solve(*a[:6], 10_000, *a[7:]),
-    )
-    one = record.measure(BAND, ra, dec, background=False, radius_arcsec=0.4)
-    assert float(((many.flux - one.flux) / one.error).abs().max()) < 0.05
-    assert torch.allclose(many.error, one.error, rtol=0.01)
+    field = record._field(BAND, ra, dec, background=False, radius_arcsec=0.4)
+    assert field.side < 200
+    flux, error = field._replace(side=10_000).solved()[:2]
+    assert float(((many.flux / PITCH**2 - flux) / error).abs().max()) < 0.05
+    assert torch.allclose(many.error / PITCH**2, error, rtol=0.01)
     dense = many.covariance.to_dense()
     assert torch.allclose(dense.diagonal().sqrt(), many.error, rtol=1e-6)
+
+
+def test_a_galaxy_takes_no_light_from_stars_that_have_levels_of_their_own():
+    """Its light is not that of a point. What is left of it lifts a level for all sources,
+    which makes the others fainter."""
+    y, x = (
+        v.reshape(-1)
+        for v in torch.meshgrid(*[torch.arange(40.0, 290, 40)] * 2, indexing="ij")
+    )
+    flux = torch.full_like(x, 60.0)
+    galaxies = torch.arange(len(x)) % 5 == 2
+    wide = gauss(4.6 * 3, 4.6 * 3, k=35)[None]
+    truth = blurred(ROUND, x[~galaxies], y[~galaxies], flux[~galaxies])
+    around = blurred(wide, x[galaxies], y[galaxies], 100 * flux[galaxies])
+    truth = replace(truth, mean=truth.mean + around.mean + 0.05)
+    record = gather(observe(truth, ROUND), GRID)
+    at = GRID.wcs.pixel_to_world(x.double(), y.double())
+    common, own = (record.measure(BAND, *at, background=b) for b in (True, "own"))
+    off, right = (
+        ((m.flux / PITCH**2 - flux) / m.error * PITCH**2)[~galaxies]
+        for m in (common, own)
+    )
+    assert float(off.max()) < -50 and float(right.abs().max()) < 3.5
+    assert float((own.error / common.error).max()) < 1.05
+    # and so for a list that is made with such levels
+    found = record.detect(BAND, 10.0, beside=True, background="own")
+    gx, gy = GRID.wcs.world_to_pixel(found["ra_deg"], found["dec_deg"])
+    away, which = torch.hypot(gx - x[:, None], gy - y[:, None]).min(1)
+    assert float(away[~galaxies].max()) < 1
+    light = found["flux"][which[~galaxies]] / PITCH**2
+    assert float((light - 60).abs().max()) < 4 * 60 / float(found["snr"].min())
+    with pytest.raises(ValueError, match="own"):
+        record.measure(BAND, *at, background="each")
+
+
+@pytest.mark.parametrize("kernel", [ROUND, VARYING], ids=["one mode", "three modes"])
+def test_about_a_sky_a_galaxy_has_the_same_light_in_any_exposures(kernel):
+    """A point takes a part of its light, which depends on the pixels that are there."""
+    y, x = (
+        v.reshape(-1)
+        for v in torch.meshgrid(*[torch.arange(40.0, 290, 40)] * 2, indexing="ij")
+    )
+    galaxy = torch.arange(len(x)) % 2 == 0
+    wide = torch.stack(
+        [gauss(9.0, 7.0, 0.5, 17), *torch.zeros(len(kernel) - 1, 35, 35)]
+    )
+    parts = (
+        blurred(k, x[some], y[some], torch.full((int(some.sum()),), f))
+        for k, some, f in ((wide, galaxy, 1500.0), (kernel, ~galaxy, 300.0))
+    )
+    galaxies, stars = parts
+    truth = replace(stars, mean=stars.mean + galaxies.mean)
+    at, r = (
+        GRID.wcs.pixel_to_world(x.double(), y.double()),
+        torch.Generator().manual_seed(3),
+    )
+    found = {}
+    for seed in (1, 2):
+        shown = observe(
+            truth, kernel, n=3, seed=seed, step=1.7 * seed, turn=40.0 * seed
+        )
+        some = [
+            replace(e, mask=e.keep & (torch.rand(e.data.shape, generator=r) < 0.4))
+            for e in shown
+        ]
+        record = gather(some, GRID, sky=truth)
+        for way in ({}, {"about": truth}):
+            m = record.measure(BAND, *at, background="own", **way)
+            found.setdefault(bool(way), []).append(torch.stack([m.flux, m.error]))
+    off = {
+        about: (one - two) / torch.hypot(e1, e2)
+        for about, ((one, e1), (two, e2)) in found.items()
+    }
+    assert float(off[False][galaxy].abs().median()) > 30
+    assert 0.6 < float(off[True][galaxy].square().mean().sqrt()) < 1.4
+    for way, (one, _) in found.items():  # and a star has all its light both ways
+        assert 0.6 < float(off[way][~galaxy].square().mean().sqrt()) < 1.4
+        assert float(one[0][~galaxy].mean()) / PITCH**2 == pytest.approx(300, rel=3e-3)
+    with pytest.raises(ValueError, match="not both"):
+        record.measure(BAND, *at, sky=truth, about=truth)
+
+
+def test_of_twins_and_noise_the_light_needs_one_and_none():
+    """The faintest go first. Parts agree about it with one solve of the whole field."""
+    x, y, f = sources(120, seed=4, low=0.8, dex=1.5)
+    record = gather(observe(blurred(ROUND, x, y, f), ROUND), GRID)
+    r = torch.Generator().manual_seed(1)
+    dark = 40 + 240 * torch.rand(2, 60, generator=r)  # nothing is there
+    x, y = (
+        torch.cat([a, a[:9], b]).double() for a, b in zip((x, y), dark, strict=True)
+    )
+    places = GRID.wcs.pixel_to_world(x, y)
+    field = record._field(BAND, *places, background=False, radius_arcsec=0.4)
+    stay, flux, ratio = field.needed(5.0, 1.0)
+    whole = field._replace(side=10_000)
+    assert sorted(whole.needed(5.0, 1.0)[0].tolist()) == sorted(stay.tolist())
+    assert float(ratio.min()) >= 5 and torch.equal(
+        ratio, ratio.sort(descending=True)[0]
+    )
+    real = torch.where(stay < 120, stay, stay - 120)[stay < 129]
+    assert len(real) == len(set(real.tolist())) > 100 and int((stay >= 129).sum()) < 3
+    assert (
+        float((flux[stay < 129] / f[real] - 1)[ratio[stay < 129] > 50].abs().max())
+        < 0.1
+    )
+    # nothing that went would reach the limit beside those that stay
+    for k in set(range(len(x))) - set(stay.tolist()):
+        some = torch.tensor([*stay.tolist(), k])
+        now = whole._replace(x=x[some], y=y[some], wrong=field.wrong[some])
+        light, error = now.solved()[:2]
+        assert float(light[-1] / error[-1]) < 5.5
 
 
 def test_sources_the_data_cannot_tell_have_no_error_bar():
@@ -675,6 +795,47 @@ def test_detect_reads_between_the_cells():
     assert found["snr"].numel() == 25 and float(distance.max()) < 0.03
     assert torch.equal(found["snr"], found["snr"].sort(descending=True).values)
     assert float((found["flux"] / PITCH**2 / 60 - 1).abs().max()) < 0.01
+
+
+def test_detect_keeps_only_the_sources_that_the_light_needs():
+    """For a filter alone, the wings of stars at the edge of the data are more stars beyond
+    it, and a smooth level lifts noise."""
+    y = torch.arange(40, 280, 24).float()
+    x = torch.cat([torch.full_like(y, 157.0), torch.full_like(y, 90.0)])
+    y = torch.cat([y, y + 5.3])
+    flux = torch.cat([torch.full((10,), 400.0), torch.linspace(60, 200, 10)])
+    v, u = torch.meshgrid(*[torch.arange(-16.0, 17)] * 2, indexing="ij")
+    wings = (1 + (u**2 + v**2) / 6) ** -2
+    kernel = (wings / wings.sum())[None]
+    truth = blurred(kernel, x, y, flux)
+    truth = replace(truth, mean=truth.mean + 0.1)
+    exposures = []
+    for e in observe(truth, kernel):
+        v, u = torch.meshgrid(*map(torch.arange, e.data.shape), indexing="ij")
+        ra, dec = WCS(e.wcs).pixel_to_world(u.double(), v.double())
+        on = GRID.wcs.world_to_pixel(ra, dec)[0] < 160
+        blur = Response(kernel, error=0.01)
+        exposures.append(replace(e, mask=on & e.keep, response=blur))
+    record = gather(exposures, GRID, sky=truth)
+
+    def places(found: dict) -> tuple[torch.Tensor, torch.Tensor]:
+        return GRID.wcs.world_to_pixel(found["ra_deg"], found["dec_deg"])
+
+    alone = record.detect(BAND, 6.0)
+    assert int((places(alone)[0] > 162).sum()) > 5 and len(alone["snr"]) > 100
+    found = record.detect(BAND, 6.0, beside=True)
+    gx, gy = places(found)
+    distance, which = torch.hypot(gx[:, None] - x, gy[:, None] - y).min(1)
+    assert sorted(which.tolist()) == list(range(20)) and float(distance.max()) < 1
+    again = record.measure(BAND, found["ra_deg"], found["dec_deg"])
+    assert torch.allclose(found["flux"], again.flux.float())
+    assert torch.allclose(found["snr"], (again.flux / again.error).float())
+    assert torch.equal(found["snr"], found["snr"].sort(descending=True).values)
+    dark = replace(record, data=-record.data)
+    lost = dark.detect(BAND, 6.0, negative=True, beside=True)
+    assert torch.allclose(lost["flux"], -found["flux"])
+    assert torch.allclose(lost["ra_deg"], found["ra_deg"])
+    assert [len(v) for v in record.detect(BAND, 1e9, beside=True).values()] == [0] * 4
 
 
 def test_a_source_between_two_equal_cells_counts_once():
@@ -2247,6 +2408,119 @@ def test_whiten_leaves_alone_what_is_not_shared():
         assert float((a.variance / b.variance).median()) == pytest.approx(1, abs=0.05)
 
 
+def stripes(rows: int, columns: int, seed: int, *spread: float) -> torch.Tensor:
+    """Levels for whole rows, for the halves of each, and so on, with these standard
+    deviations."""
+    r = torch.Generator().manual_seed(seed)
+    size, total = 2 ** math.ceil(math.log2(columns)), 0
+    for k, one in enumerate(spread):
+        level = one * torch.randn(rows, 2**k, generator=r)
+        total = total + level.repeat_interleave(size // 2**k, 1)[:, :columns]
+    return total
+
+
+def test_the_rest_of_a_row_tells_its_noise():
+    """The same as the mean of a normal distribution whose values outside of the pixel's
+    own block are known, by linear algebra."""
+    r = torch.Generator().manual_seed(0)
+    left = torch.randn(2, 53, generator=r).double()
+    weight = 1.3 * (torch.rand(2, 53, generator=r) > 0.2).double()
+    spread, at = [0.02, 0.0, 0.03, 0.0, 0.01, 0.05], torch.arange(53)
+    for first in (0, 2, 5, 6):
+        both, wide = (
+            sum(
+                v * (at[:, None] // 2**k == at // 2**k).double()
+                for k, v in enumerate(spread, 1)
+                if k > least
+            )
+            + torch.zeros(53, 53, dtype=torch.float64)
+            for least in (0, first)
+        )
+        told = rec._by_the_rest(left, weight, spread, first)
+        for row, x in itertools.product(range(2), range(0, 53, 4)):
+            on = (weight[row] > 0) & (at // 2**first != x // 2**first)
+            known = both[on][:, on] + torch.eye(int(on.sum())).double() / 1.3
+            want = wide[x, on] @ torch.linalg.solve(known, left[row, on])
+            assert float(told[row, x]) == pytest.approx(float(want), abs=1e-12)
+
+
+def test_whiten_takes_out_what_rows_and_columns_share():
+    """Levels of the rows and of their halves, and of the columns, with 9, 4 and 4% of the
+    variance of a value. The scatter of a level tells how much of it to take. The detectors
+    have two shapes."""
+    truth = blurred(ROUND, *sources(**FAINT))
+    plain = [observe(truth, ROUND, n=1, size=n, seed=n, **APART)[0] for n in (200, 193)]
+    sigma = 0.05 * math.sqrt(1.5)
+    exposures = []
+    for k, e in enumerate(plain):
+        n = len(e.data)
+        more = stripes(n, n, 2 * k, 0.3, 0.2) + stripes(n, n, 2 * k + 1, 0.2).T
+        exposures.append(replace(e, data=e.data + sigma * more))
+    (fixed, share), (calm, _) = whiten(exposures, truth), whiten(plain, truth)
+    assert float(share.abs().max()) < 0.02
+    for f, c, e, p in zip(fixed, calm, exposures, plain, strict=True):
+        there = torch.isfinite(predict(truth, e)) & e.keep
+        before, after = (float((m.data - p.data)[there].var()) for m in (e, f))
+        assert after < 0.25 * before  # 17% of the variance of a value come down to 4%
+        # Nothing is taken where nothing is shared.
+        assert torch.equal(c.data[there], p.data[there])
+
+
+def test_whiten_does_not_take_a_source_for_the_noise_of_its_row():
+    """Sources that the sky lacks, each 15 times its error, keep their light."""
+    truth, r = blurred(ROUND, *sources(**FAINT)), torch.Generator().manual_seed(3)
+    x, y = torch.rand(2, 60, generator=r) * 200 + 60
+    more = blurred(ROUND, x, y, torch.full((60,), 10.0))
+    exposures = []
+    for k, e in enumerate(observe(truth, ROUND, n=2, size=200, **APART)):
+        rows, columns = (
+            stripes(200, 200, 2 * k, 0.3, 0.2),
+            stripes(200, 200, 9 + k, 0.2),
+        )
+        light = predict(more, e).nan_to_num() + 0.06 * (rows + columns.T)
+        exposures.append(replace(e, data=e.data + light))
+    at, light = GRID.wcs.pixel_to_world(x, y), []
+    for some in (exposures, whiten(exposures, truth)[0]):
+        record = gather(some, GRID, sky=truth)
+        found = record.measure(BAND, *at, sky=truth, background=False)
+        light.append(found.flux / PITCH**2)
+        assert float((found.flux / found.error).median()) == pytest.approx(15, rel=0.1)
+    before, after = light
+    assert float(after.mean() / before.mean()) == pytest.approx(1, abs=0.01)
+    assert float(after.mean()) == pytest.approx(10, rel=0.03)
+    assert float((after - 10).std()) < 0.95 * float((before - 10).std())
+
+
+def test_whiten_states_the_noise_that_neighbours_share():
+    """Noise that has leaked into the next pixels: a value scatters as stated, and the light
+    of a point does not. After ``whiten`` its stated error is right."""
+    truth = blurred(ROUND, *sources(**FAINT))
+    r, exposures = torch.Generator().manual_seed(7), []
+    for e in observe(truth, ROUND, n=2, size=200, **APART):
+        white = torch.randn(1, 1, 202, 202, generator=r)
+        leak = torch.tensor([[0.0, 0.1, 0.0], [0.1, 0.6, 0.1], [0.0, 0.1, 0.0]])
+        noise = F.conv2d(white, leak[None, None])[0, 0] / leak.square().sum().sqrt()
+        exposures.append(
+            replace(
+                e,
+                data=predict(truth, e).nan_to_num() + 0.05 * noise,
+                variance=torch.full_like(e.data, 0.05**2),
+            )
+        )
+    fixed, _ = whiten(exposures, truth)
+    x, y = torch.rand(2, 300, generator=r).double() * 220 + 50
+    at = GRID.wcs.pixel_to_world(x, y)
+
+    def pulls(some) -> float:
+        found = gather(some, GRID, sky=truth).measure(
+            BAND, *at, sky=truth, background=False
+        )
+        return float((found.flux / found.error).std())
+
+    assert pulls(exposures) > 1.2
+    assert pulls(fixed) == pytest.approx(1, abs=0.1)
+
+
 def test_whiten_joins_filters_of_different_units():
     """Two exposures in each of two filters: together they tell the pattern better."""
     one = blurred(ROUND, *sources(**FAINT))
@@ -2308,9 +2582,6 @@ def test_whiten_refuses_what_it_cannot_compare():
     e = observe(truth, ROUND, n=1)[0]
     with pytest.raises(ValueError, match="at least one"):
         whiten([], truth)
-    other = replace(e, data=e.data[1:], variance=e.variance[1:], mask=e.mask[1:])
-    with pytest.raises(ValueError, match="one shape"):
-        whiten([e, other], truth)
     away = replace(e, wcs=e.wcs | {"CRVAL2": DEC + 0.1})
     with pytest.raises(ValueError, match="no values"):
         whiten([e, away], truth)
@@ -2442,6 +2713,70 @@ def test_sums_that_cannot_be_known(alike):
         blind.draw()
     with pytest.raises(ValueError, match="part 1 of the shared error"):
         replace(alike, shared=(alike.shared[0], alike.shared[0][:, 1:]))
+
+
+CLASSICAL = {
+    "coadd": lambda e, m: coadd(
+        e, m.header, kernel="lanczos3", outliers=OutlierConfig()
+    ),
+    "coadd_healpix": lambda e, m: coadd_healpix(e, 2**16, sparse=True).data.values,
+    "resample": lambda e, m: resample(e, m.header),
+    "resample one": lambda e, m: resample(e[0], m.header),
+    "match_sky": lambda e, m: match_sky(e, target=m.header)[0],
+    "detect_outliers": lambda e, m: detect_outliers(e)[0],
+    "blot": lambda e, m: blot(m, e),
+    "aperture_uncertainty": lambda e, m: torch.as_tensor(
+        aperture_uncertainty(e, m, (m.weight > 0).float()).variance
+    ),
+}
+
+
+def exposures_and_observations() -> tuple[list[Exposure], list[Observation]]:
+    """The same dithered images twice, with holes, unequal noise and values in doubt."""
+    r, exposures, observations = torch.Generator().manual_seed(3), [], []
+    for i in range(4):
+        data, noise, some = torch.rand(3, 48, 50, generator=r)
+        data, variance = data + 10, noise + 0.2
+        data[3, 4], variance[5, 6] = math.nan, 0
+        mask, doubt = some > 0.1, some > 0.95
+        wcs = header(RA + 2e-5 * i, DEC, 0.063, (48, 50), 17.0 * i)
+        exposures.append(
+            Exposure(data, variance, wcs, Response(ROUND), BAND, mask, 6e4, doubt=doubt)
+        )
+        keep = mask & ~doubt & data.isfinite() & (variance > 0)
+        observations.append(
+            Observation(
+                data=data,
+                wcs=wcs,
+                weight_map=torch.where(keep, 1 / variance, 0),
+                weight_is_inverse_variance=True,
+                mask=keep,
+            )
+        )
+    return exposures, observations
+
+
+@pytest.mark.parametrize("name", CLASSICAL)
+def test_the_classical_functions_take_exposures(name):
+    """With the numbers that they give for observations made by hand."""
+
+    def tensors(found):
+        for one in found if isinstance(found, (list, tuple)) else [found]:
+            names = "data", "weight", "weight_map", "mask"
+            maps = (
+                [one] if isinstance(one, torch.Tensor) else map(one.__dict__.get, names)
+            )
+            yield from (m for m in maps if isinstance(m, torch.Tensor))
+
+    exposures, observations = exposures_and_observations()
+    result = coadd(observations, Target(header(RA, DEC, 0.063, (60, 64))))
+    mine, theirs = (
+        list(tensors(CLASSICAL[name](some, result)))
+        for some in (exposures, observations)
+    )
+    assert mine and len(mine) == len(theirs)
+    for a, b in zip(mine, theirs, strict=True):
+        torch.testing.assert_close(a, b, rtol=0, atol=0, equal_nan=True)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
