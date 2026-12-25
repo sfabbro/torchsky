@@ -1731,6 +1731,27 @@ def test_motion_finds_the_shift_and_the_gain_of_every_star(kernel):
     assert float(rms.min()) > 0.8 and float(rms.max()) < 1.25
 
 
+def test_a_faint_star_does_not_look_brighter_where_the_noise_puts_it():
+    """At six times the noise, the shift that fits best would make it so by 3%."""
+    line = torch.linspace(40, N - 40, 9)
+    x, y = (g.flatten() + 0.3 for g in torch.meshgrid(line, line, indexing="ij"))
+    sky = blurred(ROUND, x, y, torch.full_like(x, 2.5))
+    ra, dec = GRID.wcs.pixel_to_world(x.double(), y.double())
+    found = [
+        gather(observe(sky, ROUND, n=6, seed=i), GRID, sky=sky).motion(
+            BAND, ra, dec, sky
+        )
+        for i in range(16)
+    ]
+    brighter, error = (
+        torch.cat([m.brighter for m in found]),
+        torch.cat([m.error[:, 2] for m in found]),
+    )
+    assert float(error.median()) == pytest.approx(1 / 6, abs=0.02)
+    mean, spread = float(brighter.mean()), float(brighter.std()) / len(brighter) ** 0.5
+    assert abs(mean) < 3 * spread < 0.02
+
+
 def test_the_motion_of_a_large_shift_is_right_to_a_hundredth():
     """The slope of the light says too little of a shift by a fifth of the blur."""
     then, now, ra, dec, want = moving(0.9, GRID)

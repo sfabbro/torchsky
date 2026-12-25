@@ -335,13 +335,15 @@ def _sample(knots: Tensor, x: Tensor, y: Tensor) -> Tensor:
     return out.view(len(out), *x.shape)
 
 
-def _sample_slopes(knots: Tensor, x: Tensor, y: Tensor) -> Tensor:
-    """The same, and the slopes along ``x`` and ``y`` after them: ``(3, M, *x.shape)``."""
+def _sample_slopes(knots: Tensor, x: Tensor, y: Tensor, order: int = 1) -> Tensor:
+    """The same, and the slopes after them in the order of :func:`_read_slopes`:
+    ``(3, M, *x.shape)``, or six maps with ``order`` two."""
     fx, fy = x.reshape(-1), y.reshape(-1)
     ok = _inside(fx, fy, (int(knots.shape[1]), int(knots.shape[2])))
-    out = knots.new_zeros(3, len(knots), fx.numel())
-    out[:, :, ok] = torch.stack(_read_slopes(knots, len(knots), fx[ok], fy[ok]))
-    return out.view(3, len(knots), *x.shape)
+    some = torch.stack(_read_slopes(knots, len(knots), fx[ok], fy[ok], order))
+    out = knots.new_zeros(len(some), len(knots), fx.numel())
+    out[:, :, ok] = some
+    return out.view(len(out), len(knots), *x.shape)
 
 
 def _add(out: Sequence[Tensor], values: Sequence[Tensor], taps: _Taps) -> None:
@@ -1569,7 +1571,8 @@ class Record:
         shifts and add the covariances. What the sky has wrong then cancels. The light of
         the sky within a radius of a position moves as one, so nothing is assumed of its
         shape. Give a close neighbour that stays a position of its own: every cell belongs
-        to the nearest one.
+        to the nearest one. At the shift that fits best, a faint source looks brighter than
+        it is by the square of its error. That is taken out.
 
         The errors count the photon noise of the light, and what a wrong blur may do to the
         values that are there. For the shifts they take it that a blur moves light sideways
@@ -1697,6 +1700,16 @@ def _solve_motions(
             settled = settled | small.all(1) | ~known
             if bool(settled.all()):
                 break
+        # A source looks brightest where the noise puts it. That is the bias of a fit to the
+        # second order: half of what the errors of the shift do to the curved light.
+        slopes = _sample_slopes(knots, gx - state[:, :1], gy - state[:, 1:2], 2)
+        _, along, across, xx, xy, yy = slopes
+        c = inverse[..., None]
+        bent = (1 + state[:, 2:3]) * (c[:, 0, 0] * xx + c[:, 1, 1] * yy)
+        bent = bent + 2 * (1 + state[:, 2:3]) * c[:, 0, 1] * xy
+        bent = bent - 2 * (c[:, 0, 2] * along + c[:, 1, 2] * across)
+        excess = torch.einsum("aqjc,qjc->ja", weighed, bent)
+        state = state + (inverse @ excess[..., None])[..., 0] / 2
         if lost is not None:
             shown = _between(kernel, oy, ox)
             here = lost.flatten()[cell] * ((gx >= 0) & (gx < w) & (gy >= 0) & (gy < h))

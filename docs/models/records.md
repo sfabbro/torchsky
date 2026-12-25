@@ -499,6 +499,10 @@ exposures need the same pointing to that accuracy, so
 `motion_error`. The errors count the noise and [what a wrong blur does](#state-the-error-of-a-blur).
 They grow where the middle of a star is missing, for example because it was saturated.
 
+Where the blur of a date is not quite what its table says, all sources of a small field seem
+to change their light by the same share. Compare a source with the many around it before you
+call it variable.
+
 ### State the Error of a Blur
 
 No blur is exact. Beside a bright source, the light that it gets wrong can stand far above
