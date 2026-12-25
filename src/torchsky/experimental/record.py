@@ -2698,6 +2698,8 @@ def _calibrate(
         every[seen.patch[among]] = True
         weigh, still = _to(among, device, dtype), torch.zeros_like(own)
         t, stiff, settled = p + own, torch.ones_like(own[:, 0]), False
+        # What the patches cost by the values and by the parabolas, and their own numbers.
+        now = hope = price = torch.zeros_like(stiff)
         # The first steps start from squares. They find what robust weights would not see.
         bold, fresh, again = True, True, False
         for turn in range(3 * _TURNS):
