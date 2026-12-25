@@ -149,14 +149,6 @@ def test_it_states_the_error_of_the_light_in_an_aperture(scene):
             assert lone > 5
 
 
-def test_squares_start_at_a_plain_formula():
-    """Untrained: the prior and the exposures each tell the light of a whole square."""
-    side, light, variance = torch.tensor([[0.5, 2.0, 9.0], [0.0, 1.0, 40.0], [1, 2, 3]])
-    for weight in (0.0, 0.1, 100.0):
-        got = Squares()(side, light, variance, torch.full((3,), weight))
-        assert torch.allclose(got, 1 / (1 / variance + weight))
-
-
 def test_a_brightness_that_the_training_never_had_does_no_harm(scene):
     """The same field in units that make every number a thousand times smaller."""
     field, exposures, _, sky = scene

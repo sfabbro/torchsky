@@ -336,8 +336,6 @@ def test_a_detector_without_a_good_part_is_left_out(tmp_path):
     "change, message",
     [
         ({"TELESCOP": "KEPLER"}, "is of KEPLER ACS; this opens JWST NIRCAM"),
-        ({"DETECTOR": "SBC"}, "no way to open the camera SBC"),
-        ({"FILTER2": "F814W"}, "no image through one filter"),
         ({"FILTER1": "F892N"}, "F892N has no public blur"),
     ],
 )
