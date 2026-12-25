@@ -10,7 +10,7 @@ platforms = [
 
 [package]
 name = "torchsky"
-version = "0.7.0rc1"
+version = "0.7.0"
 description = "Torch-native sky data, coordinates, geometry, and mapmaking"
 authors = ["Seb Fabbro <sebfabbro@gmail.com>"]
 

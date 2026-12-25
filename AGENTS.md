@@ -142,6 +142,10 @@ covers torchsky-owned hot paths.
   Python 3.15.
 - Assert wall-clock timings only in `tests/test_perf_gate.py`; timing ratios
   in ordinary tests flake on shared CI runners.
+- Where to test (seb, 2026-12-24): CANFAR or narval first, the maintainer's Mac
+  if really needed, GitHub last. A push to `main` starts no GitHub test; the
+  workflows run on a pull request, on a release tag, or by hand
+  (`workflow_dispatch`).
 - Never auto-run benchmark suites or harness campaigns.
 - Once required checks pass, stop. Record unrelated baseline failures without
   fixing them or claiming the gate passed.

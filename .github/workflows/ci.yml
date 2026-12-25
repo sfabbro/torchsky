@@ -64,8 +64,6 @@ jobs:
   docs:
     name: Docs (strict build + links + contract)
     needs: pre-commit
-    # A push to main runs the same contract in docs.yml, which also deploys.
-    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -266,10 +264,9 @@ jobs:
         heartbeat_pid=$!
         trap 'kill "$heartbeat_pid" 2>/dev/null || true' EXIT
         wait "$pytest_pid"
+# Never at a push to main (seb, 2026-12-24): tests run on CANFAR or narval first,
+# GitHub comes last, on a pull request or by hand.
 'on':
-  push:
-    branches:
-    - main
   pull_request:
     branches:
     - main

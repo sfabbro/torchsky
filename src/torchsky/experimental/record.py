@@ -241,7 +241,7 @@ def _sample(knots: Tensor, x: Tensor, y: Tensor) -> Tensor:
     ok = _inside(fx, fy, shape)
     out = knots.new_zeros(knots.shape[0], fx.numel())
     out[:, ok] = _read(knots, _taps(fx[ok], fy[ok], shape[1], _spline, knots))
-    return out.view(-1, *x.shape)
+    return out.view(len(out), *x.shape)
 
 
 def _add(out: Sequence[Tensor], values: Sequence[Tensor], taps: _Taps) -> None:
