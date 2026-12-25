@@ -1593,6 +1593,20 @@ def test_crosstalk_light_is_what_was_added(mosaic):
     assert torch.equal(halved.variance[1:], 4 * light.variance[1:])
 
 
+def test_what_is_not_known_of_a_pair_adds_nothing(mosaic):
+    images, known = mosaic["images"], replace(STRONG, full=-470.0, full_error=2.0)
+    unknown = replace(known, slope=0.0, bend=0.0, slope_error=math.inf)
+    asked = replace(unknown, full_error=math.inf)
+    assert crosstalk_light(images, CAMERA, [asked]) == [None] * 4
+    light = crosstalk_light(images, CAMERA, [known])[0]
+    both = crosstalk_light(images, CAMERA, [known, asked])[0]  # their copies coincide
+    assert torch.equal(light.mean, both.mean)
+    assert torch.equal(light.variance, both.variance)
+    # Full wells may be known without the light below them.
+    wells = crosstalk_light(images, CAMERA, [unknown])[0]
+    assert wells.mean.min() == -470 and wells.variance.max() < 470**2
+
+
 def test_a_full_well_on_the_flank_of_a_star_may_hold_less():
     light = star(160.0, 380.0, 1e6, 12.0, torch.zeros(ROWS, COLUMNS))
     images = [expose(light if n == 1 else 0 * light, n) for n in range(4)]

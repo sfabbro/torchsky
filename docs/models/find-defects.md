@@ -360,7 +360,7 @@ MegaCam:
 |---|---|---|
 | Is it found? | Detectors 31 and 32 of OmegaCAM, which are known to show each other's stars | Both ways on all six exposures. In January 2014 a full well left −520 and +215 units, within 3% of what [KiDS](https://arxiv.org/abs/1507.00742) took off in the months before |
 | Are pairs made up? | A million pairs and orientations on both cameras | None that the readout rules out. Six more pairs were found among detectors 27 to 32 of OmegaCAM and 13 on MegaCam, and all 19 are turned as the readout demands |
-| What is left of a copy? | Copies of up to 40 times the noise on OmegaCAM | At most 0.35 of the noise in the median, at any brightness of the star |
+| What is left of a copy? | Copies of up to 40 times the noise on OmegaCAM | At most 0.4 of the noise in the median, at any brightness of the star |
 | What does it change? | Nine detectors of OmegaCAM on four nights, with and without it | 27 527 pixels of copies were flagged as bad and 59 still are, 611 as cosmic rays and 58 still are. Of 56 columns that stood off, 22 were copies of bleeds |
 | Does a table hold for other exposures? | Neighbours in the readout of MegaCam, measured on nine exposures from 2005 to 2024 | On a tenth, in a narrow band, 0.82 of the noise is expected at the brighter copies, and 0.92 ± 0.03 is seen |
 

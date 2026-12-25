@@ -211,7 +211,9 @@ def crosstalk_light(
         images: ``(H, W)`` image of each detector, as for :func:`measure_crosstalk`.
         detectors: what is known of each.
         crosstalk: the pairs, from :func:`measure_crosstalk` or from a table of the camera.
-        masks: ``(H, W)`` Boolean for each, ``True`` for the values to use.
+            What has an infinite error is not known, and adds nothing.
+        masks: ``(H, W)`` Boolean for each, ``True`` for the values to use. Leave full wells
+            in: they give the brightest copies.
         executor: runs the detectors side by side if it is given.
 
     Returns:
@@ -222,7 +224,7 @@ def crosstalk_light(
         ValueError: if the lists differ in length, or if a pair names an amplifier that is not
             there or two that differ in size.
     """
-    views, pairs = _views(images, detectors, masks), tuple(crosstalk)
+    views, pairs = _views(images, detectors, masks), tuple(map(_known, crosstalk))
     _check(views, pairs)
     apply: Callable[..., Iterable[Any]] = map if executor is None else executor.map
     used = sorted({name[0] for pair in pairs for name in (pair.source, pair.target)})
@@ -242,6 +244,15 @@ def crosstalk_light(
     for target, light in zip(parts, sums, strict=True):
         lights[target] = light
     return lights
+
+
+def _known(pair: Crosstalk) -> Crosstalk:
+    """The pair without what is not known of it."""
+    if math.isinf(pair.slope_error):
+        pair = replace(pair, slope=0.0, bend=0.0, slope_error=0.0)
+    if math.isinf(pair.full_error):
+        pair = replace(pair, full=None, full_error=0.0)
+    return pair
 
 
 @torch.no_grad()
