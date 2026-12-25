@@ -25,15 +25,16 @@ from torchsky.experimental.defects import (
 from torchsky.experimental.defects._background import measure_background
 from torchsky.experimental.defects._detector import (
     bad_columns,
+    bounded,
     row_offsets,
     saturation,
     sharper_than_stars,
     star_width,
 )
-from torchsky.experimental.defects._fit import Path
+from torchsky.experimental.defects._fit import Path, fit_line
 from torchsky.experimental.defects._radon import radon_levels
-from torchsky.experimental.defects._trails import _shape_kind, find_lines
-from torchsky.experimental.defects._votes import chord
+from torchsky.experimental.defects._trails import _chosen, _shape_kind, find_lines
+from torchsky.experimental.defects._votes import SCALES, Candidate, chord
 from torchsky.quality import QualityBit, build_weight_product
 
 GAIN, FULL, SKY, READ = 1.5, 60000.0, 500.0, 5.0
@@ -455,6 +456,17 @@ def test_what_runs_along_the_rows_and_is_no_trail():
         assert not found.trails
 
 
+@pytest.mark.parametrize("above, below", [(1.0, 0.4), (3.0, 0.0), (0.8, 0.8)])
+def test_two_bright_rows_are_no_trail(above, below):
+    """Two blocks of the detector meet there. No light is sharper than the stars."""
+    image = expose(stars(50, 72), 72)
+    image[400] += above * NOISE
+    image[401] += below * NOISE
+    found = find_defects(image, Detector(GAIN, FULL))
+    assert not found.trails
+    assert flagged(found, QualityBit.BAD_PIXEL)[400].all()
+
+
 # ------------------------------------------------------------------ trails along the axes
 @pytest.mark.parametrize("climb", [0.0, 5.0, 25.0])
 def test_a_trail_along_the_rows_keeps_its_light(climb):
@@ -670,6 +682,103 @@ def test_a_flash_is_found():
     assert masked[light > NOISE].float().mean() > 0.95
 
 
+@pytest.mark.parametrize("tilt", [10.0, 30.0])
+@pytest.mark.parametrize("falls", [False, True])
+def test_a_streak_near_the_rows_is_a_trail_if_it_stops_at_once(falls, tilt):
+    """The spikes of stars lie there too, but they fade until they are lost in the noise."""
+    shape, long, place = (1536, 1280), 420, (700.0, 700.0 + tilt)
+    x, detector = grid(*shape)[1], Detector(GAIN, FULL)
+    line = trail(1.0, (0.0, place[0]), (float(long), place[1]), 6.0, shape)
+    share = (long - x if falls else x) / long
+    # The light of this one changes sixfold until the shutter closes.
+    light = line * 8 * 6**share * (x < long)
+    image = expose(light + stars(60, 35, 4.0, *shape), 35)
+    (found,) = find_defects(image, detector).trails
+    assert off_line(found, (0.0, place[0]), (float(long), place[1])) < 1
+    assert found.stops == 1 and abs(found.length / long - 1) < 0.1
+    # Nobody knows how it ends if the pixels there cannot be used.
+    seen = (x < long) | (x > long + 150)
+    assert not find_defects(image, detector, mask=seen).trails
+    # A spike.
+    light = line * 100 * torch.exp(-(long - x if falls else x) / 100)
+    light = light * (x < long) if falls else light
+    image = expose(light + stars(60, 35, 4.0, *shape), 35)
+    found = find_defects(image, detector, mask=seen if falls else None)
+    assert found.lines and not found.trails
+
+
+@pytest.mark.parametrize(
+    "length, row, angle, peak",
+    [
+        # The strips of the search begin at rows 0, 512 and 1024.
+        (400, 512, 55, 40.0),
+        (400, 600, 55, 3.0),
+        (400, 1024, 80, 3.0),
+        (600, 1024, 55, 3.0),
+    ],
+)
+def test_a_streak_is_found_wherever_it_lies(length, row, angle, peak):
+    """It begins and ends on the detector, half on one strip and half on the next."""
+    shape, a = (1536, 1280), math.radians(angle)
+    dx, dy = math.cos(a), math.sin(a)
+    middle = (640 + 0.3 * (row - 768), float(row))
+    start, end = (
+        (middle[0] + s * length / 2 * dx, middle[1] + s * length / 2 * dy)
+        for s in (-1, 1)
+    )
+    y, x = grid(*shape)
+    along = (x - start[0]) * dx + (y - start[1]) * dy
+    light = trail(peak, start, end, 6.0, shape) * ((along > 0) & (along < length))
+    image = expose(light + stars(60, 33, 4.0, *shape), 33)
+    found = find_defects(image, Detector(GAIN, FULL))
+    (line,) = found.trails
+    assert off_line(line, start, end) < 0.5
+    assert abs(line.fwhm / 6 - 1) < 0.15 and abs(line.peak / peak - 1) < 0.1
+    masked = flagged(found, QualityBit.STREAK)
+    assert masked[light > NOISE].float().mean() > 0.98
+
+
+def test_the_noise_beside_a_bright_streak_does_not_pull_it_aside():
+    """The fit begins with a longer strip, and a part of it has no light."""
+    shape, a = (1536, 1280), math.radians(55)
+    dx, dy = math.cos(a), math.sin(a)
+    start, end, begin, stop = (
+        (640 + s * dx, 768 + s * dy) for s in (-175.0, 175.0, -255.0, 255.0)
+    )
+    y, x = grid(*shape)
+    along = (x - start[0]) * dx + (y - start[1]) * dy
+    light = trail(40.0, start, end, 6.0, shape) / NOISE * ((along > 0) & (along < 350))
+    for seed in range(4):
+        noise = torch.randn(shape, generator=draw(seed))
+        line = fit_line(
+            light.float() + noise,
+            torch.ones(shape),
+            begin,
+            stop,
+            fwhm=6.0,
+            reach=40,
+            segment=32,
+            steps=(1.0, 0.5),
+        )
+        assert line is not None and off_line(line, start, end) < 0.3
+
+
+def test_a_bright_streak_does_not_wait_behind_faint_lines():
+    """Faint lines from border to border are fitted first, then the best streaks."""
+    fine, *_, widest = SCALES
+    faint = [
+        Candidate((0.0, 90.0 * k), (1279.0, 90.0 * k), 6.0 + k, 6.0, 1.0, widest)
+        for k in range(8)
+    ]
+    streaks = [
+        Candidate((90.0 * k, 0.0), (90.0 * k, 511.0), 0.0, 20.0 + k, 0.0, fine)
+        for k in range(3)
+    ]
+    chosen = _chosen(faint + streaks, [])
+    assert chosen == [*faint[:2:-1], *streaks[:0:-1]]
+    assert _chosen(faint + streaks, chosen) == [*faint[2::-1], streaks[0]]
+
+
 def test_the_halo_of_a_star_does_not_pull_a_trail_aside():
     """Its light slopes across the trail, and is brighter."""
     shape, start, end = (1536, 1280), (-20.0, 500.0), (1300.0, 900.0)
@@ -718,32 +827,14 @@ def test_ripples_of_the_sky_are_no_trail():
     assert defects.lines and not defects.trails
 
 
-@pytest.mark.parametrize(
-    "kind, ends, fwhm, snr, support, contrast, chord, steady, stops",
-    [
-        # Confirmed on the detectors next to them.
-        ("trail", (1314, -8, 2046, 609), 42.8, 44.4, 1.00, 1.15, 10.3, 1.00, 0),
-        ("trail", (2, 570, 2046, 1206), 22.9, 14.5, 0.91, 1.83, 8.3, 1.00, 0),
-        ("trail", (362, 2, 1, 766), 29.0, 12.5, 0.92, 1.36, 6.9, 1.00, 0),
-        ("trail", (-11, 386, 2048, 4190), 28.1, 15.9, 0.80, 2.72, 5.0, 0.78, 0),
-        ("trail", (0, 2214, 1823, 1643), 6.7, 10.3, 0.82, 1.67, 10.3, 0.99, 1),
-        # The ghost of a star, a fringe, the halo of a star, and two bands of the sky.
-        ("peaked", (672, 110, 1727, 493), 6.6, 8.7, 0.81, 3.49, 7.5, 0.61, 2),
-        ("weak", (2, 3688, 2046, 3794), 43.9, 12.9, 0.94, 1.56, 6.5, 0.85, 0),
-        ("blob", (2064, 4258, 1750, 4610), 30.0, 36.5, 0.91, 1.39, 4.4, 0.83, 0),
-        ("blob", (680, 2, 2008, 3326), 147.0, 56.5, 0.94, 1.31, 11.7, 0.80, 0),
-        ("blob", (98, 3303, 2046, 2479), 151.0, 39.6, 0.97, 1.63, 16.2, 1.00, 0),
-        # Stars of a crowded field that happen to lie on a line across a corner.
-        ("partial", (1609, 4611, 2047, 4522), 10.8, 6.3, 0.83, 1.97, 4.7, 0.46, 0),
-    ],
-)
-def test_lines_of_real_detectors_get_their_kind(
-    kind, ends, fwhm, snr, support, contrast, chord, steady, stops
-):
-    """Values measured on MegaCam images."""
-    start, end = ends[:2], ends[2:]
-    path, flat = Path(True, 4612, (0.0, 0.0, 0.0), 0, 4611, 32), torch.ones(9)
-    line = Line(
+def measured(ends, fwhm, snr, support, contrast, chord, steady, stops) -> Line:
+    """A line with these values on a detector of MegaCam."""
+    (xa, ya), (xb, yb) = start, end = ends[:2], ends[2:]
+    slope, flat = (xb - xa) / (yb - ya), torch.ones(9)
+    curve = xa + slope * (2306 - ya), slope * 2306, 0.0
+    first, last = max(min(ya, yb), 0), min(max(ya, yb), 4611)
+    path = Path(True, 4612, curve, first, last, 32)
+    return Line(
         start=start,
         end=end,
         length=math.dist(start, end),
@@ -760,7 +851,49 @@ def test_lines_of_real_detectors_get_their_kind(
         chord=chord,
         steady=steady,
     )
+
+
+@pytest.mark.parametrize(
+    "kind, ends, fwhm, snr, support, contrast, chord, steady, stops",
+    [
+        # Confirmed on the detectors next to them.
+        ("trail", (1314, -8, 2046, 609), 42.8, 44.4, 1.00, 1.15, 10.3, 1.00, 0),
+        ("trail", (2, 570, 2046, 1206), 22.9, 14.5, 0.91, 1.83, 8.3, 1.00, 0),
+        ("trail", (362, 2, 1, 766), 29.0, 12.5, 0.92, 1.36, 6.9, 1.00, 0),
+        ("trail", (-11, 386, 2048, 4190), 28.1, 15.9, 0.80, 2.72, 5.0, 0.78, 0),
+        ("trail", (0, 2214, 1823, 1643), 6.7, 10.3, 0.82, 1.67, 10.3, 0.99, 1),
+        # Wide, with an end that is lost beside a star.
+        ("trail", (33, 3938, 306, 4610), 25.9, 27.4, 1.00, 1.59, 9.7, 1.00, 1),
+        # An arc of light beside a very bright star is wider than any trail.
+        ("band", (683, 2, 2045, 3434), 142.9, 65.8, 0.96, 1.28, 10.7, 0.73, 0),
+        # The ghost of a star, a fringe, the halo of a star, and two bands of the sky.
+        ("peaked", (672, 110, 1727, 493), 6.6, 8.7, 0.81, 3.49, 7.5, 0.61, 2),
+        ("weak", (2, 3688, 2046, 3794), 43.9, 12.9, 0.94, 1.56, 6.5, 0.85, 0),
+        ("blob", (2064, 4258, 1750, 4610), 30.0, 36.5, 0.91, 1.39, 4.4, 0.83, 0),
+        ("blob", (680, 2, 2008, 3326), 147.0, 56.5, 0.94, 1.31, 11.7, 0.80, 0),
+        ("blob", (98, 3303, 2046, 2479), 151.0, 39.6, 0.97, 1.63, 16.2, 1.00, 0),
+        # Stars of a crowded field that happen to lie on a line across a corner.
+        ("partial", (1609, 4611, 2047, 4522), 10.8, 6.3, 0.83, 1.97, 4.7, 0.46, 0),
+    ],
+)
+def test_lines_of_real_detectors_get_their_kind(
+    kind, ends, fwhm, snr, support, contrast, chord, steady, stops
+):
+    """Values measured on MegaCam images."""
+    line = measured(ends, fwhm, snr, support, contrast, chord, steady, stops)
     assert _shape_kind(line, 4.0, None) == kind
+
+
+def test_a_line_beside_the_charge_of_a_star_is_no_trail():
+    """On a MegaCam image a short one was even and bright, but only as long as the charge."""
+    wells = torch.zeros(4612, 2048, dtype=torch.bool)
+    line = measured((1720, 3680, 1709, 4095), 5.0, 31.0, 1.0, 1.21, 0.0, 0.0, 2)
+    assert _shape_kind(line, 4.0, wells) == "trail"
+    wells[3690:4300, 1720:1724] = True
+    assert _shape_kind(line, 4.0, wells) == "axis"
+    # A line that crosses the charge has little of it beside it.
+    slanted = measured((1560, 3680, 1870, 4095), 5.0, 31.0, 1.0, 1.21, 0.0, 0.0, 2)
+    assert _shape_kind(slanted, 4.0, wells) == "trail"
 
 
 def test_a_star_on_a_trail_keeps_its_light():
@@ -939,6 +1072,18 @@ def test_a_line_on_the_next_detector_decides(kind, trails):
     assert all(flagged(one, QualityBit.STREAK).any() == trails for one in linked)
 
 
+def test_a_trail_over_a_star_on_another_detector_stays_one():
+    """The spike of a star is brightest near it. A line that is taken for one, and is
+    fainter there than on the next detectors, is the trail itself."""
+    light = [trail(peak, *across(k)) for k, peak in enumerate((3.0, 1.5, 3.0))]
+    images = [expose(stars(60, 40 + k) + light[k], 40 + k) for k in range(3)]
+    found = [find_defects(image, DETECTOR) for image in images]
+    (line,) = found[1].trails
+    found[1] = found[1].with_lines((replace(line, kind="spike", light=None),))
+    linked = link_trails(images, found, headers(3))
+    assert [line.kind for one in linked for line in one.lines] == ["trail"] * 3
+
+
 # ------------------------------------------------------------------ the parts
 def test_radon_sums_are_those_of_the_lines():
     image = torch.randn(2, 16, 11, generator=draw(6), dtype=torch.float64)
@@ -1044,10 +1189,10 @@ def test_a_bleed_ends_with_the_light():
 def test_a_small_image_shows_its_bad_columns_and_no_others():
     quiet = torch.randn(40, 160, 400, generator=draw(13))
     for image in quiet:
-        flagged_, known = bad_columns(image, torch.ones_like(image))
+        flagged_, known = bad_columns(image, torch.ones_like(image), 4.0)
         assert not flagged_.any() and len(known) <= 1
     quiet[0, :, 33] -= 3.0
-    flagged_, _ = bad_columns(quiet[0], torch.ones_like(quiet[0]))
+    flagged_, _ = bad_columns(quiet[0], torch.ones_like(quiet[0]), 4.0)
     assert flagged_[:, 33].all() and flagged_.sum() == 160
 
 
@@ -1061,6 +1206,25 @@ def test_a_dark_column_and_a_dark_row_are_flagged_as_a_whole():
     assert bad[:, 150].all() and bad[300, 320:].all()
     assert bad.sum() < ROWS + 320 + 10
     assert [c.x for c in found.columns if abs(c.level) > 1] == [150]
+
+
+@pytest.mark.parametrize("fwhm", [2.0, 4.0, 7.0])
+def test_a_short_column_is_bad_if_it_is_sharper_than_the_stars(fwhm):
+    """A run of 256 rows is, wherever it begins. 192 rows of light are not."""
+    shape = (4608, 1024)
+    image, r = torch.randn(shape, generator=draw(72)), draw(73)
+    light, hot = torch.zeros(shape), torch.zeros(shape, dtype=torch.bool)
+    for k in range(20):
+        first, place = (float(v) for v in torch.rand(2, generator=r))
+        row = int(first * 4300)
+        away = (torch.arange(shape[1]) - 35 - 50 * k - place) / fwhm
+        light[row : row + 192] += 3 * 10 ** (k / 20) * torch.exp(-2.7726 * away**2)
+        hot[row : row + 256, 10 + 50 * k] = True
+    votes = bounded(image + light + 3.0 * hot, 4.0)
+    found, _ = bad_columns(votes, torch.ones(shape), fwhm)
+    share = (found & hot).sum(0)[hot.any(0)] / 256
+    assert share.min() > 0.8 and share.mean() > 0.95
+    assert not found[:, ~hot.any(0)].any() and found.sum() < 1.3 * hot.sum()
 
 
 def test_the_width_of_stars_and_what_is_sharper():

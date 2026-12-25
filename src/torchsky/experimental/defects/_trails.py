@@ -44,8 +44,10 @@ VOTE = 4.0
 # of them found nothing real on 908 random detectors. A round that finds a trail is not
 # counted, up to so many, because the satellites of a train come one after the other.
 _ROUNDS, _TRAIN = 4, 30
-# Candidates that are fitted in a round.
-_FITTED = 5
+# Candidates that are fitted in a round: the best ones, those with light along the whole
+# chord first. If none of them is taken out, so many more with light on a strip only, because
+# a bright trail that begins and ends on the detector would wait behind faint lines.
+_FITTED, _FITTED_STRIPS = 5, 2
 # What a candidate needs over its whole chord, or over a strip of it, to be fitted.
 _CHORD, _STEADY, _STRIP = 5.0, 0.35, 11.0
 # What the chord of a trail needs after the fit if it runs from border to border, and what it
@@ -68,6 +70,10 @@ _FLASH, _FLASH_PLAIN, _FLASH_SOLID = 25.0, 8.0, 0.5
 _FLASH_LONG = 150
 # The spikes of stars, and what runs along rows and columns, are within five degrees of them.
 _SLANTED = math.tan(math.radians(5))
+# A spike and a galaxy fade until they are lost in the noise. A satellite stops at once when
+# the shutter closes: its last segments still have this ratio of signal to noise. Of all
+# lines on 1,905 detectors that nothing else made a trail, two had that, and both were real.
+_STILL = 20.0
 # A star that is this wide at full well has a spike that keeps its light across a detector.
 _GIANT = 100
 # Full wells that follow a line for so many times their width are its own. A line at five
@@ -143,7 +149,7 @@ def find_lines(
             scale = candidate.scale
             ends = [(c + 0.5) / scale.binning - 0.5 for c in (*line.start, *line.end)]
             where = torch.tensor([ends], device=residual.device)
-            whole, _, steady = judge(where, ridges[scale])[0].tolist()
+            whole, _, steady, _ = judge(where, ridges[scale])[0].tolist()
             line = replace(line, chord=whole / chance[scale], steady=steady)
             kind = classify(
                 residual, weight, line, amplifiers, stars=stars, wells=wells
@@ -234,7 +240,9 @@ def _chosen(candidates: list[Candidate], tried: list[Candidate]) -> list[Candida
         if whole(c) or (c.strip > _STRIP and c.scale is not SCALES[-1])
     ]
     worth.sort(key=lambda c: (not whole(c), -c.rank))
-    return [c for c in worth if not known(c)][:_FITTED]
+    worth = [c for c in worth if not known(c)]
+    strips = [c for c in worth[_FITTED:] if not whole(c)]
+    return worth[:_FITTED] + strips[:_FITTED_STRIPS]
 
 
 def with_light(residual: Tensor, weight: Tensor, line: Line) -> Line:
@@ -317,7 +325,7 @@ def classify(
         return kind
     if _follows_step(line, amplifiers):
         return "axis"
-    if _fades_from_border(line, shape):
+    if _fades_from_border(line, shape) and not _cut_off(weight, line):
         return "fading"
     wide = line.fwhm > NARROW
     if _solid(residual, weight, line) < (0.5 if wide else 0.35):
@@ -344,7 +352,7 @@ def _shape_kind(line: Line, stars: float | None, wells: Tensor | None) -> LineKi
         return "blob"
     if aligned(line.start, line.end, line.fwhm):
         return "axis"
-    if line.fwhm > _WIDEST and line.snr < 50:
+    if line.fwhm > _WIDEST:
         return "band"
     # Light that came through the air cannot be sharper than the stars.
     sharp = stars is not None and line.fwhm < 0.72 * stars
@@ -356,6 +364,8 @@ def _shape_kind(line: Line, stars: float | None, wells: Tensor | None) -> LineKi
         return "trail"
     if line.contrast > 3.0:
         return "peaked"
+    if wells is not None and _beside_wells(wells, line):
+        return "axis"
     return "trail" if short_and_even(line) else "partial"
 
 
@@ -382,10 +392,13 @@ def _lit_all_along(line: Line) -> bool:
 def _stops(line: Line) -> bool:
     """An end is lost in the noise, or it really stops, but the whole chord shows it. A
     bright star on it does not matter."""
-    even = line.steady > 0.6 and line.support > 0.75 and line.contrast < 10
-    if line.stops == 2 or not even:
-        even = line.steady > 0.8 and line.support > 0.85
-    return line.chord > 7.5 and line.fwhm <= NARROW and even
+    even = line.steady > 0.8 and line.support > 0.85
+    if line.fwhm > NARROW:
+        # The sky has faint wide ridges, and they end anywhere.
+        even = even and line.stops == 1 and line.snr > 20
+    elif line.stops < 2 and line.steady > 0.6 and line.support > 0.75:
+        even = even or line.contrast < 10
+    return line.chord > 7.5 and even
 
 
 def short_and_even(line: Line) -> bool:
@@ -400,15 +413,34 @@ def short_and_even(line: Line) -> bool:
 
 
 def _flashes(residual: Tensor, weight: Tensor, line: Line) -> bool:
-    """A satellite that turns, lit for a part of the chord or unevenly."""
+    """A satellite that is lit for a part of the chord or unevenly, because it turns, or
+    because the shutter closed while it was on the detector."""
     (xa, ya), (xb, yb) = line.start, line.end
     across, along = sorted((abs(xb - xa), abs(yb - ya)))
-    clear = line.snr > _FLASH and line.fwhm <= NARROW and across > _SLANTED * along
+    no_source = line.length > _FLASH_LONG * line.fwhm and across > _SLANTED * along
     return (
-        clear
-        and line.length > _FLASH_LONG * line.fwhm
+        line.snr > _FLASH
+        and line.fwhm <= NARROW
+        and (no_source or _cut_off(weight, line))
         and _solid(residual, weight, line) > _FLASH_SOLID
         and _prominence(residual, weight, line) > _FLASH_PLAIN
+    )
+
+
+def _cut_off(weight: Tensor, line: Line) -> bool:
+    """It is lit all along, and still bright where it stops, though the pixels go on."""
+    if line.support < 0.9:
+        return False
+    first, last, size = line.path.first, line.path.last + 1, 2 * line.path.segment
+    _, used = strip(weight, weight, line.path, 1)
+    ratio = line.brightness / line.error
+    before, after = used[max(first - size, 0) : first, 1], used[last : last + size, 1]
+    # The last segment may be lit in part.
+    return any(
+        len(beyond) == size
+        and float(beyond.mean()) > 0.5
+        and float(end.sort().values[1]) > _STILL
+        for beyond, end in ((before, ratio[:4]), (after, ratio[-4:]))
     )
 
 
@@ -477,6 +509,17 @@ def _star_on(
     offset = torch.arange(-reach, reach + 1, device=full.device)
     middle = float((offset * across**2).sum() / (across**2).sum()) if length else 0.0
     return _Star(place, length, middle)
+
+
+def _beside_wells(wells: Tensor, line: Line) -> bool:
+    """It runs along the columns, and most of it is beside full wells: the charge that ran
+    from a star."""
+    (xa, ya), (xb, yb) = line.start, line.end
+    if abs(xb - xa) > _SLANTED * abs(yb - ya):
+        return False
+    near = _wells_beside(wells, line, max(math.ceil(2 * line.fwhm), 16))
+    near = near[line.path.first : line.path.last + 1]
+    return float((near.amax(1) > 0).float().mean()) > 0.5
 
 
 def fills_wells(wells: Tensor, line: Line) -> bool:

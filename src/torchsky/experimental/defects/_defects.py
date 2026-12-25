@@ -368,7 +368,8 @@ def find_defects(
         for line in along:
             take_out(line, weight)
         lines += along
-    off, columns = bad_columns(bounded(residual, VOTE) * weight, weight)
+    width = SAMPLED if fwhm is None else fwhm
+    off, columns = bad_columns(bounded(residual, VOTE) * weight, weight, width)
     if trails:
         known = weight * ~(off | dead)
         along = find_row_trails(residual, known, stars=fwhm, wells=wells)
@@ -387,7 +388,7 @@ def find_defects(
         network = _package_network(data.device)
     odds = packed(network, residual, electrons, fwhm)
     hits = (odds > STEPS * math.log(threshold / (1 - threshold))) & good & ~bleeds
-    hits = sharper_than_stars(residual, hits, SAMPLED if fwhm is None else fwhm)
+    hits = sharper_than_stars(residual, hits, width)
     # Too little light is no cosmic ray.
     bits |= (hits & (residual > 0)).to(torch.uint8) * int(QualityBit.COSMIC_RAY)
     bits |= (hits & (residual <= 0)).to(torch.uint8) * int(QualityBit.BAD_PIXEL)

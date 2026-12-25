@@ -36,9 +36,13 @@ _DEAD, _AROUND = 8.0, (8, 16, 32)
 # Columns are judged on segments of so many rows, or fewer if an image would have less than
 # _SEGMENTS of them, against the median of the columns two to six away. One segment moves
 # the score by at most _VOTE, so no star or trail makes a bad column: it takes about seven
-# segments in a row that all say the same.
-_ROWS, _SEGMENTS, _BESIDE, _VOTE = 64, 16, 6, 2.0
-_COLUMN_SCORE, _COLUMN_SEGMENTS = 14.0, 6
+# segments in a row that all say the same. No light is sharper than the stars, so a segment
+# that is moves the score by up to _SURE, and three of them are enough.
+_ROWS, _SEGMENTS, _BESIDE, _VOTE, _SURE = 64, 16, 6, 2.0, 5.0
+_COLUMN_SCORE = 14.0
+# Such a run ends where the light ends, if this makes the scores so many times as likely (a
+# natural logarithm).
+_CUT = 5.0
 
 # Rows: each amplifier is cut into eight parts, whose levels are taken against a running
 # median over 129 rows. All but one of the parts must stand off, so a slanted trail or a
@@ -73,7 +77,7 @@ _GROUP, _GAP = 2.0, 2.0
 SAMPLED = 2.0
 
 
-def bounded(x: Tensor, limit: float) -> Tensor:
+def bounded(x: Tensor, limit: float | Tensor) -> Tensor:
     """``x``, bent so that it never passes ``limit``, yet keeps its order: a very bright
     line still peaks on its centre."""
     # In place, because an image is large.
@@ -162,14 +166,18 @@ class Column:
     level: float
 
 
-def bad_columns(votes: Tensor, weight: Tensor) -> tuple[Tensor, tuple[Column, ...]]:
-    """Columns that stay above or below their neighbours over a long run of rows.
+def bad_columns(
+    votes: Tensor, weight: Tensor, fwhm: float
+) -> tuple[Tensor, tuple[Column, ...]]:
+    """Columns that stay above or below their neighbours over a long run of rows, or over a
+    shorter one if they are sharper than the stars.
 
     The run is the one with the largest log likelihood ratio, found exactly in one pass.
 
     Args:
         votes: ``(H, W)`` bounded residual, zero where ``weight`` is.
         weight: ``(H, W)`` one or zero.
+        fwhm: width of the stars in pixels.
 
     Returns:
         The ``(H, W)`` Boolean map of the strong ones, and all of them as a list.
@@ -186,8 +194,16 @@ def bad_columns(votes: Tensor, weight: Tensor) -> tuple[Tensor, tuple[Column, ..
         [wide[:, _BESIDE + o : _BESIDE + o + width] for o in offsets]
     ).median(0)
     excess = mean - beside.values
-    score = torch.where(count > size / 4, excess * count.clamp_min(1).sqrt(), 0.0)
-    score = score / (MAD_TO_SIGMA * score[:, ::3].abs().median()).clamp_min(1.0)
+    root = torch.where(count > size / 4, count.clamp_min(1).sqrt(), 0.0)
+    score = excess * root
+    noise = (MAD_TO_SIGMA * score[:, ::3].abs().median()).clamp_min(1.0)
+    score = score / noise
+    # The columns two to six away on one side, and those on the other: where the light has a
+    # step, a column stands off only one of them.
+    medians = wide.unfold(1, _BESIDE - 1, 1).median(2).values
+    left, right = medians[:, :width], medians[:, _BESIDE + 2 :][:, :width]
+    three = wide[:, _BESIDE - 1 : _BESIDE + 1 + width].unfold(1, 3, 1)
+    three = three * (root / noise)[..., None]
     flagged = torch.zeros_like(votes, dtype=torch.bool)
     found = []
     excess = excess.cpu()
@@ -195,16 +211,55 @@ def bad_columns(votes: Tensor, weight: Tensor) -> tuple[Tensor, tuple[Column, ..
         one = (score * sign).clamp(-3, 6)
         typical = one.median(0).values.clamp(1.2, 4.0)
         ratio = (one * typical - typical**2 / 2).clamp(-_VOTE, _VOTE)
-        best, first, last = (q.cpu() for q in _best_run(ratio))
-        long = last - first >= _COLUMN_SEGMENTS
-        for x in torch.nonzero((best > _COLUMN_SCORE) & long)[:, 0].tolist():
-            a, b = int(first[x]), int(last[x])
+        runs = _runs(ratio)
+        low, high = torch.stack((left, right)).mul(sign * root / noise).aminmax(dim=0)
+        sharp = narrower_than_stars(three * sign, low, fwhm)
+        clear = (three[..., 1] * sign - high).clamp(max=6)
+        sure = (clear * typical - typical**2 / 2).clamp(max=_SURE)
+        ratio = torch.where(sharp, torch.maximum(ratio, sure), ratio)
+        runs += _sharp_runs(ratio, one, sharp)
+        known: dict[int, Column] = {}
+        for x, a, b in runs:
             level = float(excess[a:b, x].median())
-            end = rows if b == segments else b * size
-            found.append(Column(x, a * size, end, level))
-            if abs(level) > FLAGGED:
-                flagged[a * size : end, x] = True
+            column = Column(x, a * size, rows if b == segments else b * size, level)
+            strong, before = abs(level) > FLAGGED, known.get(x)
+            if before is not None and not (strong and _adds(column, before)):
+                continue
+            known[x] = column
+            found.append(column)
+            if strong:
+                flagged[column.first : column.last, x] = True
     return flagged, tuple(found)
+
+
+def _adds(column: Column, before: Column) -> bool:
+    """Whether it has rows that the one before does not flag."""
+    inside = before.first <= column.first and column.last <= before.last
+    return not (inside and abs(before.level) > FLAGGED)
+
+
+def _runs(ratio: Tensor) -> list[tuple[int, int, int]]:
+    """Every column whose best interval has a large enough sum: the column, the first segment
+    of that interval, and its last one plus one."""
+    best, first, last = (q.cpu() for q in _best_run(ratio))
+    columns = torch.nonzero(best > _COLUMN_SCORE)[:, 0].tolist()
+    return [(x, int(first[x]), int(last[x])) for x in columns]
+
+
+def _sharp_runs(
+    ratio: Tensor, score: Tensor, sharp: Tensor
+) -> list[tuple[int, int, int]]:
+    """The same where segments that are sharper than the stars count more. Each run is cut to
+    its light, which must be sharp for the most part and enough on its own."""
+    ratio, score, sharp = ratio.cpu(), score.cpu(), sharp.cpu()
+    found = []
+    for x, a, b in _runs(ratio):
+        first, last = _core(score[a:b, x])
+        core = slice(a + first, a + last)
+        enough = float(ratio[core, x].sum()) > _COLUMN_SCORE
+        if enough and float(sharp[core, x].float().mean()) > 0.5:
+            found.append((x, core.start, core.stop))
+    return found
 
 
 def _best_run(ratio: Tensor) -> tuple[Tensor, Tensor, Tensor]:
@@ -214,6 +269,19 @@ def _best_run(ratio: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     lowest = total.cummin(0)
     best, last = (total - lowest.values).max(0)
     return best, lowest.indices.gather(0, last[None])[0], last
+
+
+def _core(score: Tensor) -> tuple[int, int]:
+    """The part of a run that holds its light: one level there and none beside it explain
+    the ``(S,)`` scores better than one level all along, by more than chance does."""
+    size = len(score)
+    total = F.pad(score.cumsum(0), (1, 0))
+    a, b = torch.triu_indices(size + 1, size + 1, 1)
+    gain = (total[b] - total[a]) ** 2 / (2 * (b - a))
+    best = int(gain.argmax())
+    if float(gain[best]) < float(total[-1]) ** 2 / (2 * size) + _CUT:
+        return 0, size
+    return int(a[best]), int(b[best])
 
 
 # ------------------------------------------------------------------ rows
@@ -359,6 +427,23 @@ def star_width(residual: Tensor, electrons: float = math.inf) -> float | None:
         return None
     first = torch.nonzero(group & (many >= many[group].max() / 2))[0, 0]
     return math.exp(float(grid[first]))
+
+
+def narrower_than_stars(three: Tensor, level: Tensor, fwhm: float) -> Tensor:
+    """Whether the middle one of three columns, or rows, stands out like nothing in the sky.
+
+    The light bends more sharply there than that of a star of three quarters of the width at
+    its peak, by two standard deviations of the noise or more.
+
+    Args:
+        three: ``(..., 3)`` the light of the three, in units of its noise.
+        level: ``(...)`` the light of those that are two to six away.
+        fwhm: width of the stars in pixels.
+    """
+    one, four = (math.exp(-4 * math.log(2) * (r / 0.75 / fwhm) ** 2) for r in (1, 4))
+    before, top, after = three.unbind(-1)
+    most = 2 * (1 - one) / (1 - four) * (top - level).clamp_min(0)
+    return 2 * top - before - after > most + 2 * math.sqrt(6)
 
 
 def sharper_than_stars(residual: Tensor, hits: Tensor, fwhm: float) -> Tensor:

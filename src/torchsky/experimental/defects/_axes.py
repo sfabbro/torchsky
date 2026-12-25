@@ -19,7 +19,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from ..._robust import MAD_TO_SIGMA
-from ._detector import bounded
+from ._detector import SAMPLED, bounded, narrower_than_stars
 from ._fit import NARROW, Line, fit_bright, fit_line
 from ._trails import (
     SHORTEST,
@@ -148,6 +148,8 @@ def _search(
             continue
         if columns and aligned(line.start, line.end, line.fwhm):
             continue
+        if not columns and _is_row(residual, weight, line, stars or SAMPLED):
+            continue
         if not any(same_line(line, other) for other in found):
             found.append(replace(line, kind="trail", chord=ratio, steady=steady))
     return found
@@ -207,6 +209,25 @@ def _ridges(
         ranked = light.sort().values / light.median()
         if ranked[2] > _EVEN[0] and ranked[-3] < _EVEN[1]:
             yield middle, climb, ratio, float(ranked[2])
+
+
+def _is_row(residual: Tensor, weight: Tensor, line: Line, stars: float) -> bool:
+    """The rows themselves are sharper than the stars: one or two that the detector made
+    bright, as where two of its blocks meet. Light that climbs would be wider on them. Where
+    more rows are bright, the rule for bad rows does not see them, so they stay a trail."""
+    first, last = line.start[1], line.end[1]
+    if abs(last - first) > _STEP:
+        return False
+    middle = round((first + last) / 2)
+    near = slice(max(middle - _AWAY, 0), middle + _AWAY + 1)
+    level = _levels(residual[near], weight[near], 1, False).nanmedian(1).values
+    score = torch.nan_to_num(level / (MAD_TO_SIGMA * level.abs().nanmedian()))
+    score = F.pad(score, (3, 3))
+    top = middle - near.start + 1  # two rows before the middle one
+    top += int(score[top : top + 5].argmax())
+    three = score[top - 1 : top + 2]
+    dark = float(torch.maximum(score[top - 3], score[top + 3])) < float(score[top]) / 4
+    return dark and bool(narrower_than_stars(three, torch.zeros_like(three[0]), stars))
 
 
 def _is_trail(line: Line, shape: tuple[int, int], wells: Tensor | None) -> bool:

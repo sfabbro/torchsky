@@ -34,8 +34,16 @@ _BRIGHT = 10.0
 # Signal-to-noise ratio of a segment beyond which more of it does not count when the lit
 # part is found, and the gain or loss of one segment.
 _TYPICAL, _STEP = (0.6, 4.0), 2.0
+# A segment votes for the place of a line with its signal-to-noise ratio, up to this bound,
+# or up to the typical ratio of the line if that is more. All places on a bright line reach a
+# lower bound, and then the noise of the segments that are not lit would choose among them.
+_BOUND = 4.0
 # The place of a line is fitted on the pixels up to so many widths away.
 _NEAR = 2.5
+# The optics bend the image of a straight trail, on MegaCam by up to 0.4% of the size of the
+# detector. A halo beside a faint one can ask for ten times as much, and gets nothing beyond
+# this share.
+_BENT = 0.01
 # The search for the place of a line tries so many steps to either side, and so many tilts.
 OFFSETS, _TILTS = 16, 12
 
@@ -348,13 +356,13 @@ def fit_line(
     if dim > 1:
         values, used = strip(residual, weight, path, reach)
         mean, number = _averages(bounded(values, limit), used, segment)
-        score = _matched(mean, number, fwhm)[:, reach]
+        score = bounded(_matched(mean, number, fwhm)[:, reach], _BOUND)
         lit = lit | _lit_part(score, number[:, reach] > 0, lit)
     return _measured(residual, weight, path, lit, centre, reach, fwhm, exact, dim)
 
 
 def _matched(mean: Tensor, number: Tensor, fwhm: float) -> Tensor:
-    """The segments seen through the profile of the line, bounded, with noise of one."""
+    """The segments seen through the profile of the line, with noise of one."""
     reach, half = mean.shape[1] // 2, max(int(1.4 * fwhm), 2)
     near = torch.arange(-half, half + 1, device=mean.device, dtype=torch.float32)
     profile = _gaussian(near, fwhm)
@@ -363,14 +371,14 @@ def _matched(mean: Tensor, number: Tensor, fwhm: float) -> Tensor:
     score = F.conv1d(image, profile[None, None], padding=half)[:, 0]
     away = torch.arange(-reach, reach + 1, device=mean.device).abs() > reach / 3
     noise = MAD_TO_SIGMA * score[:, away].abs().median()
-    return bounded(score / noise.clamp_min(1.0), 4.0)
+    return score / noise.clamp_min(1.0)
 
 
 def _aim(
     path: Path, score: Tensor, lit: Tensor, along: Tensor, step: float
 ) -> tuple[Path, Tensor]:
-    """The offset and the tilt with the largest score over the lit segments, and the score
-    of every segment along that line."""
+    """The offset and the tilt with the largest votes over the lit segments, and the bounded
+    score of every segment along that line."""
     count, reach = score.shape[0], score.shape[1] // 2
     device = score.device
     offsets = torch.arange(-OFFSETS, OFFSETS + 1, device=device, dtype=torch.float32)
@@ -381,16 +389,25 @@ def _aim(
     tilts = tilts * step / max(half, 0.05)
     place = reach + offsets[:, None, None] + tilts[None, :, None] * (along - middle)
     place = place.clamp(0, 2 * reach - 1e-3)
-    before = place.floor().long()
-    share = place - before
-    segment = torch.arange(count, device=device).expand_as(before)
-    value = score[segment, before] * (1 - share) + score[segment, before + 1] * share
-    best = int((value * lit).sum(2).argmax())
+
+    def at(place: Tensor, limit: float | Tensor) -> Tensor:
+        """The bounded score of every segment at a place between two pixels."""
+        before = place.floor().long()
+        share = place - before
+        segment = torch.arange(count, device=device).expand_as(before)
+        vote = bounded(score, limit)
+        return vote[segment, before] * (1 - share) + vote[segment, before + 1] * share
+
+    furthest = min(math.ceil(OFFSETS * step), reach)
+    near = slice(reach - furthest, reach + furthest + 1)
+    typical = score[lit][:, near].median(0).values.max()
+    votes = at(place, typical.clamp_min(_BOUND))
+    best = int((votes * lit).sum(2).argmax())
     a, b = divmod(best, len(tilts))
     offset, tilt = float(offsets[a]), float(tilts[b])
     c0, c1, c2 = path.curve
     curve = (c0 + offset - tilt * middle, c1 + tilt, c2)
-    return replace(path, curve=curve), value[a, b]
+    return replace(path, curve=curve), at(place[a, b], _BOUND)
 
 
 def _lit_part(score: Tensor, seen: Tensor, lit: Tensor) -> Tensor:
@@ -449,7 +466,12 @@ def _polished(
             return path
         curved = bool(use.sum() >= 12) and round_ > 0
         step, largest = _curve_step(
-            along[use], shift[use], error[use] ** 2 + 0.1**2, curved, curve[2] == 0
+            along[use],
+            shift[use],
+            error[use] ** 2 + 0.1**2,
+            curved,
+            curve[2] == 0,
+            _BENT * path.size,
         )
         curve = tuple(c + s for c, s in zip(curve, step, strict=True))
         path = replace(path, curve=curve)
@@ -511,13 +533,18 @@ def _asked(mean: Tensor, number: Tensor, fwhm: float) -> tuple[Tensor, Tensor, T
 
 
 def _curve_step(
-    along: Tensor, shift: Tensor, variance: Tensor, curved: bool, straight: bool
+    along: Tensor,
+    shift: Tensor,
+    variance: Tensor,
+    curved: bool,
+    straight: bool,
+    most: float,
 ) -> tuple[tuple[float, float, float], float]:
     """Robust fit of a line, or a parabola, to the shifts of the segments: its coefficients,
     and the largest shift that it asks for.
 
-    A parabola is kept only if its curvature is four times its error, or if the path is
-    curved already."""
+    A parabola is kept only if its curvature is four times its error, and no more than
+    ``most``, or if the path is curved already."""
     terms = torch.stack([along**i for i in range(3 if curved else 2)], 1)
     small = torch.diag(terms.new_tensor([1e-6, 1e-6, 1e-3][: terms.shape[1]]))
     trust = torch.ones_like(shift)
@@ -530,7 +557,7 @@ def _curve_step(
         trust = 1 / (1 + (left / (2.5 * scale)) ** 2) ** 2
     if curved and straight:
         error = scale * float(torch.linalg.inv(normal)[2, 2].sqrt())
-        if abs(float(fitted[2])) < 4 * error:
+        if not 4 * error < abs(float(fitted[2])) < most:
             told = (trust / variance)[:, None]
             terms = terms[:, :2]
             normal = terms.T @ (terms * told) + 1e-6 * torch.eye(2, device=terms.device)
@@ -761,10 +788,13 @@ def fit_candidate(
         fitted = fit_bright(residual, weight, coarse)
         if fitted is not None:
             return fitted
-    if not sure and (lost or (wide and coarse.fwhm <= NARROW)):
-        scale = SCALES[1 if lost else 0]
+    finest = wide and coarse.fwhm <= NARROW
+    # The widest scale measures no width well that is less than a quarter of its own.
+    less = scale is SCALES[-1] and coarse.fwhm < scale.fwhm / 4
+    if not sure and (lost or less or finest):
+        scale = SCALES[0 if finest else 1]
         other = replace(candidate, start=coarse.start, end=coarse.end, scale=scale)
-        return fit_candidate(residual, weight, bins, other, sure=True)
+        return fit_candidate(residual, weight, bins, other, sure=lost or finest)
     uneven = coarse.contrast > 12 and candidate.steady < 0.35
     if wide or coarse.snr < 5 or coarse.support < 0.55 or uneven:
         return coarse

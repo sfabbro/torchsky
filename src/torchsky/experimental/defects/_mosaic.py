@@ -326,9 +326,11 @@ def _leads_to_spike(
     planes: Sequence[_Plane],
     shapes: Sequence[tuple[int, int]],
 ) -> bool:
-    """Whether a star on another detector may have made these few pieces."""
+    """Whether a star on another detector may have made these few pieces. Its spike is
+    brightest near the star. A line there that is fainter than they are is the trail itself,
+    with a star on it."""
     return len({p.detector for p in track.pieces}) < _PIECES and any(
-        o.kind == "spike" and place.holds(o, _SPIKE)
+        o.kind == "spike" and o.peak > place.peak and place.holds(o, _SPIKE)
         for number, place in track.crossings(planes, shapes)
         for o in lines[number]
     )
@@ -432,5 +434,5 @@ def _residual(
 
 def _replaced(line: Line, new: Sequence[Line]) -> bool:
     """Whether a line that was refused is one that has now been followed."""
-    refused = line.kind in ("weak", "partial", "peaked", "fading", "blob", "band")
-    return refused and any(same_line(line, o) for o in new)
+    refused = ("weak", "partial", "peaked", "fading", "blob", "band", "spike")
+    return line.kind in refused and any(same_line(line, o) for o in new)

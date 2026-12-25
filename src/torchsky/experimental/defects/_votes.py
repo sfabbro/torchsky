@@ -73,6 +73,10 @@ _PROPOSED = 6.0
 _BLOCK, _PER_STRIP, _PER_SCALE = 16, 6, 8
 # Parts of a chord.
 _PARTS = 36
+# The strips lie on a grid, and a trail that begins and ends on the detector may lie half on
+# one of them and half on the next. So each strip is also judged after it slid along its line
+# by these shares of its length. It stays there if its ratio is so many times larger.
+_SLIDES, _BETTER = (-0.5, -0.25, 0.25, 0.5), 1.5
 #: The median of a sample scatters by this much more than its mean.
 MEDIAN = 1.2533
 # Random chords that measure the chance level of a detector, and the scatter that the
@@ -239,8 +243,11 @@ def propose(votes: Votes, scale: Scale) -> list[Candidate]:
     verdicts = judge(torch.tensor(lines, device=votes.steep.device), votes).tolist()
     size = scale.binning
     found = []
-    for (xa, ya, xb, yb), (whole, strip, steady) in zip(lines, verdicts, strict=True):
-        start, end = enlarged((xa, ya), size), enlarged((xb, yb), size)
+    for line, (whole, strip, steady, move) in zip(lines, verdicts, strict=True):
+        xa, ya, xb, yb = line
+        dx, dy = move * (xb - xa), move * (yb - ya)
+        start = enlarged((xa + dx, ya + dy), size)
+        end = enlarged((xb + dx, yb + dy), size)
         found.append(Candidate(start, end, whole, strip, steady, scale))
     found.sort(key=lambda c: (c.chord < 5 or c.steady < 0.35, -c.rank))
     shape = (votes.steep.shape[0] * size, votes.steep.shape[1] * size)
@@ -342,12 +349,13 @@ def judge(lines: Tensor, votes: Votes) -> Tensor:
         votes: from :func:`ridge_votes`.
 
     Returns:
-        ``(N, 3)``: the ratio over the chord, that over the strip, and the median of the
-        parts over their 85th percentile, once their own noise is taken out.
+        ``(N, 4)``: the ratio over the chord, that over the strip, the median of the parts
+        over their 85th percentile, once their own noise is taken out, and how far the strip
+        moved along the line, as a share of the way from its first end to its second.
     """
     dx, dy = lines[:, 2] - lines[:, 0], lines[:, 3] - lines[:, 1]
     steep = dy.abs() >= dx.abs()
-    result = torch.zeros(len(lines), 3, device=lines.device)
+    result = torch.zeros(len(lines), 4, device=lines.device)
     for kind, image in ((True, votes.steep), (False, votes.shallow.T)):
         chosen = torch.nonzero(steep == kind)[:, 0]
         if len(chosen):
@@ -379,9 +387,6 @@ def _judge(ends: list[Tensor], image: Tensor) -> Tensor:
     count = gathered(inside)
     score = gathered(vote) / count.clamp_min(1).sqrt()
     full = count > 1
-    low, high = torch.minimum(major0, major1), torch.maximum(major0, major1)
-    strip = inside & (row >= low[:, None] - 1) & (row <= high[:, None] + 1)
-    within = gathered(strip) >= 0.6 * count.clamp_min(1)
 
     def median(parts: Tensor) -> Tensor:
         return torch.where(parts, score, torch.nan).nanmedian(1).values
@@ -389,10 +394,29 @@ def _judge(ends: list[Tensor], image: Tensor) -> Tensor:
     def ratio(parts: Tensor) -> Tensor:
         return median(parts) * parts.sum(1).clamp_min(1).sqrt() / MEDIAN
 
+    low, high = torch.minimum(major0, major1), torch.maximum(major0, major1)
+
+    def over(move: Tensor) -> Tensor:
+        """The ratio over the strip after a move by so many rows."""
+        near, far = (low + move)[:, None] - 1, (high + move)[:, None] + 1
+        covered = gathered(inside & (row >= near) & (row <= far))
+        return torch.nan_to_num(ratio(full & (covered >= 0.6 * count.clamp_min(1))))
+
+    moved = torch.zeros_like(slope)
+    strip = over(moved)
+    least = (_BETTER * strip).clamp_min(_PROPOSED)  # none slides on noise
+    for share in _SLIDES:
+        # No strip slides over the end of the chord, where it would be a shorter one.
+        move = (share * (high - low)).minimum(last - high).maximum(first - low)
+        other = over(move)
+        better = other > torch.maximum(least, strip)
+        strip = torch.where(better, other, strip)
+        moved = torch.where(better, move, moved)
     middle = median(full)
     high_end = torch.where(full, score, torch.nan).nanquantile(0.85, 1) - 1.04
     steady = middle / torch.maximum(high_end, middle.clamp_min(0.5))
-    return torch.nan_to_num(torch.stack((ratio(full), ratio(full & within), steady), 1))
+    verdict = (ratio(full), strip, steady, moved / (major1 - major0))
+    return torch.nan_to_num(torch.stack(verdict, 1))
 
 
 def chance_level(votes: Votes) -> float:
