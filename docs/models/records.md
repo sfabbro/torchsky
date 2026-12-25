@@ -249,11 +249,12 @@ sources, `gather(exposures, target, sky=sky)`, so that their own light counts.
 along both axes, the gain, and the background. It can also leave out wrong values.
 
 ```python
-# fragment: `exposures`, `target` and `sky` as above
-from torchsky.experimental.record import calibrate, gather
+# fragment: `exposures`, `target`, `sky` and its `prior` as above
+from torchsky.experimental.record import calibrate, gather, infer
 
 exposures, table = calibrate(exposures, sky, gain_error=0.02, reject=5)
 print(table["dx_arcsec"], table["dx_arcsec_error"], table["rejected"])
+sky = infer(gather(exposures, target), prior)
 record = gather(exposures, target, sky=sky)
 ```
 
@@ -270,7 +271,9 @@ record = gather(exposures, target, sky=sky)
 - **Cosmic rays and trails.** `reject=5` leaves out values further than five standard
   deviations from what the sky and the other exposures of the call say about them. It judges
   the means over small squares of the sky too, and so finds light that is too faint in every
-  single value, such as the wings of a satellite's trail or a bad column.
+  single value, such as the wings of a satellite's trail or a bad column. Make a new sky
+  afterwards, as above. The one before still holds a part of every ray, and a record about it
+  would keep about a tenth of that.
 - **One call for each date.** A source that the sky does not know yet stays, because the
   other exposures show it too. So the exposures of a call must see the same sky, and those of
   [another date](#find-what-changed) may not.
