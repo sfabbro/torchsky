@@ -2597,7 +2597,7 @@ def _calibrate(
             hop=torch.where(again[:, None], (t - seen.place)[:, :2], seen.hop),
         )
 
-    def fit(p: Tensor, own: Tensor, seen: _Seen, among: Tensor) -> _Fit:
+    def fit(p: Tensor, own: Tensor, seen: _Seen, among: Tensor) -> tuple[_Fit, _Seen]:
         """The numbers from some of the values. Only patches that still move are asked again
         what theirs say, and only those that went too far for a parabola look again."""
         t, costs = p + own, None
@@ -2652,21 +2652,21 @@ def _calibrate(
             seen = look(seen, t, active)
         if not p[2] > 0:
             raise ValueError(f"an exposure of {e.band} does not resemble the sky")
-        return found._replace(seen=seen)
+        return found, seen
 
-    def beside(f: _Fit) -> _Left:
+    def beside(f: _Fit, seen: _Seen) -> _Left:
         """What the shifted sky leaves of all values, in the unit of the sky.
 
         A patch keeps no gain and level of its own here. The other exposures tell whether a
         source has changed or is new, which these would only hide."""
         here = f.own * f.own.new_tensor([1, 1, 0, 0])
-        patch, z, a, variance, *_ = f.seen.at(f.p + here, None)
-        shared = f.seen.unsure * f.p[2] ** 2
+        patch, z, a, variance, *_ = seen.at(f.p + here, None)
+        shared = seen.unsure * f.p[2] ** 2
         # those in doubt may have had no part in the fit, so its error counts
         fitted = ((a @ f.covariance) * a).sum(-1)
         shift = (f.alone[patch, :2, :2] @ a[:, :2, None])[..., 0]
         fitted = fitted + (shift * a[:, :2]).sum(-1)
-        on = f.seen.share > 0
+        on = seen.share > 0
         at, maps = (_to(v[on], v.device), _to(u[on], v.device)), []
         for m, dark in (
             (z, 0.0),
@@ -2683,9 +2683,9 @@ def _calibrate(
     seen = look(seen, p + own, torch.ones(len(own), dtype=torch.bool, device=device))
     if not bool((seen.share > 0).any()):
         raise ValueError(nothing)
-    f, left = fit(p, own, seen, sure), None
+    (f, seen), left = fit(p, own, seen, sure), None
     if reject is not None:
-        left = beside(f)
+        left = beside(f, seen)
         if e.doubt is not None:
             over = left.value / (left.own + left.shared).sqrt()
             hit = (over > reject) | (usable & torch.isinf(left.own))
@@ -2693,8 +2693,8 @@ def _calibrate(
             if bool(back.any()):
                 # some came back, and the middles of stars tell the pointing best
                 among = _to((keep | back)[v, u], device)
-                f = fit(f.p, f.own, f.seen, among)
-                left = beside(f)
+                f, seen = fit(f.p, f.own, seen, among)
+                left = beside(f, seen)
     p, covariance = f.p, f.covariance
     shift_x, shift_y, gain, level = p.tolist()
     fixed = replace(
@@ -2871,7 +2871,6 @@ class _Fit(NamedTuple):
     own: Tensor  # (count, 4) what those of the patches add to them
     covariance: Tensor  # (4, 4) of the first
     alone: Tensor  # (count, 4, 4) of the others, if the first are known
-    seen: _Seen | None = None
 
     @property
     def error(self) -> Tensor:
@@ -2931,7 +2930,7 @@ class _Patches(NamedTuple):
         """The numbers of the least cost, with those of the exposure that are not ``free`` at
         ``start``. ``prior`` is one over the variances of these about it. ``None`` if the
         values do not tell them."""
-        curve, p, some = costs.curve(), None, free.nonzero()[:, 0]
+        curve, p, some = costs.curve(), start, free.nonzero()[:, 0]
         about = costs.right + (curve @ costs.at[..., None])[..., 0]
         stray = costs.stray / costs.normal[:, 3, 3].clamp(min=_tiny(curve))
 
@@ -2942,7 +2941,7 @@ class _Patches(NamedTuple):
             out[some[:, None], some] = torch.linalg.inv_ex(normal).inverse
             return out
 
-        for _ in range(_VOTES):
+        for k in range(_VOTES):
             c, tells = self.alone(curve, self.spread(own, stray, True))
             covariance = known(tells)
             error = covariance.diagonal().sqrt()
@@ -2951,7 +2950,7 @@ class _Patches(NamedTuple):
             right = (about - (curve @ (c @ about[..., None]))[..., 0]).sum(0)
             last, p = p, start + covariance @ (right - tells.sum(0) @ start)
             own = (c @ (about - curve @ p)[..., None])[..., 0]
-            if last is not None and not bool(_moves((p - last) * 100, error)):
+            if k and not bool(_moves((p - last) * 100, error)):
                 break
         c, tells = self.alone(costs.normal, self.spread(own, stray, False))
         return _Fit(p, own, known(tells), c)
