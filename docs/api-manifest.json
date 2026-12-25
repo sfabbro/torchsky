@@ -159,6 +159,7 @@
     "marginalize_association_logits"
   ],
   "torchsky.experimental": [
+    "defects",
     "exposure_fit",
     "learned",
     "psf",

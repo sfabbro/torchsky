@@ -1,0 +1,332 @@
+# Find Defects and Trails
+
+!!! warning "Experimental surface"
+    `torchsky.experimental.defects` is under test. Names, signatures and behaviour
+    may change or disappear without a deprecation period, and no stable
+    namespace re-exports it.
+
+Some light on an exposure did not come from the sky that a fit describes: cosmic rays,
+satellites and aircraft, bad columns, the bleed of a full well. `find_defects` finds it on
+a **single** exposure, on the CPU or a GPU, and says for every pixel what is wrong with it
+and how sure that is.
+
+It never changes the image. A pixel that is filled in pretends to be a measurement, and
+light that was subtracted by mistake is gone for good. What to do about a defect is left to
+the fit that uses the image, which has three choices:
+
+| Choice | How | When |
+|---|---|---|
+| Leave the pixel out | `found.ivar()` is zero there | The default: photometry, coadds, a [record](records.md) |
+| Let it count less | `found.ivar(soft=True)` | Robust fits, and cosmic rays at the limit of what can be told |
+| Keep it, and model the light | `found.mean()` and its error in `found.variance()`, or [`trail_light`](../reference/experimental-defects.md#torchsky.experimental.defects.trail_light) with gradients | A trail over a source of interest |
+
+Tools that take no mask, such as a detection filter, a neural network or a display, can ask
+for `found.restored(image)`: the image with the best guess in place of each hit and bad
+pixel, and a variance that says how good the guess is. No fit should use it, because the
+pixels around a hole would count twice.
+
+## How It Works
+
+What can be told by arithmetic is told by arithmetic, and learning is kept for the rest.
+
+1. **Sky and noise.** The level of the sky and its noise are measured on cells of 128
+   pixels for every amplifier, from the data alone. All that follows is in units of that
+   noise, so the unit of the image does not matter.
+2. **Wells, columns, rows, dead pixels.** Rules find them. A column is bad if it stands off
+   its neighbours over some 450 rows, or over 200 if it is sharper than the stars, as no
+   light can be. One that does so by a small part of the noise is not thrown away: its
+   offset is measured, and becomes part of `mean()`.
+3. **Cosmic rays.** A small network, taught by the cosmic rays of real dark frames, gives
+   each pixel its log odds. Each hit must also be sharper than the stars of the same
+   image. This is what keeps the cores of stars safe on a camera that the network never
+   saw. The width of the stars is the narrowest one on which the peaks of the image agree,
+   so it stays right where galaxies or hits outnumber them.
+4. **Trails.** Every value is cut to a few times the noise, so that no star outvotes a
+   faint line. A fast Radon transform sums these votes along all lines. The best lines are
+   fitted on the pixels: their centre, with the shake that the air gives them, their width
+   and their light along the way. A trail must carry light over at least half of the chord
+   that it cuts from the detector, evenly. A shorter one must be a bright streak of more
+   than 300 pixels that is even, or that stops at once. The spikes of stars, rows of stars,
+   galaxies, the edges of amplifiers and wide bands are told apart by that, and are kept
+   with their name in `found.lines`, without a flag. Three kinds of trails are looked for
+   first, because another rule would take their light. One that fills the wells looks like
+   many bleeds. A geostationary satellite stands still while the sky turns, so its trail
+   follows the rows of a camera with north up, and looks like an offset of these rows. The
+   trail of a satellite on a polar orbit may follow the columns, and looks like bad ones.
+5. **The camera.** On a mosaic, [`link_trails`](../reference/experimental-defects.md#torchsky.experimental.defects.link_trails)
+   puts all pieces of a trail on one line on the sky. Where that line crosses another
+   detector, the width and brightness of the trail are known, so a piece that is too
+   faint for a search is still found.
+
+The limits of the search rise with the level that random chords reach on the same image,
+so a structured sky does not fill with false trails.
+
+`restored` learns nothing either. The air blurs the sky, so nothing on the image is sharper
+than a star, and pixels next to each other share most of their light. How much follows from
+the width of the stars, and with the known noise that gives the best linear prediction of a
+hidden pixel and its error. Good stars of the same image are then predicted as if they were
+hidden, which shows how much their real shape adds to the error. Further than half the width
+of a star inside a hole nothing is known, and the variance is infinite there.
+
+## A First Exposure
+
+A simulated exposure with a satellite, a cosmic ray and a bad column.
+
+<!-- docs: run -->
+```python
+import torch
+
+from torchsky.experimental.defects import Detector, find_defects
+from torchsky.quality import QualityBit
+
+SIDE, SKY, GAIN = 384, 400.0, 1.5
+r = torch.Generator().manual_seed(1)
+y, x = torch.meshgrid(torch.arange(SIDE), torch.arange(SIDE), indexing="ij")
+noise = (SKY / GAIN) ** 0.5
+
+away = (0.5 * x - y + 90) / 1.25**0.5  # distance from a line
+trail = 2 * noise * torch.exp(-((away / 2.5) ** 2))
+electrons = torch.poisson((SKY + trail) * GAIN, generator=r)
+image = electrons / GAIN
+image[200:206, 60] += 900  # a cosmic ray
+image[:, 300] -= 3 * noise  # a bad column
+
+found = find_defects(image, Detector(gain=GAIN, saturation=60000))
+
+(line,) = found.trails
+assert abs(line.peak / 2 - 1) < 0.1  # in units of the noise of the sky
+assert (found.bits[:, 300] & QualityBit.BAD_PIXEL > 0).all()
+assert (found.bits[200:206, 60] & QualityBit.COSMIC_RAY > 0).all()
+
+weight = found.ivar()  # zero under the trail, the hit and the column
+assert ((weight == 0) == (found.bits > 0)).all()
+light = found.mean()  # what the trail adds, for a fit that keeps its pixels
+assert abs(float(light.sum() / trail.sum()) - 1) < 0.05
+```
+
+`found.bits` are [`QualityBit`](../reference/quality.md#torchsky.quality.QualityBit)
+values, so the rest of torchsky reads them as they are, for example
+[`build_weight_product`](../reference/quality.md#torchsky.quality.build_weight_product).
+
+## Recipes
+
+### Put an Exposure Into a Record
+
+A record counts the photon noise from its own sky, so it wants the variance without that
+of the sources.
+
+```python
+# fragment: `image`, `sky`, `header` and `response` are those of one detector
+from torchsky.experimental.defects import Detector, find_defects
+from torchsky.experimental.record import Exposure, gather
+
+found = find_defects(image, Detector(gain, saturation))
+exposure = Exposure(
+    image - sky - found.mean(),
+    found.variance(),
+    header,
+    response,
+    "r",
+    mask=found.ivar() > 0,
+    photon=1 / gain,
+)
+record = gather([exposure], target)
+```
+
+### Keep the Pixels Under a Trail
+
+Under a faint trail a source is still measured, with a little more noise. The variance
+knows how well the light of the trail is known.
+
+```python
+# fragment: continues the one above
+from torchsky.quality import DEFAULT_ZERO_WEIGHT_BITS, QualityBit
+
+usable = found.ivar(ignore=DEFAULT_ZERO_WEIGHT_BITS & ~QualityBit.STREAK) > 0
+```
+
+### Fit a Trail With the Sky
+
+`trail_light` draws the trail with a gradient in its place, its brightness along the way
+and its profile. Start from what was found, and let the fit that knows the sources
+improve it.
+
+```python
+# fragment: `model` is the light of your sources on the same pixels, with gradients
+import torch
+
+from torchsky.experimental.defects import trail_light
+
+line = found.trails[0]
+curve = torch.tensor(line.path.curve, requires_grad=True)
+along = line.light.along.clone().requires_grad_()
+noise = found.background.noise()
+trail = noise * trail_light(line, image.shape, curve=curve, along=along)
+misfit = (usable * (image - sky - model - trail) ** 2 / found.variance()).sum()
+misfit.backward()
+```
+
+### Fill the Holes for a Tool That Takes No Mask
+
+```python
+# fragment: `found` is what `find_defects` returned for `image`
+clean, variance = found.restored(image)
+measured = found.bits == 0  # keep this next to the image
+```
+
+The light of trails and faint columns is taken off, and hits and bad pixels get the best
+guess. Full wells keep their value. It needs the width of the stars, which
+`find_defects` measures if it finds enough of them; give it `fwhm` otherwise.
+
+### Mask a Line That Is Only Listed
+
+Lines that are not trails for sure are in `found.lines` with the reason, and have no flag. If
+yours is one, for example an aircraft far out of focus, flag what lies near it:
+
+```python
+# fragment: `found` is what `find_defects` returned for `image`
+from torchsky.quality import QualityBit
+
+for line in found.lines:
+    if line.kind == "band":
+        rows, columns, _, _ = line.path.pixels(image.shape, 1.5 * line.fwhm, image.device)
+        found.bits[rows, columns] |= int(QualityBit.STREAK)
+```
+
+### Follow Trails Across a Mosaic
+
+```python
+# fragment: lists with one entry per detector of an exposure
+from torchsky.experimental.defects import find_defects, link_trails
+
+found = [find_defects(i, d) for i, d in zip(images, detectors)]
+found = link_trails(images, found, headers)
+```
+
+The headers need an astrometric solution good to a few pixels. Those of raw or roughly
+calibrated images may be off by 15 to 60 pixels, and then pieces are missed. A trail with
+fewer than three pieces is dropped when it leads to the spike of a bright star on a
+neighbour.
+
+### Work Through Many Exposures
+
+Give each core its own process with one thread: trails and rules do not gain from more.
+Compile the network once. Every process then loads the same file.
+
+```python
+# fragment: `shape` is that of your detectors; needs a C++ compiler the first time
+import torch
+
+from torchsky.experimental.defects import DefectNetwork, find_defects
+
+torch.set_num_threads(1)
+network = DefectNetwork.load().compiled(shape, "defects-4612x2048.pt2")
+found = find_defects(image, detector, network=network)
+```
+
+On Linux, start these processes with `MALLOC_MMAP_MAX_=0` and
+`MALLOC_TRIM_THRESHOLD_=8589934592` in their environment. They then keep the memory of one
+image for the next one instead of giving it back, which saves about 15% of the time.
+
+On a GPU, leave the network out: `find_defects` puts it where the image is, in half
+precision.
+
+## Accuracy
+
+On public exposures of MegaCam at CFHT, with 40 detectors of 4612 × 2048 pixels each:
+
+| Question | Data | Answer |
+|---|---|---|
+| Are known trails found? | 61 pieces on 7 exposures, listed by two other searches and by eye | all 61 |
+| Are there false trails? | 248 detectors, one of each of as many exposures, drawn at random and first looked at with this code | 14 pieces of real trails, and none that is not there. One more line is stray light of a very bright star, masked like a trail |
+| What is missed? | The same 248 detectors, looked at by eye and on the detectors next to them | A faint trail along the rows. A bright streak that stops on the detector was missed too, until the rule for such streaks was added |
+| Is a trail followed to the next detector? | 129 known pieces on 13 exposures, each left out in turn | 125 found from the others |
+| Does that make up pieces? | 2 824 empty chords beside real trails | 8 taken |
+| Is the light of a trail right? | Trails of known light added to real detectors | Right to 1.3% in the median. 7% too high for the hardest case, 30 pixels wide at a fifth of the noise |
+| What does `mean()` leave of a trail? | 259 pieces of real trails | 0 ± 2.4% of those brighter than the noise of the sky, 2 ± 12% down to a third of it |
+| Are cosmic rays found? | 19 detectors of a field exposed five times: a hit is what the other four do not show | 97% of their pixels; 98% of what is flagged is a hit |
+| Are stars safe? | 343 000 pixels of stars on the same detectors | 1 flagged |
+| Are hidden pixels guessed well? | Real hits laid on good pixels of 60 detectors | A star with a hit on its core keeps its light to −0.1 ± 0.6%, and its photon noise is 0.5%; 98.5% of the guesses lie within three of their errors |
+
+Three other cameras, with the same network and the same limits. What other exposures of the
+same field show stands in for labels:
+
+| Camera | Hits | Sources that the other exposures show too |
+|---|---|---|
+| OmegaCAM, raw frames of a field exposed five times | 96% of the hits above 5 times the noise, and 94% of their pixels, are flagged; 98% of what is flagged is a hit | 2 of 559 000 pixels flagged, and none of three asteroids |
+| Hubble ACS | 96 to 98% of the pixels of hits above 6 times the noise are flagged | 13 of 524 flagged; on closer look, some five of these are real |
+| ZTF, a crowded field with stars 1.7 pixels wide | 25 of 35 peaks that only one exposure shows are flagged | none of 107 000 flagged |
+
+On ten more exposures of OmegaCAM, drawn at random and divided by the flat field, all 12
+pieces of two trails were found, none was missed, and no line was made up on a working
+detector.
+
+One exposure of MegaCam takes 25 to 51 seconds on four CPU cores, from the file to the linked
+trails. The median of 21 exposures is 31 seconds.
+
+## Pitfalls
+
+- **Do not subtract the sky first.** Its level is measured here, and the noise law needs
+  it. `found.background` is there to find defects, not to subtract a sky: light that is as
+  smooth as its cells is in it.
+- **Mask what is known to be bad.** Give `mask` for the pixels that calibration has
+  condemned. Those that hold a constant, such as zero, spoil the noise of their cell.
+- **Flat-field the image first**, above all in the blue. There a thinned detector has a
+  pattern like bricks, whose joints cross it in straight lines. On a raw frame some of them
+  pass for trails.
+- **`ivar(image)` takes the photon noise from noisy values**, which draws a fit to low
+  fluxes. Fits that add the photon noise of their own model want `ivar()`.
+- **A trail along a column** that drifts by less than its width is taken for bad columns,
+  so its pixels are left out and its light is not measured. One that runs through a bright
+  star along its spike is taken for the spike. One along a row is found if it is at most 12
+  pixels wide and brighter than half of the noise.
+- **Trails in a dense train** are all found, but where more than two of them lie within 50
+  pixels of each other, `mean()` leaves up to a sixth of their light. Two that cross at less
+  than two degrees are found as one, and a part of the fainter one stays without a flag.
+- **A flare that fills the wells** for a part of its way is masked as a whole, but `mean()`
+  is off by up to a third in its wings. Under a trail that fills them all along, it is good
+  to 3% outside the full wells.
+- **A trail far above full well** that runs within half a degree of the columns looks like
+  the bleed of a star. At five times full well or more, its full wells are flagged and its
+  wings are not.
+- **Short pieces need more light.** A streak that begins or ends on the detector is masked
+  if it is longer than 300 pixels, narrower than 12, bright and even. If its light changes
+  along the way, it must stop at full brightness, as the trail of a high satellite does when
+  the shutter closes, or be longer than any galaxy is for its width, as the flash of a
+  satellite that tumbles. The second does not count within five degrees of the rows and
+  columns, because the spikes of stars lie there. Any other line that is lit over less than
+  half of its chord is kept in `found.lines` as `"partial"`, `"peaked"` or `"fading"`, without
+  a flag, because a galaxy or an asteroid may look like it. It becomes a trail if
+  `link_trails` finds that it belongs to one on another detector.
+- **Stray light of a very bright star** near the border of the field can cross the whole
+  camera in lines along the rows, or in long arcs. A narrow and even line is masked like a
+  trail. What is wide, uneven or bent is not flagged.
+- **What is far out of focus is listed only.** An aircraft or a meteor close to the
+  telescope makes a band. One wider than 66 pixels is kept as a `"band"`, because the sky
+  itself has such ridges.
+- **Crowded fields hide faint trails.** The limits rise there with the level of random
+  chords. On one detector in 25 of the archive that was tried, a narrow trail as bright as
+  the noise of the sky was found two times out of three, and one of a third of the noise
+  hardly ever.
+- **If the telescope moved** while the shutter was open, every star leaves a trail, and each
+  of them is masked.
+- **The light of a faint trail** is uncertain by more than `variance()` says, two to three
+  times for its sum, because the level of the sky under it is not in there.
+- **Crosstalk is not looked for.** Where the full wells of a star leave a copy on another
+  detector, the copy has no flag, or only its middle columns have one.
+- **Offsets of rows are measured, not flagged.** Where an amplifier hums, `found.rows` has
+  them and `found.mean(rows=True)` adds them. A row that stands off alone is flagged.
+- **Few stars.** Where there are too few to tell their width, `found.fwhm` is `None`.
+  Sources are then protected as if the stars were two pixels wide, and `restored` refuses.
+  Give `fwhm` if you know it, for example from the other detectors of the exposure.
+- **The network knows one camera.** It learned from the dark frames of MegaCam at CFHT.
+  Exposures of the same field show how it does on three others, but hits below 5 or 6 times
+  the noise were not counted there. A camera with much thicker detectors, or pixels that see
+  the hits as wide as the stars, needs dark frames of its own.
+
+## See Also
+
+- [Records](records.md): what the masks and variances are for.
+- [Measure a PSF](measure-psf.md): the stars, once the hits are out of the way.
+- Reference: [`torchsky.experimental.defects`](../reference/experimental-defects.md) and
+  [`torchsky.quality`](../reference/quality.md).
