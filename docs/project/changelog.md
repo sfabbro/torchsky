@@ -25,12 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wrong, and `open_exposures` states what real exposures show, from 0.5% for WISE to 4% for
   JWST filters without a blur table of their own. `Record.measure`, `Record.detect`,
   `Record.change`, `calibrate` and `whiten` count it, by a law that has no scale of its own.
-  Errors then also hold for sources above 30 times the noise, and what a wrong blur moves
-  beside a bright source is no longer found as a change. Guide:
+  Errors then also hold for sources above 30 times the noise, and far less of what a wrong
+  blur moves beside a bright source is found as a change. Guide:
   [State the Error of a Blur](../models/records.md#state-the-error-of-a-blur).
 - `Exposure(doubt=...)` (experimental) marks values that a cosmic ray may have hit.
-  `calibrate` with `reject` takes back those that the sky explains. `open_exposures` marks
-  them from the flags of Hubble and Euclid, which also cover the middles of bright stars.
+  `calibrate` with `reject` takes back those that the sky or the other exposures explain.
+  `open_exposures` marks them from the flags of Hubble and Euclid, which also cover the
+  middles of bright stars.
 - `Record.motion` (experimental): how far a source lies from where a sky has it on one date,
   and how much brighter it is, with the errors of both and what they share. Sources that lie
   close together are solved for together. `calibrate(motion_error=...)` lets single stars
@@ -56,9 +57,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no training has read, the stated variance is within a factor of two in 71% of all cases
   where it was in 68%, and for Euclid in 73% where it was in 56%. The sky itself is better
   above 200 times the noise, where JWST's squared error is 19 to 30% smaller.
-- `calibrate` (experimental) takes the exact slopes of the sky that it reads. It settles in
-  four steps where it took six. An exposure on a sky of 2,000 by 2,000 cells took 7.6 seconds
-  on four cores and takes 4.1, and on 250 by 250 cells it takes a quarter less.
+- `calibrate` (experimental) reads the sky once or twice for each exposure, where it took six
+  times. It reads the exact slopes and second slopes with it, and settles on the parabola
+  that they give around every value. An exposure on a sky of 2,000 by 2,000 cells took 6.3
+  seconds on four cores and takes 1.7, and on 250 by 250 cells it takes 0.05 instead of 0.08.
+
+- `calibrate` with `reject` (experimental) asks the other exposures of the call whether a
+  value is wrong, not the sky alone. It finds a cosmic ray that the sky has followed, and
+  keeps a source that the sky does not know, such as a supernova: the others show that one
+  too. The exposures of a call must see the same sky, so use one call for each date. In 35
+  exposures of Euclid, on two dates between which a quasar grew fainter, it leaves out 192
+  values. The sky of both dates alone left out 264, and 48 of these were the quasar's.
 
 ### Fixed
 

@@ -248,12 +248,16 @@ so all of them look a little too bright beside it. `calibrate` therefore keeps t
 of a band at one. If the sky was made without these exposures and has the right brightness,
 such as one of an older visit, say `reference=True`.
 
-With `reject=5` a value further than five standard deviations from the corrected sky is left
-out, such as one that a cosmic ray hit. An exposure can also carry values in doubt, in
-`Exposure.doubt`, where an archive only suspects a cosmic ray. A cosmic ray adds light, and
-to values side by side. So those that touch come back together, unless one of them is five
-standard deviations brighter than the sky. What stays in doubt is judged again when you call
-`calibrate` with a better sky.
+With `reject=5` a value is left out if it lies further than five standard deviations from
+what the sky and the other exposures of the call say about it. This finds what a cosmic ray
+hit. A source that the sky does not know yet stays, because the other exposures show it too,
+each through its own blur. So the exposures of one call must see the same sky. Use [one call
+for each date](#find-what-changed) if a source may be there on one of them only.
+
+An exposure can also carry values in doubt, in `Exposure.doubt`, where an archive only
+suspects a cosmic ray. A cosmic ray adds light, and to values side by side. So those that
+touch come back together, unless one of them is five standard deviations too bright. What
+stays in doubt is judged again when you call `calibrate` with a better sky.
 
 Stars move. A bright one that moved between two dates would take the pointing of its
 exposures with it, and everything else there would seem to have moved the other way. Say
@@ -366,6 +370,19 @@ twelve JWST exposures of four dates that come from four detectors at four roll a
 follows the source as it fades over ten weeks.
 
 ![The place before and after, what is new, and the flux of the new source on three dates](../assets/gallery/examples/jwst_supernova.png)
+
+**Look for cosmic rays with one call for each date.** The exposures of its own date confirm a
+supernova. Those of the other date do not show it, and would take it for a cosmic ray.
+
+```python
+# fragment: `before`, `after` and `sky` as above
+from torchsky.experimental.record import calibrate
+
+as_it_is = {"pointing_error": 0, "gain_error": 0, "background_error": 0}
+before, after = (
+    calibrate(date, sky, reject=5, **as_it_is)[0] for date in (before, after)
+)
+```
 
 For the fluxes of known sources on both dates, measure each date about this sky. The
 shape of a galaxy then does not matter, because the flux is what a date shows beyond it.

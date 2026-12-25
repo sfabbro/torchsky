@@ -145,18 +145,22 @@ def test_adding_is_the_transpose_of_reading():
 
 
 def test_slopes_are_those_of_the_splines_that_are_read():
-    """For one of two maps, at more positions than are read at a time."""
+    """The first and second ones, for one of two maps, at more positions than are read at
+    a time."""
     r = torch.Generator().manual_seed(0)
     knots = rec._knots(blurred(gauss(2.2, 2.2)[None], *sources(20, low=3.0)).mean[0])
     knots = torch.cat((knots, knots.flip(1))).double()
     at = torch.rand(2, rec._AT_ONCE + 999, generator=r, dtype=torch.float64) * 200 + 50
     x, y = (t.requires_grad_() for t in at)
-    value, *slopes = rec._read_slopes(knots, 1, x, y)
+    value, *slopes = rec._read_slopes(knots, 1, x, y, 2)
     torch.testing.assert_close(value, rec._sample(knots, x, y))
-    for slope, want in zip(
-        slopes, torch.autograd.grad(value[0].sum(), (x, y)), strict=True
-    ):
+    along, across = torch.autograd.grad(value[0].sum(), (x, y), create_graph=True)
+    both = torch.autograd.grad(along.sum(), (x, y), retain_graph=True)
+    wanted = along, across, *both, torch.autograd.grad(across.sum(), y)[0]
+    for slope, want in zip(slopes, wanted, strict=True):
         torch.testing.assert_close(slope[0], want)
+    first = rec._read_slopes(knots, 1, x, y)
+    assert all(map(torch.equal, first, (value, *slopes[:2])))
 
 
 def test_reading_and_sharing_keep_smooth_functions():
@@ -1919,6 +1923,182 @@ def test_a_star_that_the_sky_shows_too_bright_was_not_hit():
         assert int(table["rejected"]) == 0
 
 
+def test_groups_are_those_of_a_flood_fill():
+    r = torch.Generator().manual_seed(1)
+    for shape, share in (((23, 31), 0.1), ((30, 30), 0.4), ((40, 1), 0.6), ((9, 9), 0)):
+        among = torch.rand(shape, generator=r) < share
+        values, groups = torch.randn(shape, generator=r), rec._Groups(among)
+        wanted, left = (
+            torch.full(shape, -math.inf),
+            set(map(tuple, among.nonzero().tolist())),
+        )
+        while left:
+            edge = {left.pop()}
+            group = set(edge)
+            while edge:
+                near = {
+                    (a + i, b + j)
+                    for a, b in edge
+                    for i in (-1, 0, 1)
+                    for j in (-1, 0, 1)
+                }
+                edge = near & left
+                left -= edge
+                group |= edge
+            for at in group:
+                wanted[at] = max(values[of] for of in group)
+        assert torch.equal(groups.highest(values), wanted)
+        assert torch.equal(groups.joined(values > 1), wanted > 1)
+
+
+def lopsided(dx: float, dy: float, wider: float = 1.0) -> torch.Tensor:
+    """A blur with light on one side."""
+    o = torch.arange(-17, 18).double() / wider
+    y, x = torch.meshgrid(o, o, indexing="ij")
+    side = torch.exp(-((x - dx) ** 2 + (y - dy) ** 2) / 9)
+    g = torch.exp(-(x**2 + y**2) / 7) + 0.35 * side
+    return (g / g.sum()).float()
+
+
+KNOWN = dict(pointing_error=0.0, gain_error=0.0, background_error=0.0)
+
+
+@pytest.fixture(scope="module")
+def new_star():
+    """A sky, exposures of a date with one more star, thousands of times brighter than the
+    noise, and the light in them.
+
+    Every other exposure has the light of its blur on the other side, and all blurs are a
+    hundredth wider than they say. Two exposures hold the values around the star in
+    doubt."""
+    told, true = (
+        torch.stack([lopsided(4, 1, w), lopsided(-3, 3, w)]) for w in (1.0, 1.01)
+    )
+    x, y, f = sources(80, seed=6)
+    far = torch.hypot(x - 160, y - 150) > 14
+    star = (160.3, 150.6, 2e4)
+    all_of_them = [
+        torch.cat([v[far], torch.tensor([of])]) for v, of in zip((x, y, f), star)
+    ]
+    there = blurred(told, x[far], y[far], f[far])
+    now = replace(blurred(true, *all_of_them), kernel=None)
+    r, exposures, lights = torch.Generator().manual_seed(3), [], []
+    for i, e in enumerate(observe(blurred(ROUND, x, y, f), ROUND, n=6)):
+        blur, photon = Response(told, torch.eye(2)[i % 2], error=0.01), 0.002
+        light = predict(now, replace(e, response=blur)).nan_to_num()
+        noise = (e.variance + photon * light.clamp(min=0)).sqrt()
+        data = light + noise * torch.randn(light.shape, generator=r)
+        side = (light - 0.3 * light.max()).abs()
+        e.mask.view(-1)[[int(light.argmax()), int(side.argmin())]] = True
+        lights.append(light)
+        doubt = (light > 1) & (i in (1, 4))
+        exposures.append(
+            replace(e, data=data, response=blur, photon=photon, doubt=doubt)
+        )
+    assert float(lights[0].max() / exposures[0].variance.max().sqrt()) > 5e3
+    return there, exposures, lights
+
+
+def test_a_source_of_one_date_is_no_cosmic_ray(new_star):
+    """The other exposures of the date show it too, each through its own blur."""
+    there, exposures, lights = new_star
+    out, table = calibrate(exposures, there, reject=5.0, **KNOWN)
+    assert int(table["rejected"].sum()) == 0
+    for e, light in zip(out, lights, strict=True):
+        assert not bool((e.doubt & e.mask & (light > 0)).any())
+    # one alone has nobody to ask
+    _, table = calibrate(exposures[:1], there, reject=5.0, **KNOWN)
+    assert int(table["rejected"]) > 30
+
+
+@pytest.mark.parametrize("witnesses", [rec._WITNESSES, 2 * rec._WITNESSES])
+def test_cosmic_rays_are_found_on_a_new_source_and_beside_it(
+    new_star, witnesses, monkeypatch
+):
+    monkeypatch.setattr(rec, "_WITNESSES", witnesses)
+    there, exposures, lights = new_star
+    r, peak = torch.Generator().manual_seed(5), float(lights[0].max())
+    hits, masks = [torch.zeros_like(v) for v in lights], [e.mask + 0 for e in exposures]
+    for e, hit, light in zip(exposures, hits, lights, strict=True):
+        free = torch.nonzero((e.keep & (light > 0) & (light < 0.01)).view(-1))[:, 0]
+        free = free[torch.randperm(len(free), generator=r)[:9]]
+        hit.view(-1)[free] = 10 * e.variance.view(-1)[free].sqrt()
+    # on the middle of the star and on its side, and dead pixels there, which look like the
+    # sky without the star
+    at = [(v - share * v.max()).abs().argmin() for v in lights for share in (1.0, 0.3)]
+    hits[0].view(-1)[at[0]] = hits[2].view(-1)[at[5]] = 0.1 * peak
+    for i, one in ((3, at[6]), (5, at[11])):
+        hits[i].view(-1)[one] = -exposures[i].data.view(-1)[one]
+    # two at one place of the sky
+    at = torch.tensor([[90.0], [61.0]], dtype=torch.float64)
+    at = WCS(exposures[0].wcs).pixel_to_world(*at)
+    for i, bright in ((2, 3.0), (5, 2.0)):
+        u, v = (int(t.round()) for t in WCS(exposures[i].wcs).world_to_pixel(*at))
+        hits[i][v, u], masks[i][v, u] = bright, True
+    struck = [
+        replace(e, data=e.data + hit, mask=mask > 0)
+        for e, hit, mask in zip(exposures, hits, masks, strict=True)
+    ]
+    out, table = calibrate(struck, there, reject=5.0, **KNOWN)
+    for a, e, hit in zip(out, struck, hits, strict=True):
+        assert torch.equal(e.keep & ~a.keep, hit != 0)
+    assert table["rejected"].tolist() == [int((hit != 0).sum()) for hit in hits]
+
+
+def test_a_cosmic_ray_keeps_what_touches_it_in_doubt(new_star):
+    there, exposures, lights = new_star
+    side = (lights[1] - 0.3 * lights[1].max()).abs()
+    hit = side == side.min()
+    data = exposures[1].data + 0.1 * lights[1].max() * hit
+    struck = [replace(e, data=data) if e is exposures[1] else e for e in exposures]
+    out, table = calibrate(struck, there, reject=5.0, **KNOWN)
+    left = rec._Groups(exposures[1].doubt).joined(hit)
+    assert 20 < int(left.sum()) < int(exposures[1].doubt.sum())
+    assert torch.equal(out[1].doubt, left) and int(table["rejected"].sum()) == 0
+    assert not bool((out[4].doubt & out[4].mask & (lights[4] > 0)).any())
+
+
+def test_a_cosmic_ray_that_the_sky_follows_is_found():
+    """A sky of few exposures shows a part of it, and states a large error just there."""
+    truth = blurred(ROUND, *sources(80, seed=6))
+    exposures = observe(truth, ROUND, n=5)
+    data, at = exposures[0].data.clone(), (90, 61)
+    data[at] += 10.0
+    struck = [replace(exposures[0], data=data, mask=None), *exposures[1:]]
+    u, v = (torch.tensor([t]).double() for t in at[::-1])
+    x, y = GRID.wcs.world_to_pixel(*WCS(exposures[0].wcs).pixel_to_world(u, v))
+    ghost = blurred(ROUND, x, y, torch.tensor([2.0 / float(ROUND.max())]))
+    sky = replace(
+        truth,
+        mean=truth.mean + ghost.mean,
+        variance=(1.5 * ghost.mean[:, 0]) ** 2 + 1e-6,
+    )
+    pull = (struck[0].data - predict(sky, struck[0]))[at] / 3.0
+    assert 2 < float(pull) < 5
+    out, table = calibrate(struck, sky, reject=6.0, **KNOWN)
+    assert table["rejected"].tolist() == [1, 0, 0, 0, 0] and not out[0].keep[at]
+
+
+def test_exposures_of_another_band_are_not_asked():
+    """The star is new in both. One band has four exposures, and the other has one."""
+    x, y, f = sources(80, seed=6)
+    now = blurred(ROUND, x, y, f)
+    there = blurred(ROUND, *(v[f < f.max()] for v in (x, y, f)))
+    exposures = observe(now, ROUND, n=5)
+    mean, kernel = (m.expand(2, -1, -1, -1) for m in (there.mean, there.kernel))
+    two = replace(there, bands=(BAND, "F444W"), mean=mean, kernel=kernel)
+    mixed = [*exposures[:4], replace(exposures[4], band="F444W")]
+    out, _ = calibrate(mixed, two, reject=5.0, **KNOWN)
+    apart = [
+        *calibrate(mixed[:4], two, reject=5.0, **KNOWN)[0],
+        *calibrate(mixed[4:], two, reject=5.0, **KNOWN)[0],
+    ]
+    for a, b in zip(out, apart, strict=True):
+        assert torch.equal(a.keep, b.keep)
+    lost = [int((e.keep & ~a.keep).sum()) for e, a in zip(mixed, out, strict=True)]
+    assert max(lost[:4]) == 0 and lost[4] > 10
+
+
 def test_a_blur_that_says_how_wrong_it_is_keeps_the_middle_of_a_star():
     """On a bright star a blur 1% too wide is wrong by hundreds of times the noise."""
     x, y, f = (torch.tensor([v]) for v in (160.3, 150.6, 2e4))
@@ -1970,16 +2150,18 @@ def test_a_bright_star_that_moved_does_not_take_the_pointing_with_it(step):
     there, now = with_a_star(ROUND, 5e4, *places)
     exposures = observe(now, ROUND, n=4)
     taken, held = (
-        calibrate(exposures, there, motion_error=error, reject=5.0)[1]
-        for error in (0.0, 0.01)
+        calibrate(exposures, there, motion_error=error)[1] for error in (0.0, 0.01)
     )
     for k, went in zip(("dx_arcsec", "dy_arcsec"), step, strict=True):
         assert float(taken[k].abs().min()) > 0.5 * abs(went) * PITCH
         assert float(held[k].abs().max()) < 0.02 * PITCH
         assert float((held[k] / held[f"{k}_error"]).abs().max()) < 4
-    # nor do its values pass for cosmic rays
-    assert int(taken["rejected"].min()) > 5
-    assert int(held["rejected"].max()) == 0
+    # nor do its values pass for cosmic rays, though no other exposure speaks for them
+    taken, held = (
+        calibrate(exposures[:1], there, motion_error=error, reject=5.0)[1]
+        for error in (0.0, 0.01)
+    )
+    assert int(taken["rejected"]) > 5 and int(held["rejected"]) == 0
 
 
 def test_the_shifts_settle_beside_a_very_bright_star_in_a_sharp_blur():

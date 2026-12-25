@@ -82,7 +82,7 @@ def main() -> None:
     exposures = open_exposures(files, blurs, target=target, device=args.device)
     sky = infer(gather(exposures, target), Learned())
     exposures, moved = calibrate(
-        exposures, sky, reach_arcsec=0.15, pointing_error=0.1, gain_error=0.03, reject=8
+        exposures, sky, reach_arcsec=0.15, pointing_error=0.1, gain_error=0.03
     )
     sky = infer(gather(exposures, target, sky=sky), Learned())
     shift = 1e3 * torch.hypot(moved["dx_arcsec"], moved["dy_arcsec"])

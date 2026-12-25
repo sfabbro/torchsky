@@ -326,10 +326,10 @@ Script: [`examples/jwst_supernova.py`](https://github.com/astroai/torchsky/blob/
 
 ```text
 12 exposures on 161 x 161 cells of 0.02 arcsec: moved by 11 to 26 mas
-one change on every date, at 24, 21, 17 times the noise,
+one change on every date, at 25, 21, 17 times the noise,
 at RA 53.144990, Dec -27.778277:
   2023-10 (MJD 60220.0):   2.4 +- 0.8 nJy (all that was there before)
-  2025-10 (MJD 60965.8):  30.1 +- 1.3 nJy
+  2025-10 (MJD 60965.8):  30.4 +- 1.2 nJy
   2025-11 (MJD 60997.4):  24.4 +- 1.2 nJy
   2025-12 (MJD 61040.5):  20.5 +- 1.2 nJy
 ```
