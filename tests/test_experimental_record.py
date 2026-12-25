@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 
 import pytest
 import torch
@@ -141,6 +142,21 @@ def test_adding_is_the_transpose_of_reading():
             (v * rec._read(image, taps)[0]).sum(),
         )
         assert float(left) == pytest.approx(float(right), abs=1e-3)
+
+
+def test_slopes_are_those_of_the_splines_that_are_read():
+    """For one of two maps, at more positions than are read at a time."""
+    r = torch.Generator().manual_seed(0)
+    knots = rec._knots(blurred(gauss(2.2, 2.2)[None], *sources(20, low=3.0)).mean[0])
+    knots = torch.cat((knots, knots.flip(1))).double()
+    at = torch.rand(2, rec._AT_ONCE + 999, generator=r, dtype=torch.float64) * 200 + 50
+    x, y = (t.requires_grad_() for t in at)
+    value, *slopes = rec._read_slopes(knots, 1, x, y)
+    torch.testing.assert_close(value, rec._sample(knots, x, y))
+    for slope, want in zip(
+        slopes, torch.autograd.grad(value[0].sum(), (x, y)), strict=True
+    ):
+        torch.testing.assert_close(slope[0], want)
 
 
 def test_reading_and_sharing_keep_smooth_functions():
@@ -1498,13 +1514,65 @@ def test_calibrate_finds_the_shift_gain_and_background():
     x, y, f = sources(80, seed=6)
     truth = blurred(ROUND, x, y, f)
     exposures = observe(truth, ROUND, n=3, noise=0.02)
-    fixed, table = calibrate(bend(exposures, CRVAL2=0.004 / 3600), truth)
+    bent = bend(exposures, CRVAL2=0.004 / 3600)
+    fixed, table = calibrate(bent, truth, reference=True)
     assert torch.allclose(table["gain"], torch.full((3,), 1.03).double(), atol=5e-4)
     level = torch.full((3,), 0.05).double()
     assert torch.allclose(table["background"], level, atol=1e-3)
     assert table["dx_arcsec"].shape == (3,) and int(table["rejected"].sum()) == 0
     for a, b in zip(fixed, exposures, strict=True):
         assert away(a.wcs, b.wcs) < 3e-5  # the header was wrong by 4e-3
+
+
+def test_exposures_on_their_own_sky_keep_their_mean_gain():
+    """A sky that follows some of their noise is a little too faint for all of them."""
+    x, y, f = sources(300, seed=6, low=0.5, dex=1.0)
+    truth = blurred(ROUND, x, y, f)
+    gains = torch.tensor([1.03, 0.98, 1.01, 0.98]).double()
+    exposures = [
+        replace(e, data=e.data * float(g))
+        for e, g in zip(observe(truth, ROUND, n=4, noise=0.2), gains, strict=True)
+    ]
+    dark = replace(truth, mean=0 * truth.mean, variance=0 * truth.mean[:, 0] + 0.02)
+    kept = dict(pointing_error=0.0, background_error=0.0)
+
+    def rounds(count, **more):
+        mine = exposures
+        for _ in range(count):
+            sky = infer(gather(mine, GRID), Around(dark))
+            mine, table = calibrate(mine, sky, **kept, **more)
+        return mine, table
+
+    _, plain = rounds(1, reference=True)
+    mine, own = rounds(1)
+    assert float((plain["gain"] - gains).min()) > 5 * float(plain["gain_error"][0])
+    assert float(own["gain"].mean()) == pytest.approx(1, abs=1e-12)
+    assert float(((own["gain"] - gains) / own["gain_error"]).abs().max()) < 3
+    ratio = plain["gain"] / plain["gain"][0]
+    assert torch.allclose(own["gain"] / own["gain"][0], ratio, atol=1e-9)
+    for e, was, g in zip(mine, exposures, own["gain"].tolist(), strict=True):
+        assert torch.allclose(e.data[e.keep], was.data[e.keep] / g, atol=1e-6)
+        assert torch.allclose(e.variance, was.variance / g**2, rtol=1e-5)
+    # round after round
+    level = [
+        float(sum(e.data[e.keep].sum() for e in rounds(3, reference=r)[0]))
+        for r in (False, True)
+    ]
+    before = float(sum(e.data[e.keep].sum() for e in exposures))
+    assert level[0] == pytest.approx(before, rel=2e-3) and level[1] < 0.95 * before
+
+
+def test_what_gains_have_in_common_goes_by_what_each_one_tells():
+    gain = torch.tensor([0.5, 2.0, 1.1, 1.0]).double()
+    bands, unknown = ["a", "a", "b", "b"], torch.zeros(4).double()
+    left = rec._relative(bands, gain, unknown, math.inf)
+    assert torch.allclose(left, torch.tensor([0.4, 1.6, 22 / 21, 20 / 21]).double())
+    # the second exposure of b tells nothing of its gain, so all of the factor is the first's
+    error = torch.tensor([0.0, 0.0, 0.0, 0.1]).double()
+    left = rec._relative(bands, gain, error, 0.1)
+    assert torch.allclose(left, torch.tensor([0.4, 1.6, 1.0, 1.0]).double())
+    nothing = torch.full((4,), 0.1).double()
+    assert torch.equal(rec._relative(bands, gain, nothing, 0.1), gain)
 
 
 def test_calibrate_finds_a_shift_of_many_pixels():
@@ -1556,12 +1624,12 @@ def test_calibrate_keeps_what_is_known():
     x, y, f = sources(80, seed=6)
     truth = blurred(ROUND, x, y, f)
     bent = bend(observe(truth, ROUND, n=1), gain=1.03, level=0.0, CRVAL2=0.004 / 3600)
-    _, free = calibrate(bent, truth)
+    _, free = calibrate(bent, truth, reference=True)
     fixed, table = calibrate(bent, truth, gain_error=0.0, background_error=0.0)
     assert float(table["gain"]) == 1.0 and float(table["background"]) == 0.0
     assert float(table["gain_error"]) == 0.0
     assert torch.equal(fixed[0].data[fixed[0].keep], bent[0].data[bent[0].keep])
-    _, tied = calibrate(bent, truth, gain_error=1e-4)
+    _, tied = calibrate(bent, truth, gain_error=1e-4, reference=True)
     assert abs(float(tied["gain"]) - 1) < 0.5 * abs(float(free["gain"]) - 1)
 
 
@@ -1576,7 +1644,7 @@ def test_calibrate_keeps_the_pointing_or_knows_it():
 
     place = Opaque()
     bent = replace(e, data=1.03 * e.data + 0.05, wcs=place)
-    (fixed,), table = calibrate([bent], truth, pointing_error=0.0)
+    (fixed,), table = calibrate([bent], truth, pointing_error=0.0, reference=True)
     assert fixed.wcs is place
     assert float(table["dx_arcsec"]) == float(table["dy_arcsec_error"]) == 0.0
     assert float(table["gain"]) == pytest.approx(1.03, abs=5e-4)
@@ -1730,14 +1798,52 @@ def test_the_error_of_a_blur_counts_in_a_motion():
     ra, dec = GRID.wcs.pixel_to_world(x.double(), y.double())
     exposures = observe(sky, ROUND, n=6)
     exact, wrong = (
-        gather(stating(exposures, e), GRID, sky=sky).motion(BAND, ra, dec, sky).error[0]
+        gather(stating(exposures, e), GRID, sky=sky)
+        .motion(BAND, ra, dec, sky, background=False)
+        .error[0]
         for e in (0.0, 0.01)
     )
-    # a hundredth of the light, one Gaussian width times the root of two to the side
+    # A hundredth of the light, one Gaussian width times the root of two to the side. The
+    # light that is lost beside the star adds a little.
     side = 0.01 * math.sqrt(2) * 4.5 / math.sqrt(8 * math.log(2)) * PITCH
     assert float(exact[0]) < 0.1 * side
-    assert float(wrong[0]) == pytest.approx(side, rel=0.05)
+    assert float(wrong[0]) == pytest.approx(side, rel=0.15)
     assert float(wrong[2]) == pytest.approx(0.01, rel=0.05)
+
+
+def test_the_error_of_a_blur_holds_where_the_middle_of_a_star_is_missing():
+    """Light is lost at random about every star, as the law of a wrong blur has it."""
+    blur, share = partial(torch.nn.functional.conv2d, padding="same"), 0.02
+    then, _, ra, dec, _ = moving(0.0, GRID)
+    x, y = GRID.wcs.world_to_pixel(ra, dec)
+    at = y.round().long(), x.round().long()
+    alone = blurred(ROUND, x, y, torch.ones(25))
+    # what a filter loses that is centred on a cell comes from all the cells around
+    power = share**2 * rec._misplaced(then.mean[:, 0], ROUND)
+    alike = torch.nn.functional.conv2d(ROUND[None], ROUND[None], padding=16)
+    gathered = blur(power[None], (alike / alike.max()) ** 2)[0]
+    power = power * (power / gathered)[0][at].median()
+    light, errors = {True: [], False: []}, {True: [], False: []}
+    for seed in range(4):
+        r = torch.Generator().manual_seed(seed)
+        lost = blur(power.sqrt() * torch.randn(1, 1, N, N, generator=r), ROUND[None])
+        seen = replace(then, mean=then.mean + lost)
+        exposures = stating(observe(seen, ROUND, n=4, noise=1e-3, seed=seed), share)
+        for whole in (True, False):
+            if not whole:
+                shown = [predict(alone, e).nan_to_num() for e in exposures]
+                exposures = [
+                    replace(e, mask=e.mask & (v < 0.35 * v.max()))
+                    for e, v in zip(exposures, shown, strict=True)
+                ]
+            found = gather(exposures, GRID, sky=then).motion(BAND, ra, dec, then)
+            light[whole].append(found.brighter)
+            errors[whole].append(found.error[:, 2])
+    for whole in (True, False):
+        light[whole], errors[whole] = map(torch.cat, (light[whole], errors[whole]))
+        pulls = light[whole] / errors[whole]
+        assert float(pulls.square().mean().sqrt()) == pytest.approx(1, abs=0.25)
+    assert float(errors[False].median()) > 1.3 * float(errors[True].median())
 
 
 def test_values_in_doubt_come_back_unless_a_cosmic_ray_hit_them():
@@ -1846,27 +1952,67 @@ def test_single_values_beside_a_star_do_not_pull_the_pointing():
     assert float(torch.hypot(table["dx_arcsec"], table["dy_arcsec"]).max()) < 7e-4
 
 
-def test_a_bright_star_that_moved_does_not_take_the_pointing_with_it():
-    """The star has as much light as all others together, half a cell from its place."""
+def with_a_star(kernel, flux, *places):
+    """Skies of the same sources with one more star, at each of some places in turn."""
     x, y, f = sources(80, seed=6)
-    f = torch.cat([f, f.sum()[None]])
-    there, now = (
-        blurred(ROUND, torch.cat([x, u]), torch.cat([y, v]), f)
-        for u, v in torch.tensor([[160.3, 150.6], [160.7, 150.3]])[..., None]
-    )
+    far = torch.hypot(x - 160, y - 150) > 20  # none of them shares a patch with it
+    x, y, f = x[far], y[far], torch.cat([f[far], torch.tensor([flux])])
+    return [
+        blurred(kernel, torch.cat([x, u]), torch.cat([y, v]), f)
+        for u, v in torch.tensor(places)[..., None]
+    ]
+
+
+@pytest.mark.parametrize("step", [(0.4, -0.3), (1.6, -1.2)])
+def test_a_bright_star_that_moved_does_not_take_the_pointing_with_it(step):
+    """It has more light than all others together. The further it went, the less it pulls."""
+    places = (160.3, 150.6), (160.3 + step[0], 150.6 + step[1])
+    there, now = with_a_star(ROUND, 5e4, *places)
     exposures = observe(now, ROUND, n=4)
     taken, held = (
         calibrate(exposures, there, motion_error=error, reject=5.0)[1]
-        for error in (0.0, 0.02)
+        for error in (0.0, 0.01)
     )
-    keys = "dx_arcsec", "dy_arcsec"
-    assert min(float(taken[k].abs().min()) for k in keys) > 0.25 * PITCH
-    for k in keys:
-        assert float(held[k].abs().max()) < 0.05 * PITCH
+    for k, went in zip(("dx_arcsec", "dy_arcsec"), step, strict=True):
+        assert float(taken[k].abs().min()) > 0.5 * abs(went) * PITCH
+        assert float(held[k].abs().max()) < 0.02 * PITCH
         assert float((held[k] / held[f"{k}_error"]).abs().max()) < 4
     # nor do its values pass for cosmic rays
     assert int(taken["rejected"].min()) > 5
     assert int(held["rejected"].max()) == 0
+
+
+def test_the_shifts_settle_beside_a_very_bright_star_in_a_sharp_blur():
+    """Splines through the slopes of such an image ring around it, far above the light of
+    its neighbours. Their patches of the sky then moved to and fro without end."""
+    sharp = gauss(2.6, 2.6)[None]
+    there, now = with_a_star(sharp, 3e4, (160.3, 150.6), (160.5, 150.5))
+    _, table = calibrate(observe(now, sharp, n=2), there, motion_error=0.01)
+    for k in ("dx_arcsec", "dy_arcsec"):
+        assert float((table[k] / table[f"{k}_error"]).abs().max()) < 4
+
+
+def test_the_shifts_settle_where_stars_lie_at_the_border_of_the_sky():
+    """The brightest value of one lies on the sky or just beyond it, by the shift that is
+    found without it or with it. The fit went to and fro between the two."""
+    sharp, k = gauss(2.6, 2.6)[None], torch.arange(13)
+    x, y, f = sources(80, seed=6)
+    far = x > 130
+    there, now = (
+        blurred(
+            sharp,
+            torch.cat([x[far], 102 + 0.07 * k + moved]),
+            torch.cat([y[far], 15.0 + 21 * k + moved]),
+            torch.cat([f[far], torch.full((13,), 10.0)]),
+        )
+        for moved in (0, 0.2)
+    )
+    header = there.target.header
+    header = header | {"CRPIX1": header["CRPIX1"] - 100, "NAXIS1": N - 100}
+    there = replace(there, target=Target(header), mean=there.mean[..., 100:])
+    _, table = calibrate(observe(now, sharp, n=2), there, motion_error=0.01)
+    for name in ("dx_arcsec", "dy_arcsec"):
+        assert float((table[name] / table[f"{name}_error"]).abs().max()) < 4
 
 
 def test_calibrate_moves_a_distorted_wcs_and_any_other_pointing():

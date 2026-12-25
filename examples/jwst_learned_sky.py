@@ -71,7 +71,7 @@ def leftover(skies: dict[str, Sky], exposure: Exposure) -> dict[str, float]:
     shown = bright / (exposure.variance + exposure.photon * bright.clamp(min=0)).sqrt()
     squares = []
     for sky in skies.values():
-        [e], _ = calibrate([exposure], sky, gain_error=0.01)
+        [e], _ = calibrate([exposure], sky, gain_error=0.01, reference=True)
         model = predict(sky, e)
         squares.append(
             (e.data - model).square() / (e.variance + e.photon * model.clamp(min=0))

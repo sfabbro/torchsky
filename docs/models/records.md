@@ -243,6 +243,11 @@ standard deviations of what the header states, and zero keeps it. Many surveys h
 already placed their exposures by the stars. Euclid's are right to about 0.01 arcseconds,
 so there `pointing_error=0.01` with `reach_arcsec=0` is a good choice.
 
+Exposures cannot tell how bright their own sky should be. It follows a part of their noise,
+so all of them look a little too bright beside it. `calibrate` therefore keeps the mean gain
+of a band at one. If the sky was made without these exposures and has the right brightness,
+such as one of an older visit, say `reference=True`.
+
 With `reject=5` a value further than five standard deviations from the corrected sky is left
 out, such as one that a cosmic ray hit. An exposure can also carry values in doubt, in
 `Exposure.doubt`, where an archive only suspects a cosmic ray. A cosmic ray adds light, and
@@ -253,7 +258,8 @@ standard deviations brighter than the sky. What stays in doubt is judged again w
 Stars move. A bright one that moved between two dates would take the pointing of its
 exposures with it, and everything else there would seem to have moved the other way. Say
 with `motion_error=0.01` that single stars may have moved by about 0.01 arcseconds. The
-pointing then follows what most sources say.
+pointing then follows what most sources say, and a star that went much further does not
+pull at it.
 
 ### Take Out Noise That Stays on the Detector
 
@@ -414,7 +420,7 @@ from torchsky.experimental.record import Positive, calibrate, gather, infer
 
 blurs = [replace(e, mask=torch.zeros_like(e.data, dtype=torch.bool)) for e in new]
 sky = infer(gather([*old, *blurs], target), Positive())
-new, table = calibrate(new, sky)
+new, table = calibrate(new, sky, reference=True)
 ```
 
 ### Measure How Stars Move
@@ -473,7 +479,8 @@ assert abs(moved - 0.005) < 4 * error
 For more than two dates, fit a line and the parallax to the shifts of all of them. The
 exposures need the same pointing to that accuracy, so
 [calibrate them](#fix-pointing-gain-and-background) against the same sky, with a
-`motion_error`.
+`motion_error`. The errors count the noise and [what a wrong blur does](#state-the-error-of-a-blur).
+They grow where the middle of a star is missing, for example because it was saturated.
 
 ### State the Error of a Blur
 

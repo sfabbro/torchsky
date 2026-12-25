@@ -34,8 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Record.motion` (experimental): how far a source lies from where a sky has it on one date,
   and how much brighter it is, with the errors of both and what they share. Sources that lie
   close together are solved for together. `calibrate(motion_error=...)` lets single stars
-  move by themselves, so that a bright one that moved does not take the pointing of its
-  exposures with it. Guide: [Measure How Stars Move](../models/records.md#measure-how-stars-move).
+  move by themselves, so that a bright one does not take the pointing of its exposures with
+  it, however far it went. Seven stars of GOODS-South, on two dates of Euclid half a year
+  apart, moved as Gaia DR4 says to 3 milliarcseconds along each axis. Guide:
+  [Measure How Stars Move](../models/records.md#measure-how-stars-move).
 - Example `jwst_supernova.py`: a supernova in GOODS-South, found and measured in twelve
   public JWST exposures of four dates with `open_exposures`, `calibrate` and
   `Record.change`. `jwst_learned_sky.py` opens its exposures with `open_exposures` too.
@@ -49,11 +51,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exposures of JWST at seven roll angles, which need 14 kernels, took 19.5 seconds and take
   1.8. `infer`, `Record.change` and `Record.detect` look for the eigenvalues of a weight only
   in the few cells that need them, and are two to six times faster with that many kernels.
-- `calibrate` (experimental) takes the exact slopes of the sky that it reads, and settles in
-  three to five steps instead of eight. It takes about half the time.
+- `Learned` (experimental) comes with new weights for the two networks that state its
+  errors, taught on more fields and now on exposures of Euclid too. On 45 public fields that
+  no training has read, the stated variance is within a factor of two in 71% of all cases
+  where it was in 68%, and for Euclid in 73% where it was in 56%. The sky itself is better
+  above 200 times the noise, where JWST's squared error is 19 to 30% smaller.
+- `calibrate` (experimental) takes the exact slopes of the sky that it reads. It settles in
+  four steps where it took six. An exposure on a sky of 2,000 by 2,000 cells took 7.6 seconds
+  on four cores and takes 4.1, and on 250 by 250 cells it takes a quarter less.
 
 ### Fixed
 
+- `calibrate` (experimental) keeps the mean gain of the exposures of a band at one. Beside a
+  sky that was made from them they all look too bright, since it follows a part of their
+  noise, and every round took up to 1% of their light. `reference=True` fits their gain to a
+  sky that was made without them, as before.
 - `Record.detect` (experimental) counted a source twice when it lay in the middle between
   two cells of equal value.
 - `Record.change` (experimental) solves for what the sky misses in both records. An error
