@@ -9,9 +9,11 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from ..._native import cpp as _cpp
 from ...wcs import WCS
-from .config import MapResamplingKernel, MapValueSemantics
+from .config import MapResamplingKernel
 from .geometry_drizzle import _padded_tile_length
+from ..box_overlap import EDGE_TOLERANCE, nearest_pixel
 from .execution import wcs_has_distortion
 from ...device import _to
 
@@ -33,23 +35,18 @@ def lanczos_weight(x: Tensor, *, a: int) -> Tensor:
 
 def keys_cubic_weight(x: Tensor, *, b: float, c: float) -> Tensor:
     ax = torch.abs(x)
-    ax2 = ax * ax
-    ax3 = ax2 * ax
-    w0 = (
-        ((12.0 - 9.0 * b - 6.0 * c) * ax3)
-        + ((-18.0 + 12.0 * b + 6.0 * c) * ax2)
+    near = (
+        ((12.0 - 9.0 * b - 6.0 * c) * ax + (-18.0 + 12.0 * b + 6.0 * c)) * ax * ax
         + (6.0 - 2.0 * b)
     ) / 6.0
-    w1 = (
-        ((-b - 6.0 * c) * ax3)
-        + ((6.0 * b + 30.0 * c) * ax2)
-        + ((-12.0 * b - 48.0 * c) * ax)
-        + (8.0 * b + 24.0 * c)
-    ) / 6.0
+    # The outer piece has a double root at 2: in powers of the distance to it no terms
+    # cancel.
+    rest = 2.0 - ax
+    far = rest * rest * ((b + 6.0 * c) * rest - 6.0 * c) / 6.0
     return torch.where(
         ax < 1.0,
-        w0,
-        torch.where(ax < 2.0, w1, torch.zeros_like(ax)),
+        near,
+        torch.where(ax < 2.0, far, torch.zeros_like(ax)),
     )
 
 
@@ -106,6 +103,23 @@ def _normalize_lanczos_coefficients(coefficients: Tensor, dim: int = -1) -> Tens
     return coefficients / safe_total
 
 
+def _samples_separably(
+    image: Tensor, x_src: Tensor, y_src: Tensor, kernel: MapResamplingKernel
+) -> bool:
+    """Whether ``kernel`` runs on the separable sampler instead of ``grid_sample``.
+
+    ``grid_sample`` takes normalised coordinates in the image's precision, which moves
+    the samples of a float32 image by up to 1e-7 of its width. Bilinear and bicubic
+    sampling therefore use the native sampler where it runs. It also rounds halves to
+    even in nearest-pixel sampling, see :func:`nearest_pixel`.
+    """
+    return (
+        kernel == "nearest"
+        or kernel in _CUSTOM_SEPARABLE_KERNELS
+        or _native_kernel(image, None, x_src, y_src, kernel) is not None
+    )
+
+
 def custom_separable_sample(
     image: Tensor,
     *,
@@ -152,10 +166,16 @@ def custom_separable_sample(
         y_batch.reshape(y_batch.shape[0], -1),
         kernel=kernel,
         # Checked once inside the (eager) tile driver, outside any compiled graph.
-        require_finite=True,
+        require_finite=kernel in _CUSTOM_SEPARABLE_KERNELS,
         chunk_size=None,
     )
     out = sampled.reshape(work.shape[0], work.shape[1], *spatial)
+    if kernel not in _CUSTOM_SEPARABLE_KERNELS:
+        # As in grid_sample, which has no check: no position, no value.
+        known = _native_kernel(None, None, x_batch, y_batch, kernel) is not None
+        if not (known and _all_finite(x_batch, y_batch)):
+            lost = ~(torch.isfinite(x_batch) & torch.isfinite(y_batch))
+            out = out.masked_fill(lost.unsqueeze(1), torch.nan)
     if original_ndim < 4 and not coordinate_batch:
         out = out.squeeze(0)
         return out.squeeze(0) if original_ndim == 2 else out
@@ -252,7 +272,7 @@ def sample_image_plane(
 ) -> Tensor:
     if image.ndim != 2 or not image.is_floating_point():
         raise ValueError("image-plane sampling expects a floating 2D image")
-    if kernel in _CUSTOM_SEPARABLE_KERNELS:
+    if _samples_separably(image, x_src, y_src, kernel):
         return custom_separable_sample(
             image,
             x_src=x_src,
@@ -282,7 +302,7 @@ def sample_image_plane_channels(
 ) -> Tensor:
     if image.ndim != 3 or not image.is_floating_point():
         raise ValueError("channel sampling expects floating [C, H, W] input")
-    if kernel in _CUSTOM_SEPARABLE_KERNELS:
+    if _samples_separably(image, x_src, y_src, kernel):
         return custom_separable_sample(
             image,
             x_src=x_src,
@@ -350,7 +370,7 @@ def sample_image_plane_batched_channels(
             grid=grid,
             kernel=kernel,
         )
-    if kernel in _CUSTOM_SEPARABLE_KERNELS:
+    if _samples_separably(image, x_src, y_src, kernel):
         return custom_separable_sample(
             image,
             x_src=x_src,
@@ -381,19 +401,24 @@ def _axis_interpolation_coefficients(
     *,
     size: int,
     kernel: MapResamplingKernel,
+    dtype: torch.dtype | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Per-axis tap indices and coefficients, tap-major: both are ``[T, *coord]``.
 
     Out-of-range taps and non-finite coordinates get zero coefficients; indices
     are clamped into ``[0, size)`` so they can be gathered safely. Lanczos
     coefficients are normalised over the full ``T``-tap window before masking.
+    The distances to the taps are taken in the coordinate's own precision, and only
+    then given ``dtype`` (default: the coordinate's), so a float32 image is not
+    sampled at coordinates rounded to float32.
     """
+    dtype = coordinate.dtype if dtype is None else dtype
     finite = torch.isfinite(coordinate)
     safe_coordinate = torch.where(finite, coordinate, torch.zeros_like(coordinate))
     tap_shape = (-1,) + (1,) * coordinate.ndim
     if kernel == "nearest":
-        indices = torch.round(safe_coordinate).to(dtype=torch.int64).unsqueeze(0)
-        coefficients = torch.ones_like(safe_coordinate).unsqueeze(0)
+        indices = nearest_pixel(safe_coordinate).to(dtype=torch.int64).unsqueeze(0)
+        coefficients = torch.ones_like(safe_coordinate, dtype=dtype).unsqueeze(0)
     else:
         if kernel == "bilinear":
             first, count = 0, 2
@@ -411,6 +436,7 @@ def _axis_interpolation_coefficients(
         indices = torch.floor(safe_coordinate).to(dtype=torch.int64).unsqueeze(0)
         indices = indices + offsets
         delta = safe_coordinate.unsqueeze(0) - indices.to(dtype=coordinate.dtype)
+        delta = delta.to(dtype=dtype)
         if kernel == "bilinear":
             coefficients = 1.0 - torch.abs(delta)
         elif kernel == "bicubic":
@@ -457,9 +483,8 @@ def supports_in_bounds_kernel_sum(kernel: MapResamplingKernel) -> bool:
 def _axis_in_bounds_sum(
     coordinate: Tensor, *, size: int, kernel: MapResamplingKernel
 ) -> Tensor:
-    # One tap at a time keeps the working set O(N) instead of O(N * taps).
     if kernel == "nearest":
-        index = torch.round(coordinate)
+        index = nearest_pixel(coordinate)
         inside = torch.isfinite(index) & (index >= 0.0) & (index <= float(size - 1))
         return inside.to(dtype=coordinate.dtype)
     if kernel == "bilinear":
@@ -468,6 +493,25 @@ def _axis_in_bounds_sum(
         first, count = -1, 4
     else:
         first, count = 1 - kernel_support(kernel), 2 * kernel_support(kernel)
+    if torch.compiler.is_compiling() or torch._C._are_functorch_transforms_active():
+        return _axis_tap_sum(coordinate, size, kernel, first, count)
+    # The sum is one, with a zero derivative, wherever every tap is inside: only the
+    # samples near an edge need their taps.
+    low = float(-first)
+    high = float(size - first - count + 1)
+    edge = torch.nonzero(~((coordinate >= low) & (coordinate < high)), as_tuple=True)
+    result = torch.ones_like(coordinate)
+    if edge[0].numel() == 0:
+        return result
+    return result.index_put(
+        edge, _axis_tap_sum(coordinate[edge], size, kernel, first, count)
+    )
+
+
+def _axis_tap_sum(
+    coordinate: Tensor, size: int, kernel: MapResamplingKernel, first: int, count: int
+) -> Tensor:
+    # One tap at a time keeps the working set O(N) instead of O(N * taps).
     finite = torch.isfinite(coordinate)
     safe = torch.where(finite, coordinate, torch.zeros_like(coordinate))
     base = torch.floor(safe)
@@ -665,10 +709,18 @@ def _separable_table(plane: Tensor | None, variance: Tensor | None) -> Tensor:
     return table.t().contiguous()
 
 
+def _all_finite(x: Tensor, y: Tensor) -> bool:
+    # A sum is several times faster than isfinite, and only finite terms sum to a
+    # finite number.
+    return bool(torch.isfinite(x.detach().sum() + y.detach().sum())) or bool(
+        torch.isfinite(x).all() & torch.isfinite(y).all()
+    )
+
+
 @torch.compiler.disable(recursive=True)
 def _check_finite_coordinates(x: Tensor, y: Tensor) -> None:
     """Host check (one device sync), kept out of compiled graphs."""
-    if not bool(torch.isfinite(x).all() & torch.isfinite(y).all()):
+    if not _all_finite(x, y):
         raise ValueError("x_src and y_src must contain only finite coordinates")
 
 
@@ -688,10 +740,12 @@ def _separable_sample_tile(
     Traces with ``fullgraph=True`` (no data-dependent control flow); every sample
     is independent, so padded samples do not change the others.
     """
-    xc = xc.to(dtype=table.dtype)
-    yc = yc.to(dtype=table.dtype)
-    x_idx, x_coef = _axis_interpolation_coefficients(xc, size=width, kernel=kernel)
-    y_idx, y_coef = _axis_interpolation_coefficients(yc, size=height, kernel=kernel)
+    x_idx, x_coef = _axis_interpolation_coefficients(
+        xc, size=width, kernel=kernel, dtype=table.dtype
+    )
+    y_idx, y_coef = _axis_interpolation_coefficients(
+        yc, size=height, kernel=kernel, dtype=table.dtype
+    )
     x_w = _column_weights(x_coef, channels, with_variance)
     y_w = _column_weights(y_coef, channels, with_variance)
     acc = None
@@ -711,6 +765,89 @@ def _separable_sample_tile(
             acc.addcmul_(row, y_w[ty])
     assert acc is not None
     return acc
+
+
+#: Kernels of the native sampler: its kernel code and the parameters it takes.
+_NATIVE_KERNELS: dict[str, tuple[int, float, float]] = {
+    "nearest": (3, 0.0, 0.0),
+    "bilinear": (0, 0.0, 0.0),
+    "bicubic": (1, 0.0, 0.75),
+    "mitchell_netravali": (1, 1.0 / 3.0, 1.0 / 3.0),
+    "catmull_rom": (1, 0.0, 0.5),
+    "lanczos2": (2, 2.0, 0.0),
+    "lanczos3": (2, 3.0, 0.0),
+    "lanczos4": (2, 4.0, 0.0),
+    "lanczos5": (2, 5.0, 0.0),
+}
+
+
+def _native_kernel(
+    planes: Tensor | None,
+    variance: Tensor | None,
+    x: Tensor,
+    y: Tensor,
+    kernel: MapResamplingKernel,
+) -> tuple[int, float, float] | None:
+    """Arguments of the native sampler, or ``None`` where the torch path runs.
+
+    The native sampler serves eager float32 and float64 sampling on the CPU when no
+    gradient is needed.
+    """
+    tensors = [t for t in (planes, variance, x, y) if t is not None]
+    if (
+        _cpp is None
+        or torch.compiler.is_compiling()
+        or torch._C._are_functorch_transforms_active()
+        or any(t.device.type != "cpu" for t in tensors)
+        or tensors[0].dtype not in (torch.float32, torch.float64)
+        or (torch.is_grad_enabled() and any(t.requires_grad for t in tensors))
+    ):
+        return None
+    return _NATIVE_KERNELS.get(kernel)
+
+
+def _native_separable_sample(
+    planes: Tensor | None,
+    variance: Tensor | None,
+    x: Tensor,
+    y: Tensor,
+    *,
+    kernel: MapResamplingKernel,
+) -> tuple[Tensor | None, Tensor | None]:
+    """:func:`_separable_sample_tiles` on the native sampler."""
+    reference = planes if planes is not None else variance
+    assert reference is not None
+    if planes is None:
+        planes = reference.new_empty((int(x.shape[0]), 0, *reference.shape[-2:]))
+    source_variance = (
+        reference.new_empty(0)
+        if variance is None
+        else variance.to(dtype=reference.dtype)
+    )
+    code, b, c = _NATIVE_KERNELS[kernel]
+    # Nearest-pixel sampling counts from the lower edge of the pixels.
+    origin = 0.5 + EDGE_TOLERANCE if kernel == "nearest" else 0.0
+    # Shared planes (an expanded batch) take the samples of every batch in one call.
+    shared = planes.stride(0) == 0 or planes.shape[0] == 1
+    batches = [slice(None)] if shared else [slice(i, i + 1) for i in range(len(x))]
+    channels = int(planes.shape[1])
+    outputs = [
+        torch.ops.torchsky.separable_sample(
+            planes[0 if shared else batch.start],
+            source_variance,
+            x[batch].reshape(-1).to(dtype=torch.float64) + origin,
+            y[batch].reshape(-1).to(dtype=torch.float64) + origin,
+            code,
+            b,
+            c,
+        ).reshape(channels + (variance is not None), *x[batch].shape)
+        for batch in batches
+    ]
+    sampled = torch.cat(outputs, dim=1).transpose(0, 1)
+    return (
+        sampled[:, :channels] if channels else None,
+        sampled[:, channels] if variance is not None else None,
+    )
 
 
 @torch.compiler.disable(recursive=False)
@@ -736,6 +873,8 @@ def _separable_sample_tiles(
     count = int(x.shape[1])
     if require_finite:
         _check_finite_coordinates(x, y)
+    if not pad_tiles and _native_kernel(planes, variance, x, y, kernel) is not None:
+        return _native_separable_sample(planes, variance, x, y, kernel=kernel)
     tile = _padded_tile_length(count, chunk) if pad_tiles else chunk
     sampled_out = (
         torch.empty((batch, channels, count), dtype=dtype, device=device)
@@ -830,10 +969,10 @@ def _quadrature_batch_variance(
         torch.float32 if source_variance.device.type == "mps" else torch.float64
     )
     x_indices, x_coefficients = _axis_interpolation_coefficients(
-        x.to(dtype=source_variance.dtype), size=width, kernel=kernel
+        x, size=width, kernel=kernel, dtype=source_variance.dtype
     )
     y_indices, y_coefficients = _axis_interpolation_coefficients(
-        y.to(dtype=source_variance.dtype), size=height, kernel=kernel
+        y, size=height, kernel=kernel, dtype=source_variance.dtype
     )
     x_indices = x_indices.movedim(0, -1)
     y_indices = y_indices.movedim(0, -1)
@@ -1319,9 +1458,6 @@ def finalize_periodic_resampled_weighted(
     sampled_numer: Tensor,
     sampled_weight: Tensor,
     sampled_support: Tensor | None,
-    *,
-    value_semantics: MapValueSemantics,
-    target_representative_area_sr: float | None,
 ) -> tuple[Tensor, Tensor]:
     if sampled_support is not None:
         in_bounds = sampled_support > 0.25
@@ -1347,10 +1483,4 @@ def finalize_periodic_resampled_weighted(
         sampled_numer,
         torch.zeros_like(sampled_numer),
     )
-    if (
-        value_semantics == "surface_brightness"
-        and target_representative_area_sr is not None
-    ):
-        sampled_numer = sampled_numer * float(target_representative_area_sr)
-        sampled_weight = sampled_weight * float(target_representative_area_sr)
     return sampled_numer, sampled_weight

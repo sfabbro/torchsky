@@ -27,7 +27,7 @@ def _brute_force_window(nside: int, level: int) -> torch.Tensor:
     parent = torch.arange(12 * fine * fine) // 4**level
     maps = (parent[None, :] == torch.arange(npix)[:, None]).to(torch.float64)
     alm = map2alm_batched(maps, nside=fine, lmax=lmax, nest=True, iter=3)
-    lm = [Alm.getlm(i, lmax) for i in range(alm.shape[-1])]
+    lm = [Alm.getlm(lmax, i) for i in range(alm.shape[-1])]
     ell = torch.tensor([pair[0] for pair in lm])
     m = torch.tensor([pair[1] for pair in lm])
     power = (alm.abs().square() * torch.where(m > 0, 2.0, 1.0)).sum(0).to(torch.float64)

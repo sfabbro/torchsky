@@ -20,6 +20,7 @@ from torchsky.map.operators import (
 from torchsky.map.operators.psf import (
     apply_kernel2d,
     apply_kernel2d_variance,
+    gaussian_blur,
     psf_support_radius,
 )
 
@@ -344,4 +345,26 @@ def test_explicit_inverse_forward_and_adjoint_match_dense_source_scatter(tiled):
         torch.testing.assert_close(output, expected, atol=1e-12, rtol=1e-12)
     torch.testing.assert_close(
         joint.adjoint((dual, dual)), 2 * adjoint, atol=1e-12, rtol=1e-12
+    )
+
+
+@pytest.mark.parametrize("sigma", [1.0, 1.7, 2.5])
+def test_gaussian_blur_keeps_the_wings(sigma: float) -> None:
+    image = torch.zeros((41, 41), dtype=torch.float64)
+    image[20, 20] = 1.0
+    axis = torch.arange(41, dtype=torch.float64) - 20.0
+    profile = torch.exp(-0.5 * (axis / sigma) ** 2) / (sigma * (2 * torch.pi) ** 0.5)
+    want = profile[:, None] * profile
+    torch.testing.assert_close(
+        gaussian_blur(image, sigma), want, atol=1e-5 * float(want.max()), rtol=0.0
+    )
+
+
+@pytest.mark.parametrize("unit", [1e-12, 1.0, 1e12])
+def test_explicit_kernel_may_have_any_sum(unit: float) -> None:
+    image = torch.zeros((9, 9), dtype=torch.float64)
+    image[4, 4] = 1.0
+    kernel = _asymmetric_kernel()
+    torch.testing.assert_close(
+        apply_kernel2d(image, unit * kernel), apply_kernel2d(image, kernel)
     )

@@ -358,14 +358,22 @@ def plan_spectral_rebin(
     low = torch.maximum(source[..., :1], target[..., :1])
     high = torch.minimum(source[..., -1:], target[..., -1:])
     boundaries = torch.cat((source, target), dim=-1).clamp(min=low, max=high)
-    boundaries = torch.sort(boundaries, dim=-1).values
-    left = boundaries[..., :-1].contiguous()
-    overlap = boundaries[..., 1:] - left
-    i = (torch.searchsorted(source, left, right=True) - 1).clamp(0, n_in - 1)
-    j = (torch.searchsorted(target, left, right=True) - 1).clamp(0, n_out - 1)
+    boundaries, order = torch.sort(boundaries, dim=-1)
+    # Edges that differ by rounding are the same edge.
+    rounding = (
+        8 * torch.finfo(source.dtype).eps * source.abs().amax(dim=-1, keepdim=True)
+    )
+    overlap = boundaries.diff(dim=-1)
+    # The input edges up to the start of a piece tell its input bin, the others its
+    # output bin. Pieces without a width may take any.
+    passed = (order[..., :-1] <= n_in).cumsum(-1)
+    place = torch.arange(n_in + n_out + 1, device=source.device)
+    i = (passed - 1).clamp(0, n_in - 1)
+    j = (place - passed).clamp(0, n_out - 1)
 
     target_widths = target.diff(dim=-1)
-    fraction = overlap / target_widths.gather(-1, j)
+    covered = torch.where(overlap > rounding, overlap, 0)
+    fraction = covered / target_widths.gather(-1, j)
     coeff = overlap
     if input_kind == "integral":
         coeff = coeff / source.diff(dim=-1).gather(-1, i)
@@ -374,8 +382,8 @@ def plan_spectral_rebin(
     if output_kind == "density":
         coeff = coeff / output_edges.diff(dim=-1).abs().gather(-1, j)
 
-    complete = (target[..., :-1] >= source[..., :1]) & (
-        target[..., 1:] <= source[..., -1:]
+    complete = (target[..., :-1] >= source[..., :1] - rounding) & (
+        target[..., 1:] <= source[..., -1:] + rounding
     )
     complete = torch.where(reverse_target, complete.flip(-1), complete)
     return SpectralResponsePlan(n_in, n_out, i, j, coeff, fraction, complete)

@@ -17,6 +17,15 @@ LOGVAR_LINEAR_BOUND = 10.0
 LOGVAR_SOFT_BOUND = 20.0
 
 
+# Smallest normal float32 number.
+_TINY = float(torch.finfo(torch.float32).tiny)
+
+
+def _nonzero(value: Tensor) -> Tensor:
+    """A non-negative divisor for which ``0 / 0`` is 0 and no unit is too small."""
+    return torch.clamp(value, min=torch.finfo(value.dtype).tiny)
+
+
 def soft_bound_logvar(logvar: Tensor) -> Tensor:
     """Identity inside ``|logvar| <= 10``; smooth tanh saturation toward ``+-20``."""
     span = LOGVAR_SOFT_BOUND - LOGVAR_LINEAR_BOUND

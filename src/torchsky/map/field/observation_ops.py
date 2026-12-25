@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from ...device import _to, require_float64
-from ...wcs import WCS
+from ...wcs.core import _sky_wcs
 from ..exposure_pose import ExposurePose
 from ..operators.psf import psf_support_radius
 from .types import FieldObservation, FieldObservationSampling
@@ -31,7 +31,9 @@ def observation_pixel_to_world(
     """Map local observation pixels to sky, honoring a native detector model."""
     if observation.detector_to_sky is None:
         # ``WCS.pixel_to_world`` yields an (ra, dec) pair for 2-D celestial WCS.
-        return cast(tuple[Tensor, Tensor], WCS(observation.header).pixel_to_world(x, y))
+        return cast(
+            tuple[Tensor, Tensor], _sky_wcs(observation.header).pixel_to_world(x, y)
+        )
     return observation.detector_to_sky.pixel_to_world(
         x + float(observation.detector_x0_pix),
         y + float(observation.detector_y0_pix),
@@ -404,7 +406,7 @@ def _observation_world_to_pixel(
     if observation.detector_to_sky is None:
         return cast(
             tuple[Tensor, Tensor],
-            WCS(observation.header).world_to_pixel(ra_deg, dec_deg),
+            _sky_wcs(observation.header).world_to_pixel(ra_deg, dec_deg),
         )
     inverse = getattr(observation.detector_to_sky, "world_to_pixel", None)
     if not callable(inverse):
@@ -619,7 +621,7 @@ def coordinate_grid(
     if isinstance(observation_or_header, FieldObservation):
         ra_deg, dec_deg = observation_pixel_to_world(observation_or_header, x, y)
     else:
-        ra_deg, dec_deg = WCS(header).pixel_to_world(x, y)
+        ra_deg, dec_deg = _sky_wcs(header).pixel_to_world(x, y)
 
     if (
         isinstance(observation_or_header, FieldObservation)

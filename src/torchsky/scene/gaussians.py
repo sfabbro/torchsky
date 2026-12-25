@@ -26,7 +26,7 @@ from torch.autograd.function import once_differentiable
 from ..device import _to
 from ..map.scenes import SceneRepresentation
 from ..map.target import TargetRenderSpec
-from ..wcs import WCS
+from ..wcs.core import WCS, _sky_wcs
 
 # Patch half-size, in units of the larger principal width of the sampled covariance.
 # The fraction of a 2-d Gaussian's flux beyond 4 widths is exp(-8) = 3.4e-4.
@@ -958,14 +958,14 @@ class GaussianItemScene(SceneRepresentation, nn.Module):
         if isinstance(wcs, WCS):
             if shape is None:
                 raise ValueError("shape is required when wcs is a WCS object")
-            return wcs.to(self.lon.device), _check_shape(shape)
+            return _sky_wcs(wcs).to(self.lon.device), _check_shape(shape)
         if not isinstance(wcs, dict):
             raise TypeError("wcs must be a WCS or a header dict")
         if shape is None:
             if "NAXIS1" not in wcs or "NAXIS2" not in wcs:
                 raise ValueError("header has no NAXIS1/NAXIS2 and no shape was given")
             shape = (int(wcs["NAXIS2"]), int(wcs["NAXIS1"]))
-        return WCS(wcs).to(self.lon.device), _check_shape(shape)
+        return _sky_wcs(wcs).to(self.lon.device), _check_shape(shape)
 
     def render_to_target(self, target: TargetRenderSpec, **kwargs: Any) -> Tensor:
         """Render one image on a target grid (the ``SceneRepresentation`` contract).

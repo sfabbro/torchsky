@@ -40,7 +40,7 @@ from .image_plane_common import (
     load_observation_image_and_header,
 )
 from .image_plane_projection import _angular_separation_deg
-from ..wcs import WCS
+from ..wcs.core import WCS, _sky_wcs
 from ..device import _to
 
 
@@ -282,7 +282,7 @@ def _plan_union_footprint_target(
     footprint_records: list[tuple[WCS, int, int]] = []
     for observation in observations:
         header = _observation_header_for_footprint(observation, device=device)
-        wcs = WCS(header)
+        wcs = _sky_wcs(header)
         height, width = _true_image_shape(header)
         pixel_edges = torch.tensor(
             [
@@ -458,7 +458,7 @@ def _plan_union_footprint_target(
     elif proj_code == "HPX":
         probe_header["PV2_1"] = 4.0
         probe_header["PV2_2"] = 3.0
-    probe_wcs = WCS(probe_header)
+    probe_wcs = _sky_wcs(probe_header)
 
     if shape is not None:
         naxis2, naxis1 = int(shape[0]), int(shape[1])

@@ -8,6 +8,8 @@ from math import isfinite
 import torch
 from torch import Tensor
 
+from .nuisance import _least_squares
+
 
 @dataclass(frozen=True)
 class StellarFluxFit:
@@ -220,7 +222,7 @@ def fit_stellar_fluxes(
         threshold = torch.finfo(matrix.dtype).eps * matrix.shape[1]
         if bool((r.diagonal(dim1=-2, dim2=-1).abs() <= threshold * norms).any()):
             raise ValueError("numerically rank-deficient stellar photometry")
-        solution = torch.linalg.solve_triangular(r, q.mT @ target, upper=True)
+        solution = _least_squares(q, r, matrix, target)
         if huber_delta is not None and step < steps:
             residual = (data - design @ solution) * original
             root = (
@@ -353,13 +355,21 @@ def profile_scene_background(
     ):
         raise ValueError("nonfinite retained pixels or templates")
     q, r = _scaled_qr(a, torch.linalg.vector_norm(a, dim=1, keepdim=True), rows)
-    qb, qy = q.mT @ b, q.mT @ y
+    qb = q.mT @ b
     residual_b = (b - q @ qb).flatten(0, 1)
-    residual_y = (y - q @ qy).flatten(0, 1)
     scales = torch.linalg.vector_norm(b, dim=(0, 1))
     u, v = _scaled_qr(residual_b, scales, max(rows, shared))
-    background = torch.linalg.solve_triangular(v, u.mT @ residual_y, upper=True)
-    scene = torch.linalg.solve_triangular(r, qy - qb @ background, upper=True)
+    scene, background = y.new_zeros((batch, local, 1)), y.new_zeros((shared, 1))
+    remaining = y
+    # The second and third passes remove round-off in proportion to a bright sky.
+    for _ in range(3):
+        qy = q.mT @ remaining
+        change = torch.linalg.solve_triangular(
+            v, u.mT @ (remaining - q @ qy).flatten(0, 1), upper=True
+        )
+        background = background + change
+        scene = scene + torch.linalg.solve_triangular(r, qy - qb @ change, upper=True)
+        remaining = y - a @ scene - b @ background
     jac = torch.linalg.solve_triangular(r, -qb, upper=True)
 
     def covariance(factor: Tensor) -> Tensor:
@@ -369,7 +379,7 @@ def profile_scene_background(
 
     sky_cov = covariance(v)
     scene_cov = covariance(r) + jac @ sky_cov @ jac.mT
-    chi2 = (y - a @ scene - b @ background).square().sum((1, 2))
+    chi2 = remaining.square().sum((1, 2))
     if not all(bool(torch.isfinite(t).all()) for t in (chi2, scene_cov, sky_cov, jac)):
         raise ValueError("nonfinite residual or coefficient covariance")
     return SceneBackgroundFit(
@@ -497,7 +507,7 @@ def fit_shared_response(
         q, r = _scaled_qr(
             model, torch.linalg.vector_norm(model, dim=1, keepdim=True), data.shape[1]
         )
-        scene = torch.linalg.solve_triangular(r, q.mT @ y[..., None], upper=True)
+        scene = _least_squares(q, r, model, y[..., None])
         chi2 = (y[..., None] - model @ scene).square().sum((1, 2))
         if not bool(torch.isfinite(chi2).all()):
             raise ValueError("nonfinite profiled chi-square")
@@ -694,7 +704,8 @@ def fit_iterative_stellar_scene(
     unit = projected / norm[:, None, :]
     amplitudes = torch.zeros_like(norm)
     coefficients = y.new_zeros((len(y), b.shape[2], 1))
-    residual = project(y[..., None])
+    # Projecting twice removes round-off in proportion to a bright scene.
+    residual = project(project(y[..., None]))
     for step in range(1, iterations + 1):
         correlation = (unit.mT @ residual).squeeze(-1)
         change = torch.maximum(correlation, -amplitudes)
@@ -722,7 +733,7 @@ def fit_iterative_stellar_scene(
     neighbors = amplitudes / norm
     remaining = y[..., None] - z @ neighbors[..., None] - b @ coefficients
     scene = (
-        torch.linalg.solve_triangular(r, q.mT @ remaining, upper=True)
+        _least_squares(q, r, a, remaining)
         if q.shape[2]
         else y.new_empty((len(y), 0, 1))
     )

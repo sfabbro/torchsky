@@ -3,6 +3,27 @@
 Handoff log for work driven from the pixels-to-cosmo project (cosmodist,
 torchsky, torchregress). Newest first.
 
+## 2026-12-24: no GitHub tests at a push to main
+
+Done: seb asked for tests on CANFAR or narval first, his Mac if really needed,
+GitHub last. The workflows start on a pull request, on a release tag, or by
+hand; the docs site builds only upstream. The rule is in AGENTS.md.
+
+## 2026-12-24: redshifts in the frame of the CMB (cosmodist audit)
+
+Done:
+
+- `torchsky.redshift.cmb_redshift_from_heliocentric`: takes the Sun's motion
+  out of the heliocentric redshifts that galaxy catalogs list (zensus too).
+  Distance-redshift relations hold in the frame of the CMB; the difference is
+  0.03 mag at z = 0.1. cosmodist had its own copy for ZTF only.
+- Checks: tests/test_redshift.py against an astropy direction of the dipole,
+  the 1,701 rows of Pantheon+ by hand (at most 1.0e-5, their rounding), API
+  manifest and reference pages current, ruff 0.15.
+
+Next: nothing here. The audit found E(z), D_L, D_M, D_A, dV/dz and the lookback
+time equal to astropy to 4e-14.
+
 ## 2026-12-12: compressed-image headers (torchsky/torchfits audit)
 
 Done:

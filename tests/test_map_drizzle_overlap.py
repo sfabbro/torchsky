@@ -341,7 +341,7 @@ def test_square_drizzle_project_native_and_torch_agree(
         target,
         value_semantics="surface_brightness",
         drizzle_pixfrac=0.7,
-        pixel_area_sr_map_fn=None,
+        pixel_area_map_fn=None,
         chunk_pixels=97,
         return_variance_weight=True,
     )

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import numpy as np
 import torch
 from astropy.wcs import WCS as AstropyWCS
+from astropy.wcs import DistortionLookupTable as AstropyDistortionLookupTable
 
 from torchsky.wcs import WCS, DistortionLookupTable
 
@@ -131,6 +133,60 @@ def test_paper4_distortion_lookup_table_roundtrip_native() -> None:
     px_post, py_post = ts_wcs_post.world_to_pixel(ra_post, dec_post)
     torch.testing.assert_close(px_post, px, atol=1e-6, rtol=0.0)
     torch.testing.assert_close(py_post, py, atol=1e-6, rtol=0.0)
+
+
+def test_sip_and_lookup_tables_read_the_same_pixel_like_astropy() -> None:
+    """Hubble's cameras have both: tens of pixels of SIP, and tables with a step of 64."""
+    header = {
+        "NAXIS": 2,
+        "NAXIS1": 4096,
+        "NAXIS2": 2048,
+        "CTYPE1": "RA---TAN-SIP",
+        "CTYPE2": "DEC--TAN-SIP",
+        "CRPIX1": 2048.0,
+        "CRPIX2": 1024.0,
+        "CRVAL1": 163.08,
+        "CRVAL2": 30.08,
+        "CD1_1": 1.1e-5,
+        "CD1_2": -7.6e-6,
+        "CD2_1": -8.3e-6,
+        "CD2_2": -1.17e-5,
+        "A_ORDER": 2,
+        "A_2_0": 8.6e-6,
+        "A_1_1": -5.2e-6,
+        "A_0_2": 2.2e-6,
+        "B_ORDER": 2,
+        "B_2_0": -1.7e-6,
+        "B_1_1": 6.2e-6,
+        "B_0_2": -7.2e-6,
+    }
+    v, u = torch.meshgrid(
+        torch.arange(32, dtype=torch.float32),
+        torch.arange(64, dtype=torch.float32),
+        indexing="ij",
+    )
+    step = {"crpix": (0.0, 0.0), "crval": (0.0, 0.0), "cdelt": (64.0, 64.0)}
+    data = [0.02 * torch.sin(u / 2 + v), 0.013 * torch.cos(u - v / 3)]
+    tables = [DistortionLookupTable(d, **step) for d in data]
+    ts_wcs = WCS(header, cpdis1=tables[0], cpdis2=tables[1])
+    ap_wcs = AstropyWCS(header)
+    ap_wcs.cpdis1, ap_wcs.cpdis2 = (
+        AstropyDistortionLookupTable(d.numpy(), *step.values()) for d in data
+    )
+
+    y, x = torch.meshgrid(
+        torch.linspace(0.0, 2047.0, 15, dtype=torch.float64),
+        torch.linspace(0.0, 4095.0, 23, dtype=torch.float64),
+        indexing="ij",
+    )
+    ra, dec = ts_wcs.pixel_to_world(x, y)
+    want = ap_wcs.all_pix2world(x.numpy(), y.numpy(), 0)
+    np.testing.assert_allclose(ra.numpy(), want[0], atol=1e-11, rtol=0.0)
+    np.testing.assert_allclose(dec.numpy(), want[1], atol=1e-11, rtol=0.0)
+
+    x_back, y_back = ts_wcs.world_to_pixel(ra, dec)
+    torch.testing.assert_close(x_back, x, atol=1e-6, rtol=0.0)
+    torch.testing.assert_close(y_back, y, atol=1e-6, rtol=0.0)
 
 
 def test_cylindrical_sip_at_equator_matches_astropy() -> None:

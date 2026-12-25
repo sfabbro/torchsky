@@ -149,6 +149,26 @@ def test_nest_children_offsets() -> None:
     torch.testing.assert_close(got, expected)
 
 
+def test_integer_roots_are_exact_and_traceable() -> None:
+    from torchsky.sphere._spectral_layout import _integer_sqrt
+
+    for order in range(30):
+        assert npix2nside(12 * 4**order) == 1 << order
+    for root in (1, 2, 3, 1000, 2**26 + 1, 2**31 - 1, 3**20):
+        for value in (root * root - 1, root * root, root * root + 1):
+            assert _integer_sqrt(value) == math.isqrt(value)
+    with pytest.raises(ValueError, match="valid HEALPix nside"):
+        npix2nside(12 * 9)
+
+    def pixel_area(sky: torch.Tensor) -> torch.Tensor:
+        nside = npix2nside(sky.shape[-1])
+        return sky.sum() * nside2pixarea(nside) / _integer_sqrt(sky.shape[-1] // 3)
+
+    sky = torch.ones(12 * 64)
+    compiled = torch.compile(pixel_area, fullgraph=True, backend="eager")
+    torch.testing.assert_close(compiled(sky), pixel_area(sky))
+
+
 def test_nside_scalar_helpers() -> None:
     assert nside2npix(8) == 768
     assert order2nside(5) == 32

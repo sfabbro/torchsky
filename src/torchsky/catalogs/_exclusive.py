@@ -27,6 +27,11 @@ sides (Bayati, Shah & Sharma 2008; Huang & Jebara 2009). Its Bethe free
 energy has a unique stationary point (Vontobel 2013), reached here by
 Anderson-accelerated fixed-point iteration.
 
+The posteriors reported by the association functions are summed exactly in
+every group of competing primaries that is small enough
+(:mod:`._exclusive_exact`); the messages here serve the marginal likelihood
+that is fitted, and the groups that are too large.
+
 All steps are segment operations, so one iteration is ``O(H * C)``. Only
 primaries connected to a shared source take part: elsewhere ``rho = 1``
 exactly and the result is the independent posterior. For one secondary
@@ -196,6 +201,7 @@ def exclusive_log_rho(
 
 
 _MEMORY = 10  # Anderson history length (torch and native solves)
+_ROUND = 200  # updates between a change of method, with several catalogues
 
 
 class _Graph:
@@ -288,14 +294,15 @@ class _Graph:
     ) -> Tensor:
         """Fixed point ``x = sweep(x, logw)`` from ``x0`` (no autograd)."""
         nat = self.native
+
+        def update(v: Tensor) -> Tensor:
+            return self.sweep(v, logw, native=native)
+
+        if nat is None and self.n_cat > 1:
+            return self._solve_coupled(update, x0, tol, max_iter, strict)
         if nat is None or native is False:
             x, self.last_sweeps = _anderson(
-                lambda v: self.sweep(v, logw, native=native),
-                x0,
-                tol,
-                max_iter,
-                strict,
-                memory=_MEMORY,
+                update, x0, tol, max_iter, strict, memory=_MEMORY
             )
             return x
         ext, goff, slot_msg, soff = nat
@@ -314,6 +321,32 @@ class _Graph:
         self.last_sweeps = int(sweeps)
         if strict and not res <= tol:
             raise _not_converged(res, max_iter)
+        return x
+
+    def _solve_coupled(
+        self, update, x: Tensor, tol: float, max_iter: int, strict: bool
+    ) -> Tensor:
+        """Fixed point for several secondary catalogues.
+
+        Their free energy is not convex: the plain update can cycle, and the
+        extrapolation then restarts forever on the few messages that do. The
+        damped update ``x + s (update(x) - x)`` has the same fixed points and
+        comes closer to one the smaller ``s`` is, but slowly; Anderson
+        acceleration is fast from nearby. So the two alternate, with ``s``
+        halved each time, until ``max_iter`` updates.
+        """
+        x, self.last_sweeps = _anderson(update, x, tol, _ROUND, False, memory=_MEMORY)
+        res = _residual(update, x)
+        step = 0.5
+        while res > tol and self.last_sweeps < max_iter:
+            for _ in range(_ROUND):
+                x = x + step * (update(x) - x)
+            x, sweeps = _anderson(update, x, tol, _ROUND, False, memory=_MEMORY)
+            res = _residual(update, x)
+            self.last_sweeps += _ROUND + sweeps
+            step *= 0.5
+        if strict and not res <= tol:
+            raise _not_converged(res, self.last_sweeps)
         return x
 
     def torch_sweep(self, x: Tensor, logw: Tensor) -> Tensor:
@@ -506,6 +539,11 @@ def _anderson_step(
             for a, b in zip(new, s)
         )
     )
+
+
+def _residual(g, x: Tensor) -> float:
+    """``max |g(x) - x|``."""
+    return float((g(x) - x).abs().amax()) if x.numel() else 0.0
 
 
 @torch.compiler.disable(recursive=False)

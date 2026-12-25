@@ -21,6 +21,7 @@ from ._core_helpers import (
     _reset_xavier_mlp,
 )
 from .hashgrid import HashGridEncoder
+from .losses import _nonzero
 from .networks import (
     ResidualMLPBlock,
     linear_at,
@@ -92,7 +93,7 @@ class SkyEncoderBandpassField(_BaseFieldModel):
             - float(self.domain.wavelength_center)
         ) / float(self.domain.wavelength_scale)
         weights = weights.to(dtype=linear_at(self.hidden, 0).weight.dtype)
-        weights = weights / torch.clamp(weights.sum(), min=1.0e-8)
+        weights = weights / _nonzero(weights.sum())
         mean = torch.sum(weights * lam)
         centered = lam - mean
         # Element-wise multiplication is faster than torch.square or **2
@@ -151,7 +152,7 @@ class SkyEncoderBandpassField(_BaseFieldModel):
     ) -> Tensor:
         encoded = self._encoded_planes(ra_deg, dec_deg, wavelengths)
         norm_weights = weights.to(dtype=encoded.dtype)
-        norm_weights = norm_weights / torch.clamp(norm_weights.sum(), min=1.0e-8)
+        norm_weights = norm_weights / _nonzero(norm_weights.sum())
         bandpass_latent = self.bandpass_hidden(
             self._bandpass_features(wavelengths, weights)
         )

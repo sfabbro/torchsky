@@ -30,7 +30,7 @@ import numpy as np
 import torch
 
 from ...instrument import instrument_description
-from ...wcs import WCS
+from ...wcs.core import WCS, _sky_wcs
 from ._bandpass import Filter, finish_filter
 from ._exposures import Exposure, mean_jacobian, rotation_of
 
@@ -68,7 +68,7 @@ def _detector_wcs(header: dict, ra: float, dec: float) -> tuple[WCS, WCS]:
         "CD2_1": 0.0,
         "CD2_2": _SCALE / 3600.0,
     }
-    return WCS(header=header), WCS(header=thead)
+    return _sky_wcs(header), _sky_wcs(thead)
 
 
 def tangent_positions(header: dict, shape: tuple[int, int], ra: float, dec: float):

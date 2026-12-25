@@ -11,13 +11,13 @@ import torch
 from torch import Tensor
 
 from ..map.field.types import FieldObservation
-from ..map.operators.psf import apply_psf_spec, psf_support_radius
-from ..map.operators.response import bilinear_response
+from ..map.operators.psf import psf_support_radius
 from ..map.scenes import SceneRepresentation, target_to_field_observation
 from ..map.target import TargetRenderSpec
 from ..sphere.moc import MOC
-from ..wcs import WCS
-from ..device import _as_tensor
+from ..wcs.core import WCS, _sky_wcs
+from ..device import _as_tensor, _to
+from ._profiles import ExposurePSF, Window
 from .gaussians import _sky_from_pixel_arcsec
 
 
@@ -34,12 +34,65 @@ _MORPHOLOGY_NAMES = {
 }
 
 
+# Pixels added around the support of a source and the halo of its PSF.
+_STAMP_MARGIN = 2
+
+
 @dataclass(frozen=True)
 class SourceStamp:
     source_index: int
     y_slice: slice
     x_slice: slice
     data: Tensor
+
+
+@dataclass(frozen=True)
+class _Projection:
+    """Components of a catalogue scene placed on the pixel grid of one exposure.
+
+    ``corner`` (a CPU copy of ``x, y``) and ``extent`` (half-size of the support
+    plus the PSF halo, pixels) describe the reach of each component; ``windows``
+    is that reach plus a margin, clipped to the image, or ``None`` outside it.
+    """
+
+    wcs: WCS
+    psf: ExposurePSF
+    row: Mapping[int, int]
+    x: Tensor
+    y: Tensor
+    pixel_from_sky: Tensor
+    corner: Tensor
+    extent: Tensor
+    windows: list[Window | None]
+
+
+def _axis(like: Tensor, size: int) -> Tensor:
+    return torch.arange(size, dtype=like.dtype, device=like.device)
+
+
+def _ellipse(angle_deg: Tensor, major: Tensor, minor: Tensor) -> Tensor:
+    """(east, north) from the unit circle for a position angle east of north."""
+    angle = torch.deg2rad(angle_deg)
+    sin, cos = torch.sin(angle), torch.cos(angle)
+    return torch.stack(
+        (
+            torch.stack((sin * major, -cos * minor)),
+            torch.stack((cos * major, sin * minor)),
+        )
+    )
+
+
+def offset_sky(
+    lon: Tensor, lat: Tensor, east_arcsec: Tensor, north_arcsec: Tensor
+) -> tuple[Tensor, Tensor]:
+    """Sky position of an offset in the plane tangent at ``lon``, ``lat`` (degrees)."""
+    xi = torch.deg2rad(east_arcsec / 3600.0)
+    eta = torch.deg2rad(north_arcsec / 3600.0)
+    sin, cos = torch.sin(torch.deg2rad(lat)), torch.cos(torch.deg2rad(lat))
+    across = cos - eta * sin
+    new_lon = lon + torch.rad2deg(torch.atan2(xi, across))
+    new_lat = torch.rad2deg(torch.atan2(sin + eta * cos, torch.hypot(xi, across)))
+    return torch.remainder(new_lon, 360.0), new_lat
 
 
 def _real_rows(value: Any, *, name: str, device: torch.device) -> Tensor:
@@ -301,12 +354,10 @@ class SourceCatalogScene(SceneRepresentation):
             if not bool(torch.isfinite(basis).all()):
                 raise ValueError("spectral_basis must be finite")
         self.spectral_basis = basis
+        width = (
+            int(basis.shape[1]) if basis is not None else max(len(self.band_labels), 1)
+        )
         if coefficients is None:
-            width = (
-                int(basis.shape[1])
-                if basis is not None
-                else max(len(self.band_labels), 1)
-            )
             coefficient_matrix = self.lon.new_zeros((count, width))
         else:
             coefficient_matrix = _as_tensor(
@@ -314,7 +365,7 @@ class SourceCatalogScene(SceneRepresentation):
             )
             if coefficient_matrix.ndim == 1:
                 if count == 0:
-                    coefficient_matrix = coefficient_matrix.reshape(0, 0)
+                    coefficient_matrix = coefficient_matrix.reshape(0, width)
                 elif coefficient_matrix.numel() == count:
                     coefficient_matrix = coefficient_matrix[:, None]
                 else:
@@ -333,6 +384,7 @@ class SourceCatalogScene(SceneRepresentation):
             raise ValueError("coefficient width must match spectral_basis width")
         if basis is None and self.band_labels and width != len(self.band_labels):
             raise ValueError("per-band coefficient width must match band_labels")
+        self._coefficient_width = width
         default_slices = torch.stack(
             (
                 torch.arange(count, device=device, dtype=torch.int64) * width,
@@ -359,34 +411,20 @@ class SourceCatalogScene(SceneRepresentation):
         self.parameter_count = (
             0 if count == 0 else int(self.parameter_slices[:, 1].max().item())
         )
-        parameter_values = self.lon.new_zeros((self.parameter_count,))
-        assigned = torch.zeros(self.parameter_count, dtype=torch.bool, device=device)
-        for index in range(count):
-            start, stop = (
-                int(value) for value in self.parameter_slices[index].tolist()
+        # Later components overwrite the shared ones, so a difference shows on reading.
+        self.coefficients = self.lon.new_zeros((self.parameter_count,)).index_put(
+            (self._coefficient_index(),), coefficient_matrix
+        )
+        if not torch.equal(
+            self._coefficient_rows(self.coefficients), coefficient_matrix
+        ):
+            raise ValueError(
+                "shared parameter slices require identical initial coefficients"
             )
-            current = coefficient_matrix[index]
-            overlap = assigned[start:stop]
-            if bool(overlap.any()) and not bool(
-                torch.equal(parameter_values[start:stop][overlap], current[overlap])
-            ):
-                raise ValueError(
-                    "shared parameter slices require identical initial coefficients"
-                )
-            parameter_values[start:stop] = current
-            assigned[start:stop] = True
-        self.coefficients = parameter_values
 
+        self._support_follows_shape = support_radius_arcsec is None
         if support_radius_arcsec is None:
-            radius = self.lon.new_zeros(count)
-            radius[gaussian_rows] = 4.0 * gaussian[gaussian_rows, 0]
-            radius[sersic_rows] = 8.0 * sersic[sersic_rows, 0]
-            for index in (
-                torch.nonzero(template_rows, as_tuple=False).flatten().tolist()
-            ):
-                h, w = (int(value) for value in self.template_shapes[index].tolist())
-                sy, sx = self.template_pixel_scale_arcsec[index]
-                radius[index] = 0.5 * torch.sqrt((h * sy).square() + (w * sx).square())
+            radius = self._shape_support()
         else:
             radius = _as_tensor(
                 support_radius_arcsec, dtype=self.lon.dtype, device=device
@@ -467,6 +505,20 @@ class SourceCatalogScene(SceneRepresentation):
     def component_count(self) -> int:
         return int(self.lon.numel())
 
+    def _shape_support(self) -> Tensor:
+        """Default support radius (arcsec): 4 sigma, 8 half-light radii, or the
+        half-diagonal of a template."""
+        codes = self.morphology_codes
+        size = self.template_shapes.to(self.dtype) * self.template_pixel_scale_arcsec
+        radius = torch.zeros_like(self.lon)
+        for code, value in (
+            (GAUSSIAN_MORPHOLOGY, 4.0 * self.gaussian_parameters[:, 0]),
+            (SERSIC_MORPHOLOGY, 8.0 * self.sersic_parameters[:, 0]),
+            (TEMPLATE_MORPHOLOGY, 0.5 * torch.linalg.vector_norm(size, dim=1)),
+        ):
+            radius = torch.where(codes == code, value, radius)
+        return radius
+
     def component_parameters(self, index: int, values: Tensor | None = None) -> Tensor:
         start, stop = (int(value) for value in self.parameter_slices[index].tolist())
         state = self.coefficients if values is None else values
@@ -474,12 +526,16 @@ class SourceCatalogScene(SceneRepresentation):
             raise ValueError("parameter values must match scene.parameter_count")
         return state[start:stop]
 
+    def _coefficient_index(self) -> Tensor:
+        offsets = torch.arange(self._coefficient_width, device=self.device)
+        return self.parameter_slices[:, :1] + offsets
+
+    def _coefficient_rows(self, values: Tensor) -> Tensor:
+        """Packed ``values`` as ``(components, coefficient_width)``."""
+        return values[self._coefficient_index()]
+
     def spectral_weights(self, band_name: str | None) -> Tensor:
-        width = (
-            1
-            if self.component_count == 0
-            else int((self.parameter_slices[0, 1] - self.parameter_slices[0, 0]).item())
-        )
+        width = self._coefficient_width
         if self.spectral_basis is not None:
             if band_name not in self.band_labels:
                 return self.lon.new_zeros(width)
@@ -531,175 +587,139 @@ class SourceCatalogScene(SceneRepresentation):
         height, width = (int(value) for value in self.template_shapes[index].tolist())
         return self.template_data[start:stop].reshape(height, width)
 
-    def _pixel_scale_arcsec(self, wcs: WCS, x: Tensor, y: Tensor) -> float:
-        lon0, lat0 = wcs.pixel_to_world(x, y)
-        lonx, latx = wcs.pixel_to_world(x + 1.0, y)
-        lony, laty = wcs.pixel_to_world(x, y + 1.0)
-        cos_lat = torch.cos(torch.deg2rad(lat0)).abs().clamp_min(1.0e-8)
-        dx = torch.sqrt(((lonx - lon0) * cos_lat).square() + (latx - lat0).square())
-        dy = torch.sqrt(((lony - lon0) * cos_lat).square() + (laty - lat0).square())
-        return max(float(torch.minimum(dx, dy).detach().item()) * 3600.0, 1.0e-8)
-
-    def _bounds(
-        self, index: int, observation: FieldObservation
-    ) -> tuple[int, int, int, int] | None:
-        height, width = (int(value) for value in observation.image.shape)
-        wcs = WCS(observation.header).to(self.device)
-        x, y = wcs.world_to_pixel(self.lon[index], self.lat[index])
-        if not bool(torch.isfinite(x) & torch.isfinite(y)):
-            return None
-        scale = self._pixel_scale_arcsec(wcs, x, y)
-        halo_y, halo_x = psf_support_radius(observation.psf_spec)
-        intrinsic = float(self.support_radius_arcsec[index].detach().item()) / scale
-        radius_x = max(1, int(math.ceil(intrinsic)) + halo_x + 2)
-        radius_y = max(1, int(math.ceil(intrinsic)) + halo_y + 2)
-        x0 = max(0, int(math.floor(float(x.detach().item()))) - radius_x)
-        x1 = min(width, int(math.floor(float(x.detach().item()))) + radius_x + 2)
-        y0 = max(0, int(math.floor(float(y.detach().item()))) - radius_y)
-        y1 = min(height, int(math.floor(float(y.detach().item()))) + radius_y + 2)
-        if x0 >= x1 or y0 >= y1:
-            return None
-        return y0, y1, x0, x1
-
-    def _tangent_world(
-        self, index: int, east_arcsec: Tensor, north_arcsec: Tensor
-    ) -> tuple[Tensor, Tensor]:
-        cos_lat = torch.cos(torch.deg2rad(self.lat[index])).abs().clamp_min(1.0e-8)
-        lon = self.lon[index] + east_arcsec / (3600.0 * cos_lat)
-        lat = self.lat[index] + north_arcsec / 3600.0
-        return torch.remainder(lon, 360.0), lat
-
-    def _point_stamp(
+    def _project(
         self,
-        index: int,
-        wcs: WCS,
-        bounds: tuple[int, int, int, int],
-    ) -> Tensor:
-        y0, y1, x0, x1 = bounds
-        x, y = wcs.world_to_pixel(self.lon[index], self.lat[index])
-        response = bilinear_response(
-            (y1 - y0, x1 - x0),
-            (x - x0).reshape(1),
-            (y - y0).reshape(1),
-        )
-        return response.adjoint(torch.ones(1, dtype=x.dtype, device=x.device))
-
-    def _template_stamp(
-        self,
-        index: int,
-        wcs: WCS,
-        bounds: tuple[int, int, int, int],
+        observation: FieldObservation,
+        indices: Sequence[int] | None = None,
         *,
-        chunk_size: int | None,
-    ) -> Tensor:
-        y0, y1, x0, x1 = bounds
-        template = self._template(index)
-        height, width = template.shape
-        sy, sx = self.template_pixel_scale_arcsec[index]
-        yy, xx = torch.meshgrid(
-            torch.arange(height, dtype=self.dtype, device=self.device),
-            torch.arange(width, dtype=self.dtype, device=self.device),
-            indexing="ij",
-        )
-        east = (xx - 0.5 * (width - 1)) * sx
-        north = (yy - 0.5 * (height - 1)) * sy
-        lon, lat = self._tangent_world(index, east, north)
-        x, y = wcs.world_to_pixel(lon, lat)
-        response = bilinear_response(
-            (y1 - y0, x1 - x0),
-            x - x0,
-            y - y0,
-        )
-        normalized = (template / template.sum()).to(dtype=x.dtype)
-        return response.adjoint(normalized, chunk_size=chunk_size)
+        psf: ExposurePSF | None = None,
+        with_geometry: bool = False,
+    ) -> _Projection:
+        """Pixel positions, local geometry and stamps of components on an exposure.
 
-    def _centre_geometry(self, index: int, wcs: WCS) -> tuple[Tensor, Tensor, Tensor]:
-        """Centre pixel ``(x, y)`` and ``(2, 2)`` d(east, north arcsec)/d(x, y pixel).
-
-        The Jacobian is taken from the forward map at the centre pixel, so a source
-        whose centre has a pixel position needs no other world -> pixel inverse
-        (which may not converge near the edge of a distorted detector).
+        ``d(pixel) / d(sky)`` is NaN for components without a support radius unless
+        ``with_geometry`` asks for it.
         """
-        x, y = wcs.world_to_pixel(self.lon[index], self.lat[index])
-        sky_from_pixel = _sky_from_pixel_arcsec(
-            wcs, torch.stack((x, y)), self.lat[index].to(x.dtype)
-        )
-        return x, y, sky_from_pixel
-
-    def _gaussian_stamp(
-        self,
-        index: int,
-        wcs: WCS,
-        bounds: tuple[int, int, int, int],
-    ) -> Tensor:
-        y0, y1, x0, x1 = bounds
-        x, y, sky_from_pixel = self._centre_geometry(index, wcs)
-        jacobian = torch.linalg.inv(sky_from_pixel)
-        major, minor, angle_deg = self.gaussian_parameters[index]
-        angle = torch.deg2rad(angle_deg)
-        rotation = torch.stack(
-            (
-                torch.stack((torch.sin(angle), -torch.cos(angle))),
-                torch.stack((torch.cos(angle), torch.sin(angle))),
+        if observation.image.device != self.device:
+            raise ValueError("scene and observation must share a device")
+        wcs = _sky_wcs(observation.header).to(self.device)
+        height, width = (int(value) for value in observation.image.shape)
+        if indices is None:
+            lon, lat = self.lon, self.lat
+            support = self.support_radius_arcsec
+            indices = range(self.component_count)
+        else:
+            rows = torch.tensor(list(indices), dtype=torch.int64, device=self.device)
+            lon, lat = self.lon[rows], self.lat[rows]
+            support = self.support_radius_arcsec[rows]
+        x, y = wcs.world_to_pixel(lon, lat)
+        centre = torch.stack((x, y), dim=-1)
+        finite = torch.isfinite(centre).all(dim=-1)
+        geometry = centre.new_full((len(indices), 2, 2), float("nan"))
+        extended = torch.nonzero(
+            finite if with_geometry else finite & (support > 0), as_tuple=False
+        ).flatten()
+        reach = centre.new_zeros((len(indices), 2))
+        if extended.numel():
+            sky_from_pixel = _sky_from_pixel_arcsec(
+                wcs, centre[extended], lat[extended].to(x.dtype)
             )
+            geometry = geometry.index_put((extended,), torch.linalg.inv(sky_from_pixel))
+            # The support circle is an ellipse in pixels; its half-extent along a
+            # pixel axis is the norm of that row of d(pixel) / d(sky).
+            reach[extended] = torch.linalg.vector_norm(
+                geometry[extended].detach(), dim=-1
+            ) * support[extended, None].detach().to(x.dtype)
+        halo_y, halo_x = psf_support_radius(observation.psf_spec)
+        corner = _to(centre.detach(), "cpu", torch.float64)
+        extent = _to(reach, "cpu", torch.float64) + torch.tensor(
+            [float(halo_x), float(halo_y)], dtype=torch.float64
         )
-        covariance_sky = (
-            rotation
-            @ torch.diag(torch.stack((major.square(), minor.square())))
-            @ rotation.T
+        inside = finite.to("cpu") & torch.isfinite(extent).all(dim=-1)
+        # Positions far off the image would overflow int64 once they are floored.
+        limit = 4.0 * (height + width) + extent.amax(dim=-1, keepdim=True)
+        inside &= (corner.abs() <= limit).all(dim=-1)
+        corner = torch.where(inside[:, None], corner, torch.zeros_like(corner))
+        extent = torch.where(inside[:, None], extent, torch.zeros_like(extent))
+        base = torch.floor(corner)
+        margin = torch.ceil(extent) + _STAMP_MARGIN
+        low, high = base - margin, base + margin + 2.0
+        size = torch.tensor([width, height], dtype=torch.float64)
+        low = torch.minimum(low.clamp_min(0.0), size)
+        high = torch.minimum(high.clamp_min(0.0), size)
+        inside &= (low < high).all(dim=-1)
+        windows: list[Window | None] = [
+            (y0, y1, x0, x1) if keep else None
+            for keep, (x0, y0), (x1, y1) in zip(
+                inside.tolist(),
+                low.to(torch.int64).tolist(),
+                high.to(torch.int64).tolist(),
+                strict=True,
+            )
+        ]
+        return _Projection(
+            wcs=wcs,
+            psf=ExposurePSF(
+                observation.psf_spec, (height, width), dtype=x.dtype, device=x.device
+            )
+            if psf is None
+            else psf,
+            row={index: row for row, index in enumerate(indices)},
+            x=x,
+            y=y,
+            pixel_from_sky=geometry,
+            corner=corner,
+            extent=extent,
+            windows=windows,
         )
-        covariance = jacobian @ covariance_sky @ jacobian.T
-        inverse = torch.linalg.inv(covariance)
-        determinant = torch.linalg.det(covariance).clamp_min(
-            torch.finfo(self.dtype).tiny
-        )
-        yy, xx = torch.meshgrid(
-            torch.arange(y0, y1, dtype=self.dtype, device=self.device),
-            torch.arange(x0, x1, dtype=self.dtype, device=self.device),
-            indexing="ij",
-        )
-        offsets = torch.stack((xx - x, yy - y), dim=-1)
-        exponent = torch.einsum("...i,ij,...j->...", offsets, inverse, offsets)
-        return torch.exp(-0.5 * exponent) / (2.0 * torch.pi * torch.sqrt(determinant))
 
-    def _sersic_stamp(
+    def _render(
         self,
         index: int,
-        wcs: WCS,
-        bounds: tuple[int, int, int, int],
+        projection: _Projection,
+        window: Window,
+        *,
+        chunk_size: int | None = None,
+        shift: tuple[float, float] = (0.0, 0.0),
     ) -> Tensor:
-        y0, y1, x0, x1 = bounds
-        x, y, sky_from_pixel = self._centre_geometry(index, wcs)
-        yy, xx = torch.meshgrid(
-            torch.arange(y0, y1, dtype=self.dtype, device=self.device),
-            torch.arange(x0, x1, dtype=self.dtype, device=self.device),
-            indexing="ij",
-        )
-        offsets = torch.stack((xx - x, yy - y), dim=-1)
-        tangent = torch.einsum("ij,...j->...i", sky_from_pixel, offsets)
+        """Unit-flux image of one component on a window of the exposure.
+
+        ``shift`` moves its centre by ``(x, y)`` pixels.
+        """
+        row = projection.row[index]
+        x, y = projection.x[row] + shift[0], projection.y[row] + shift[1]
+        code = int(self.morphology_codes[index].item())
+        if code == POINT_MORPHOLOGY:
+            return projection.psf.points(
+                x.reshape(1), y.reshape(1), torch.ones_like(x).reshape(1), window
+            )
+        if code == TEMPLATE_MORPHOLOGY:
+            template = self._template(index)
+            height, width = template.shape
+            sy, sx = self.template_pixel_scale_arcsec[index]
+            north, east = torch.meshgrid(
+                sy * (_axis(template, height) - 0.5 * (height - 1)),
+                sx * (_axis(template, width) - 0.5 * (width - 1)),
+                indexing="ij",
+            )
+            lon, lat = offset_sky(self.lon[index], self.lat[index], east, north)
+            sample_x, sample_y = projection.wcs.world_to_pixel(
+                lon.reshape(-1), lat.reshape(-1)
+            )
+            weight = (template / template.sum()).to(dtype=sample_x.dtype)
+            return projection.psf.points(
+                sample_x, sample_y, weight.reshape(-1), window, chunk_size=chunk_size
+            )
+        pixel_from_sky = projection.pixel_from_sky[row]
+        if code == GAUSSIAN_MORPHOLOGY:
+            major, minor, angle_deg = self.gaussian_parameters[index]
+            root = pixel_from_sky @ _ellipse(angle_deg, major, minor).to(x.dtype)
+            return projection.psf.gaussian(x, y, root @ root.T, window)
         radius, axis_ratio, angle_deg, index_n = self.sersic_parameters[index]
-        angle = torch.deg2rad(angle_deg)
-        major = tangent[..., 0] * torch.sin(angle) + tangent[..., 1] * torch.cos(angle)
-        minor = -tangent[..., 0] * torch.cos(angle) + tangent[..., 1] * torch.sin(angle)
-        elliptical_radius = torch.sqrt(major.square() + (minor / axis_ratio).square())
-        bn = 2.0 * index_n - 1.0 / 3.0 + 4.0 / (405.0 * index_n)
-        profile = torch.exp(
-            -bn * ((elliptical_radius / radius).clamp_min(0).pow(1.0 / index_n) - 1.0)
+        root = _ellipse(angle_deg, radius, axis_ratio * radius).to(x.dtype)
+        return projection.psf.sersic(
+            x, y, pixel_from_sky @ root, index_n.to(x.dtype), window
         )
-        # Normalise analytically over the whole plane so stamps clipped by the
-        # image edge keep only their in-image flux fraction.
-        total_sky = (
-            2.0
-            * torch.pi
-            * axis_ratio
-            * radius.square()
-            * index_n
-            * torch.exp(
-                bn - 2.0 * index_n * torch.log(bn) + torch.lgamma(2.0 * index_n)
-            )
-        )
-        pixel_area = torch.linalg.det(sky_from_pixel).abs()
-        return profile * (pixel_area / total_sky)
 
     def render_component(
         self,
@@ -708,25 +728,19 @@ class SourceCatalogScene(SceneRepresentation):
         *,
         chunk_size: int | None = None,
     ) -> SourceStamp | None:
+        """Unit-flux image of one component, or ``None`` when it misses the image.
+
+        The stamp includes the flux that the PSF brings in from a source centred
+        outside the image.
+        """
         if index < 0 or index >= self.component_count:
             raise IndexError("component index is out of range")
-        if observation.image.device != self.device:
-            raise ValueError("scene and observation must share a device")
-        bounds = self._bounds(index, observation)
-        if bounds is None:
+        projection = self._project(observation, [index])
+        window = projection.windows[0]
+        if window is None:
             return None
-        wcs = WCS(observation.header).to(self.device)
-        code = int(self.morphology_codes[index].item())
-        if code == POINT_MORPHOLOGY:
-            data = self._point_stamp(index, wcs, bounds)
-        elif code == GAUSSIAN_MORPHOLOGY:
-            data = self._gaussian_stamp(index, wcs, bounds)
-        elif code == SERSIC_MORPHOLOGY:
-            data = self._sersic_stamp(index, wcs, bounds)
-        else:
-            data = self._template_stamp(index, wcs, bounds, chunk_size=chunk_size)
-        data = apply_psf_spec(data, observation.psf_spec)
-        y0, y1, x0, x1 = bounds
+        data = self._render(index, projection, window, chunk_size=chunk_size)
+        y0, y1, x0, x1 = window
         return SourceStamp(index, slice(y0, y1), slice(x0, x1), data)
 
     def render_observation(
@@ -747,13 +761,15 @@ class SourceCatalogScene(SceneRepresentation):
             .reshape(-1)
             .tolist()
         )
+        projection = self._project(observation, indices)
         for index in indices:
+            window = projection.windows[projection.row[index]]
+            if window is None:
+                continue
             flux = self.component_flux(index, observation.band_name, parameter_values)
-            stamp = self.render_component(index, observation, chunk_size=chunk_size)
-            if stamp is not None:
-                output[stamp.y_slice, stamp.x_slice] = (
-                    output[stamp.y_slice, stamp.x_slice] + flux * stamp.data
-                )
+            stamp = self._render(index, projection, window, chunk_size=chunk_size)
+            y0, y1, x0, x1 = window
+            output[y0:y1, x0:x1] = output[y0:y1, x0:x1] + flux * stamp
         return output.to(dtype=observation.image.dtype)
 
     def render_to_target(self, target: TargetRenderSpec, **kwargs: Any) -> Tensor:

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+
+import pytest
 import torch
 
 from torchsky.log_lambda import convolve_log_lambda, sigma_R_kms
@@ -9,8 +12,10 @@ from torchsky.redshift import C_KM_S
 
 
 def test_sigma_r_kms_matches_fwhm_definition() -> None:
-    r = torch.tensor(2000.0)
-    torch.testing.assert_close(sigma_R_kms(r), torch.tensor(C_KM_S / (2.355 * 2000.0)))
+    r = torch.tensor(2000.0, dtype=torch.float64)
+    half = 0.5 * C_KM_S / r
+    height = torch.exp(-0.5 * (half / sigma_R_kms(r)) ** 2)
+    torch.testing.assert_close(height, torch.tensor(0.5, dtype=torch.float64))
 
 
 def test_tiny_sigma_is_grid_identity() -> None:
@@ -19,20 +24,56 @@ def test_tiny_sigma_is_grid_identity() -> None:
     torch.testing.assert_close(out, flux)
 
 
-def test_kernel_has_unit_sum_and_optional_zero_mean() -> None:
-    flux = torch.ones(1, 128)
-    dln = 1.0e-4
-    sigma = 80.0
-    out = convolve_log_lambda(flux, dln, sigma, kernel_radius=12, zero_mean=True)
-    torch.testing.assert_close(out[:, 20:-20], flux[:, 20:-20], atol=1e-5, rtol=0)
-    line = torch.zeros(1, 256)
-    line[0, 128] = 1.0
-    broadened = convolve_log_lambda(
-        line, dln, sigma, kernel_radius=24, mean_kms=0.0, zero_mean=True
+def _line(centre: float, sigma: float, n: int = 401) -> torch.Tensor:
+    x = torch.arange(n, dtype=torch.float64) - n // 2
+    z = (x - centre) / sigma
+    return torch.exp(-0.5 * z * z) / (sigma * math.sqrt(2.0 * math.pi))
+
+
+@pytest.mark.parametrize("sigma", [0.0, 0.1, 0.3, 0.5, 0.9, 1.7, 2.0, 5.0, 30.0])
+@pytest.mark.parametrize("mean", [0.0, 0.3, 0.5, -2.7])
+def test_a_line_gets_the_width_and_shift_asked_for(sigma: float, mean: float) -> None:
+    dln = 1e-4
+    out = convolve_log_lambda(
+        _line(0.0, 2.0), dln, sigma_px=sigma, mean_kms=mean * C_KM_S * dln
     )
-    pixels = torch.arange(256, dtype=torch.float32)
-    mean_px = (pixels * broadened[0]).sum()
-    assert abs(float(mean_px) - 128.0) < 0.05
+    expected = _line(mean, math.hypot(2.0, sigma))
+    torch.testing.assert_close(out, expected, atol=2e-4 * float(expected.max()), rtol=0)
+    # One width per pixel takes the other path.
+    each = convolve_log_lambda(
+        _line(0.0, 2.0),
+        dln,
+        sigma_px=torch.full((401,), sigma, dtype=torch.float64),
+        mean_kms=mean * C_KM_S * dln,
+    )
+    torch.testing.assert_close(each, out, atol=1e-14, rtol=0)
+
+
+def test_kernel_is_differentiable_in_width_and_mean() -> None:
+    flux = _line(0.0, 2.0, 41)
+    sigma = torch.tensor([0.4, 1.99, 2.01], dtype=torch.float64, requires_grad=True)
+    mean = torch.tensor([3.0, -7.0, 11.0], dtype=torch.float64, requires_grad=True)
+
+    def forward(s: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
+        batch = flux.expand(3, 41)
+        return convolve_log_lambda(batch, 1e-4, sigma_px=s, mean_kms=m)
+
+    assert torch.autograd.gradcheck(forward, (sigma, mean))
+    each = torch.vmap(
+        lambda s: convolve_log_lambda(flux, sigma_px=s, kernel_radius=12)
+    )(sigma.detach())
+    batch = convolve_log_lambda(
+        flux.expand(3, 41), sigma_px=sigma.detach(), kernel_radius=12
+    )
+    torch.testing.assert_close(each, batch)
+
+
+def test_kernel_has_unit_sum() -> None:
+    flux = torch.ones(1, 128)
+    out = convolve_log_lambda(flux, 1.0e-4, 80.0, kernel_radius=12)
+    torch.testing.assert_close(out[:, 20:-20], flux[:, 20:-20], atol=1e-5, rtol=0)
+    with pytest.raises(ValueError, match="too small"):
+        convolve_log_lambda(flux, 1.0e-4, 1.0, kernel_radius=2, mean_kms=3e3)
 
 
 def test_convolve_log_lambda_adjoint() -> None:

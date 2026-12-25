@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any, cast
 
+import pytest
 import torch
 from torch import nn
 
@@ -337,18 +338,31 @@ def test_identifiability_report_restores_gates_and_scores_output_jacobians() -> 
     assert psf_report["output_jacobian"]["probes"] == 2
 
 
-def test_registered_image_stamps_centres_fractional_sources() -> None:
-    image = torch.zeros((15, 15), dtype=torch.float64)
-    image[7, 8] = 1.0
-    stamp = registered_image_stamps(
-        image,
-        torch.tensor([[7.5, 7.0]], dtype=torch.float64),
-        radius_px=2,
-    )[0]
+def test_registered_image_stamps_keep_the_shape_of_a_shifted_psf() -> None:
+    grid = torch.arange(31, dtype=torch.float64)
+    # The second source is as close to the corner as a stamp may be.
+    positions = torch.tensor([[15.5, 14.7], [8.0, 8.3]], dtype=torch.float64)
+    radius = 8
+    offsets = torch.arange(-radius, radius + 1, dtype=torch.float64)
+    for sigma, tolerance in ((1.2, 1.5e-2), (1.5, 1.0e-2), (2.5, 5.0e-3)):
 
-    torch.testing.assert_close(stamp[2, 2], torch.tensor(0.5, dtype=stamp.dtype))
-    torch.testing.assert_close(stamp[2, 3], torch.tensor(0.5, dtype=stamp.dtype))
-    torch.testing.assert_close(stamp.sum(), torch.tensor(1.0, dtype=stamp.dtype))
+        def profile(x: torch.Tensor) -> torch.Tensor:
+            return torch.exp(-0.5 * (x / sigma) ** 2)
+
+        expected = profile(offsets)[:, None] * profile(offsets)
+        for position in positions:
+            sky = 3.0
+            image = sky + profile(grid - position[1])[:, None] * profile(
+                grid - position[0]
+            )
+            stamp = registered_image_stamps(image, position[None], radius_px=radius)[0]
+            torch.testing.assert_close(stamp - sky, expected, rtol=0.0, atol=tolerance)
+            variance = ((stamp - sky) * offsets**2).sum() / (stamp - sky).sum()
+            assert float(variance.sqrt()) == pytest.approx(sigma, rel=1.0e-2)
+
+    # A source on a pixel centre is cut out as it is.
+    whole = registered_image_stamps(image, torch.tensor([[15.0, 14.0]]), radius_px=3)
+    torch.testing.assert_close(whole[0], image[11:18, 12:19])
 
 
 def test_field_training_stages_toggle_scene_background_psf_and_joint() -> None:

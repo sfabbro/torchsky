@@ -438,3 +438,41 @@ def test_weighting_gradient_and_device(compute_device) -> None:
     zero = vega_zero_point(moved)
     assert zero.device.type == compute_device.type
     assert float(zero.cpu()) == pytest.approx(float(vega_zero_point(band)), rel=1e-5)
+
+
+@pytest.mark.parametrize("output", ["mean_f_lambda", "f_nu_microjy", "ab_mag"])
+def test_batch_with_masks_matches_one_spectrum_at_a_time(output) -> None:
+    generator = torch.Generator().manual_seed(3)
+    wave = torch.linspace(4000.0, 7000.0, 301, dtype=torch.float64)
+    flux = 1e-17 * (1.0 + torch.rand(6, 301, generator=generator, dtype=torch.float64))
+    mask = torch.rand(6, 301, generator=generator) > 0.03
+    mask[0] = True
+    mask[1] = False
+    band = Passband(
+        torch.linspace(5000.0, 6000.0, 37, dtype=torch.float64),
+        torch.hann_window(37, periodic=False, dtype=torch.float64),
+    )
+    batch = synthetic_photometry(
+        wave, flux, band, mask=mask, output=output, min_coverage=0.5
+    )
+    for row in range(6):
+        # The sum over the runs of good samples, with the weight of each.
+        starts = [k for k in range(300) if mask[row, k] and mask[row, k + 1]]
+        total = weight = 0.0
+        for k in starts:
+            piece = synthetic_photometry(
+                wave[k : k + 2], flux[row, k : k + 2], band, min_coverage=0.0
+            )
+            if piece.valid:
+                total += float(piece.value * piece.coverage)
+                weight += float(piece.coverage)
+        assert float(batch.coverage[row]) == pytest.approx(weight, rel=1e-9, abs=1e-12)
+        assert bool(batch.valid[row]) == (weight >= 0.5)
+        if weight < 0.5:
+            assert torch.isnan(batch.value[row])
+        elif output == "mean_f_lambda":
+            assert float(batch.value[row]) == pytest.approx(total / weight, rel=1e-9)
+        single = synthetic_photometry(
+            wave, flux[row], band, mask=mask[row], output=output, min_coverage=0.5
+        )
+        torch.testing.assert_close(single.value, batch.value[row], equal_nan=True)

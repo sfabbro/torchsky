@@ -11,6 +11,7 @@ import torch
 from torch import Tensor
 
 from ..evidence import EvidenceSnapshot
+from .nuisance import _remove_modes
 
 
 @runtime_checkable
@@ -303,8 +304,14 @@ class LowRankCovariance:
             torch.eye(self.rank, dtype=factor.dtype, device=factor.device)
             + factor.T @ weighted_factor
         )
-        correction = weighted_factor @ torch.linalg.solve(system, factor.T @ weighted)
-        return (weighted - correction).reshape(self.variance.shape)
+        remaining, _ = _remove_modes(
+            weighted,
+            factor,
+            weighted_factor,
+            lambda rhs: torch.linalg.solve(system, rhs),
+            prior=True,
+        )
+        return remaining.reshape(self.variance.shape)
 
     def sample(
         self,

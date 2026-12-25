@@ -293,14 +293,14 @@ class SkyIndex:
             raise ValueError("max_radius_arcsec must be positive")
         native = native_knn(self._zones, lon, lat, None, k, cap)
         if native is not None:
-            nj, _ = native
-            found = nj >= 0
-            sep = torch.full((n, k), math.inf, dtype=lon.dtype, device=dev)
-            if bool(found.any()):
-                # Separations recomputed in torch (differentiable, same values as
-                # the torch path).
+            nj, sep = native
+            xyz = self._zones.xyz
+            if lon.requires_grad or lat.requires_grad or xyz.requires_grad:
+                # Separations of the pairs found, differentiable through the inputs.
+                found = nj >= 0
                 rows = torch.nonzero(found, as_tuple=True)[0]
-                right = self._zones.xyz[self._zones.inverse_order()[nj[found]]]
+                right = xyz[self._zones.inverse_order()[nj[found]]]
+                sep = torch.full((n, k), math.inf, dtype=lon.dtype, device=dev)
                 sep[found] = separation_arcsec(
                     unit_vectors(lon[rows], lat[rows]), right
                 )

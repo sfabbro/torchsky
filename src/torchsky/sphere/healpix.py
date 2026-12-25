@@ -297,7 +297,9 @@ def npix2nside(npix: int) -> int:
     if npix <= 0 or (npix % 12) != 0:
         raise ValueError("npix must be positive and divisible by 12")
     nside_sq = npix // 12
-    nside = int(math.isqrt(nside_sq))
+    # Valid values are powers of two, so the bit length gives the root (and
+    # torch.compile cannot trace math.isqrt on Python 3.15).
+    nside = 1 << ((nside_sq.bit_length() - 1) // 2)
     if nside * nside != nside_sq:
         raise ValueError("npix does not correspond to a valid HEALPix nside")
     _validate_nside(nside)

@@ -14,7 +14,7 @@ import torch
 import torchfits
 
 from ...instrument import InstrumentDescription, instrument_description
-from ...wcs import WCS
+from ...wcs.core import _sky_wcs
 from ..field.exposure_io import (
     ExposureFileData,
     _resolve_hdu,
@@ -92,7 +92,7 @@ class _HeaderWorld:
     """Detector-to-sky transform (full-detector, zero-based pixels; degrees) from a header solution."""
 
     def __init__(self, header: dict):
-        self._wcs = WCS(header)
+        self._wcs = _sky_wcs(header)
 
     def pixel_to_world(self, x: torch.Tensor, y: torch.Tensor):
         return self._wcs.pixel_to_world(x, y)

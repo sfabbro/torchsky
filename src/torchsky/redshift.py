@@ -23,6 +23,11 @@ from .device import _as_tensor, _to
 
 C_KM_S = 299792.458
 
+# The Sun in the rest frame of the CMB, toward Galactic (264.021, 48.253): Planck 2018 I,
+# https://arxiv.org/abs/1807.06205.
+_SUN_CMB_KM_S = 369.82
+_SUN_CMB_RADEC_DEG = (167.9419, -6.9443)
+
 V_KIND_KMS = 0
 V_KIND_REDSHIFT = 1
 V_KIND_BETA = 2
@@ -282,6 +287,42 @@ def zeta_berv_from_sky(ra_deg: float, dec_deg: float, tt_mjd: float) -> float:
     return float(zeta_from_beta(beta))
 
 
+def cmb_redshift_from_heliocentric(z: Any, ra_deg: Any, dec_deg: Any) -> Tensor:
+    """Redshift in the rest frame of the cosmic microwave background.
+
+    The Sun moves through this frame at ``β = v/c`` with ``v = 369.82 km/s`` (Planck
+    2018), so a source at the angle ``θ`` from its heading has ``1 + z_cmb =
+    (1 + z_helio) / (γ (1 - β cos θ))``. Galaxy catalogs list heliocentric redshifts,
+    and distance-redshift relations hold in the frame of the CMB. The two differ by up
+    to 0.0012 (1 + z), which is 0.03 mag of distance modulus at ``z = 0.1``.
+
+    Args:
+        z: Heliocentric redshifts.
+        ra_deg: ICRS right ascensions in degrees.
+        dec_deg: ICRS declinations in degrees.
+
+    Returns:
+        Redshifts in the frame of the CMB, with the dtype and device of ``z``.
+
+    Examples:
+        >>> import torch
+        >>> from torchsky.redshift import cmb_redshift_from_heliocentric
+        >>> z = torch.tensor([0.1, 0.1], dtype=torch.float64)
+        >>> z_cmb = cmb_redshift_from_heliocentric(z, [150.1, 352.5], [2.2, -0.3])
+        >>> [round(value, 5) for value in z_cmb.tolist()]
+        [0.10128, 0.09866]
+    """
+    from .wcs.frames import radec_to_unit
+
+    z = _as_tensor(z)
+    source, heading = radec_to_unit(ra_deg, dec_deg), radec_to_unit(*_SUN_CMB_RADEC_DEG)
+    beta = _SUN_CMB_KM_S / C_KM_S
+    along = beta * (source * heading.to(source)).sum(-1)
+    # The factor of 1 + z minus one, without the cancellation of the difference.
+    change = (math.sqrt(1.0 - beta**2) - 1.0 + along) / (1.0 - along)
+    return z + (1.0 + z) * _to(change, device=z.device, dtype=z.dtype)
+
+
 def dimming_f_lambda(one_plus_z: Tensor | float) -> Tensor:
     """``F_λ`` density dimming ``1 / (1+z)``."""
     factor = _require_one_plus_z(torch.as_tensor(one_plus_z))
@@ -352,6 +393,7 @@ __all__ = [
     "apply_redshift",
     "apply_redshift_f_lambda",
     "beta_from_redshift",
+    "cmb_redshift_from_heliocentric",
     "compose_rapidities",
     "convert_velocity_kind",
     "dimming_f_lambda",

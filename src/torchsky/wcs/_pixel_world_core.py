@@ -154,21 +154,14 @@ class _PixelWorldCoreMixin:
             x1, y1 = self._apply_det2im_forward(x1, y1)
         rel_x = x1 - self._crpix0
         rel_y = y1 - self._crpix1
-        if self.sip is not None:
-            rel_x, rel_y = self.sip.distort(rel_x, rel_y)
-        if self.cpdis1 is not None or self.cpdis2 is not None:
-            rel_x, rel_y = self._apply_cpdis_forward(rel_x, rel_y)
-        return rel_x, rel_y
+        return self._distort(rel_x, rel_y)
 
     def _pixels_from_intermediate(
         self, xi: Tensor, eta: Tensor, origin: float
     ) -> Tuple[Tensor, Tensor]:
         """CD inverse, SIP, lookup distortions, CRPIX, and pixel-affine correction."""
         rel_x, rel_y = self._apply_cd_inv_rel_2d(xi, eta)
-        if self.cpdis1 is not None or self.cpdis2 is not None:
-            rel_x, rel_y = self._apply_cpdis_inverse(rel_x, rel_y)
-        if self.sip is not None:
-            rel_x, rel_y = self.sip.invert_distortion(rel_x, rel_y)
+        rel_x, rel_y = self._undistort(rel_x, rel_y)
         x1 = rel_x + self._crpix0
         y1 = rel_y + self._crpix1
         if self.det2im1 is not None or self.det2im2 is not None:

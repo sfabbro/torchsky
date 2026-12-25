@@ -12,6 +12,19 @@ from ..device import _as_tensor
 _POINT_WIDTH = 1.0e-6
 
 
+#: Positions this close below a pixel edge count as being on it.
+EDGE_TOLERANCE = 1.0e-4
+
+
+def nearest_pixel(position: Tensor) -> Tensor:
+    """Index, as a float, of the pixel ``[i - 0.5, i + 0.5)`` that holds a position.
+
+    Images offset by exactly half a pixel put every centre on an edge. Rounding halves to
+    even would then skip every other pixel, and round-off would pick one side at random.
+    """
+    return torch.floor(position + (0.5 + EDGE_TOLERANCE))
+
+
 def box_overlap_taps(center: Tensor, width: Tensor | float) -> tuple[Tensor, Tensor]:
     """Overlap fractions of boxes ``[center - width/2, center + width/2]`` with pixels.
 

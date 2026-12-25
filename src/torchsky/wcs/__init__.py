@@ -112,6 +112,8 @@ from .temporal import TemporalWCS
 from .semantics import AxisSpec, DomainSpec, Epoch, FrameSpec, TimeSpec, UnitSpec
 from .frames import (
     CelestialFrameBiasWarning,
+    ClosestApproach,
+    closest_approach,
     convert_celestial,
     ecliptic_to_icrs,
     galactic_to_icrs,
@@ -154,6 +156,7 @@ from .gwcs_sampling import (
 )
 from .coords import transform
 from .iau2006 import (
+    apply_annual_parallax,
     apply_dcr,
     apply_ephemeris_offset,
     apply_refraction,
@@ -298,6 +301,9 @@ __all__ = [
     "transform",
     "precess_fk5",
     "photometric_log_residuals",
+    "apply_annual_parallax",
+    "ClosestApproach",
+    "closest_approach",
     "propagate_proper_motion",
     "propagate_proper_motion_with_jacobian",
     "propagate_space_motion",

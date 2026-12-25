@@ -50,6 +50,7 @@ from .forwarding import (
     call_render_bandpass_distribution as _call_render_bandpass_distribution,
     call_scalar_field_forward as _call_scalar_field_forward,
 )
+from .losses import _nonzero
 from .observation_ops import (
     apply_exposure_pose_to_sky_grid as _apply_exposure_pose_to_sky_grid,
     coordinate_grid as _coordinate_grid,
@@ -622,7 +623,7 @@ def _render_spatially_integrated_distribution(
     )
     return (
         output_mean.to(dtype=image.dtype),
-        torch.log(torch.clamp(output_var, min=1.0e-8)).to(dtype=image.dtype),
+        torch.log(_nonzero(output_var)).to(dtype=image.dtype),
     )
 
 
@@ -757,7 +758,7 @@ def render_field_observation_distribution(
                 weights,
                 mode=variance_mode,
             )
-            logvar = torch.log(torch.clamp(var, min=1.0e-8))
+            logvar = torch.log(_nonzero(var))
         else:
             raise ValueError(
                 "field model does not provide an explicit predictive distribution"
@@ -770,7 +771,7 @@ def render_field_observation_distribution(
         variance = _propagate_psf_variance(
             torch.exp(logvar), observation.psf_spec, variance_mode
         )
-        logvar = torch.log(torch.clamp(variance, min=1.0e-8))
+        logvar = torch.log(_nonzero(variance))
     if operator_bundle.background is not None:
         mean = apply_background_components(
             mean,
@@ -899,7 +900,7 @@ def render_field_samples_distribution(
             weights,
             mode=variance_mode,
         )
-        return mean, torch.log(torch.clamp(var, min=1.0e-8))
+        return mean, torch.log(_nonzero(var))
     raise ValueError("field model does not provide an explicit predictive distribution")
 
 

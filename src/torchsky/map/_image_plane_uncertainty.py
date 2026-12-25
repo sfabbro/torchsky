@@ -10,7 +10,7 @@ import torch
 from torch import Tensor
 from torchfits import read
 
-from ..wcs import WCS
+from ..wcs.core import _sky_wcs
 
 # Header probe for area scaling: recoverable failures when reading metadata only.
 from .observation import (
@@ -32,10 +32,10 @@ from .operators.image_grid import (
     validate_image_plane_2d,
 )
 from .operators.pixel_area import (
-    pixel_area_sr_map,
+    pixel_area_arcsec2_map,
     representative_pixel_area_sr,
 )
-from .operators.mask_weight import load_image_observation_dq
+from .operators.mask_weight import _full_precision, load_image_observation_dq
 from .quality import DQPolicy
 from .windowing import (
     _LARGE_TAN_WINDOWING_EDGE_SAMPLES,  # noqa: F401
@@ -59,6 +59,7 @@ from .calibration import (  # noqa: F401 - re-exported helpers
     _should_apply_surface_brightness_area_scaling,
 )
 
+from ._noise_units import in_noise_units, restore_variances
 from .image_plane_common import (
     _resolve_map_device,
     _validated_drizzle_pixfrac,
@@ -130,7 +131,7 @@ def _propagate_observation_dq(
     out_device = device if output_device is None else output_device
     H, W = int(target_shape[0]), int(target_shape[1])
     output = torch.zeros(target_shape, dtype=torch.int64, device=out_device)
-    full_target_wcs = WCS(target_header)
+    full_target_wcs = _sky_wcs(target_header)
     if tile_hw is None:
         tiles = [(0, H, 0, W)]
     else:
@@ -162,7 +163,7 @@ def _propagate_observation_dq(
         if flags.numel():
             for value in torch.unique(flags).tolist():
                 present |= int(value)
-        source_wcs = WCS(observation_header)
+        source_wcs = _sky_wcs(observation_header)
         footprint = (
             _obs_target_footprint(
                 source_wcs, (int(image.shape[0]), int(image.shape[1])), full_target_wcs
@@ -404,17 +405,17 @@ def _propagate_aperture_uncertainty(
         dict(result.header), target_shape, overrides=None
     )
     if value_semantics == "flux":
-        target_area_sr = pixel_area_sr_map(
-            WCS(header_dict), target_shape, device=map_device
+        target_area = pixel_area_arcsec2_map(
+            _sky_wcs(header_dict), target_shape, device=map_device
         ).to(dtype=torch.float32)
-        normalization = map_weight * torch.square(target_area_sr)
+        normalization = map_weight * torch.square(target_area)
         linear_form_weight = torch.where(
             normalization > 0.0,
-            aperture * target_area_sr / normalization,
+            aperture * target_area / normalization,
             torch.zeros_like(aperture),
         )
     else:
-        target_area_sr = None
+        target_area = None
         linear_form_weight = torch.where(
             map_weight > 0.0,
             aperture / map_weight,
@@ -443,7 +444,9 @@ def _propagate_aperture_uncertainty(
             "MapResult area-scaling provenance does not match the aperture operator"
         )
     full_representative_area_sr = (
-        representative_pixel_area_sr(WCS(header_dict), target_shape, device=map_device)
+        representative_pixel_area_sr(
+            _sky_wcs(header_dict), target_shape, device=map_device
+        )
         if apply_area_scaling
         else None
     )
@@ -507,7 +510,7 @@ def _propagate_aperture_uncertainty(
             source_weight=source_weight,
             operator_bundle=prepared.operator_bundle,
         )
-        source_wcs = WCS(observation_header)
+        source_wcs = _sky_wcs(observation_header)
         source_gradient = torch.zeros_like(source_image)
         for y0, y1, x0, x1 in active_tiles:
             aperture_tile = linear_form_weight[y0:y1, x0:x1]
@@ -594,6 +597,7 @@ def _propagate_aperture_uncertainty(
     )
 
 
+@in_noise_units(restore_variances)
 def _propagate_observation_variance_components(
     observations: Sequence[Observation],
     *,
@@ -610,7 +614,7 @@ def _propagate_observation_variance_components(
     if not (has_poisson or has_rnoise or has_flat):
         return None, None, None
 
-    target_wcs = WCS(target_header)
+    target_wcs = _sky_wcs(target_header)
     prepared_target = _core_mod._prepare_target(
         header=target_header,
         target_wcs=target_wcs,
@@ -635,21 +639,15 @@ def _propagate_observation_variance_components(
             if comp is None:
                 comp_t = torch.zeros_like(image_dev)
             elif isinstance(comp, Tensor):
-                comp_t = _to(
-                    validate_image_plane_2d(comp), device=device, dtype=torch.float32
-                )
+                comp_t = _full_precision(validate_image_plane_2d(comp), device)
             else:
                 comp_raw, _ = read(
                     str(comp), hdu=obs.hdu, return_header=True, device=read_dev
                 )
-                comp_t = _to(
-                    validate_image_plane_2d(comp_raw),
-                    device=device,
-                    dtype=torch.float32,
-                )
-            source_wcs = WCS(header_dict_obs)
+                comp_t = _full_precision(validate_image_plane_2d(comp_raw), device)
+            source_wcs = _sky_wcs(header_dict_obs)
             s_eff = _effective_observation_photometric_scale(obs, header_dict_obs)
-            calibrated_variance = comp_t * float(s_eff) ** 2
+            calibrated_variance = (comp_t * float(s_eff) ** 2).to(dtype=torch.float32)
             prepared_observation = _core_mod.prepare_image_observation_data(
                 obs,
                 image_dev,
@@ -659,15 +657,18 @@ def _propagate_observation_variance_components(
                 apply_calibration_fn=_apply_observation_calibration,
                 background_estimator=None,
             )
-            source_term = torch.square(
-                prepared_observation.source_weight
-            ) * torch.where(
-                torch.isfinite(calibrated_variance) & (calibrated_variance >= 0.0),
-                calibrated_variance,
-                torch.zeros_like(calibrated_variance),
+            source_weight = prepared_observation.source_weight
+            # Weight times variance first: the square of a weight can leave float32.
+            source_term = source_weight * (
+                source_weight
+                * torch.where(
+                    torch.isfinite(calibrated_variance) & (calibrated_variance >= 0.0),
+                    calibrated_variance,
+                    torch.zeros_like(calibrated_variance),
+                )
             )
             if value_semantics == "flux":
-                src_area = pixel_area_sr_map(
+                src_area = pixel_area_arcsec2_map(
                     source_wcs,
                     (int(comp_t.shape[0]), int(comp_t.shape[1])),
                     device=device,
@@ -745,8 +746,8 @@ def _propagate_observation_variance_components(
                     var_num[y0:y1, x0:x1].add_(squared.variance_weight)
                     var_den[y0:y1, x0:x1].add_(actual.weight)
         if value_semantics == "flux":
-            assert prepared_target.pixel_area_sr is not None
-            target_area_squared = torch.square(prepared_target.pixel_area_sr)
+            assert prepared_target.pixel_area is not None
+            target_area_squared = torch.square(prepared_target.pixel_area)
             var_num = var_num / torch.clamp(
                 target_area_squared,
                 min=torch.finfo(target_area_squared.dtype).tiny,
@@ -755,13 +756,12 @@ def _propagate_observation_variance_components(
                 target_area_squared,
                 min=torch.finfo(target_area_squared.dtype).tiny,
             )
-        safe_den_sq = torch.clamp(
-            torch.square(var_den), min=torch.finfo(var_den.dtype).tiny
+        covered = var_den > 0.0
+        safe_den = torch.where(covered, var_den, 1.0)
+        # Divide twice: the square of an inverse variance can leave float32.
+        return torch.where(
+            covered, var_num / safe_den / safe_den, torch.zeros_like(var_num)
         )
-        output = torch.where(
-            var_den > 0.0, var_num / safe_den_sq, torch.zeros_like(var_num)
-        )
-        return output
 
     vp = _accumulate_component("var_poisson") if has_poisson else None
     vr = _accumulate_component("var_rnoise") if has_rnoise else None

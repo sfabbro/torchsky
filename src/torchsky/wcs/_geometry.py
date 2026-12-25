@@ -9,12 +9,33 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 from torch import Tensor
-from ..device import _as_tensor
+from ..device import _as_tensor, _to
 from .spectral import _SPECTRAL_HEADER_KEYS
 
 if TYPE_CHECKING:
+    from .core import WCS
     from .sip import SIP
     from .tabular import _CoupledFitsLookup
+
+
+def _unit_vectors(lon_deg: Tensor, lat_deg: Tensor) -> Tensor:
+    lon, lat = torch.deg2rad(lon_deg), torch.deg2rad(lat_deg)
+    cos_lat = torch.cos(lat)
+    return torch.stack(
+        (cos_lat * torch.cos(lon), cos_lat * torch.sin(lon), torch.sin(lat)), dim=-1
+    )
+
+
+def _spherical_triangle_area(a: Tensor, b: Tensor, c: Tensor) -> Tensor:
+    """Solid angle (sr) of triangles between unit vectors (Van Oosterom-Strackee)."""
+    # The triple product uses edge vectors, the exact
+    # identity a.(b x c) = a.((b - a) x (c - a)): for a sub-arcsecond pixel
+    # a.(b x c) is ~1e-13 formed from O(1) products, so rounding in the corner
+    # vectors alone gave ~1e-4 relative error; the edges keep it near 1e-9.
+    numerator = torch.abs(torch.sum(a * torch.linalg.cross(b - a, c - a), dim=-1))
+    denominator = 1.0 + torch.sum(a * b, dim=-1)
+    denominator = denominator + torch.sum(b * c, dim=-1) + torch.sum(c * a, dim=-1)
+    return 2.0 * torch.atan2(numerator, denominator)
 
 
 class _GeometryMixin:
@@ -37,6 +58,7 @@ class _GeometryMixin:
         def world_n_dim(self) -> int: ...
         def _wcs_coord_dtype(self, device: torch.device) -> torch.dtype: ...
         def pixel_to_world(self, *args: Any, **kwargs: Any) -> Any: ...
+        def _float64_view(self) -> WCS: ...
 
     @property
     def pixel_bounds(self) -> list[tuple[float, float]] | None:
@@ -214,7 +236,10 @@ class _GeometryMixin:
         *,
         unit: str = "deg2",
     ) -> Tensor:
-        """Compute exact 2D per-pixel spherical solid-angle map ``Omega(y, x)``.
+        """Solid angle of every pixel, ``Omega(y, x)``.
+
+        The area of the spherical quadrilateral between the corners of a pixel, in
+        float64. It is NaN where a corner is off the projection.
 
         Parameters
         ----------
@@ -231,30 +256,26 @@ class _GeometryMixin:
             raise ValueError(
                 "shape=(height, width) must be provided when WCS has no NAXIS1/NAXIS2"
             )
-        dt = self._wcs_coord_dtype(self.device)
-        y_1d = torch.arange(height, dtype=dt, device=self.device)
-        x_1d = torch.arange(width, dtype=dt, device=self.device)
-        yy, xx = torch.meshgrid(y_1d, x_1d, indexing="ij")
-        ra_xp, dec_xp = self.pixel_to_world(xx + 0.5, yy)
-        ra_xm, dec_xm = self.pixel_to_world(xx - 0.5, yy)
-        ra_yp, dec_yp = self.pixel_to_world(xx, yy + 0.5)
-        ra_ym, dec_ym = self.pixel_to_world(xx, yy - 0.5)
-        _, dec_c = self.pixel_to_world(xx, yy)
-        cos_dec = torch.cos(torch.deg2rad(dec_c)).clamp_min(1e-12)
-
-        dra_dx = (torch.remainder(ra_xp - ra_xm + 180.0, 360.0) - 180.0) * cos_dec
-        ddec_dx = dec_xp - dec_xm
-        dra_dy = (torch.remainder(ra_yp - ra_ym + 180.0, 360.0) - 180.0) * cos_dec
-        ddec_dy = dec_yp - dec_ym
-        area_deg2 = torch.abs(dra_dx * ddec_dy - ddec_dx * dra_dy)
         unit_norm = unit.strip().lower()
         if unit_norm in {"deg2", "deg^2", "deg**2"}:
-            return area_deg2
-        if unit_norm in {"arcsec2", "arcsec^2", "arcsec**2"}:
-            return area_deg2 * (3600.0 * 3600.0)
-        if unit_norm in {"sr", "steradian", "steradians"}:
-            return area_deg2 * ((math.pi / 180.0) ** 2)
-        raise ValueError("unit must be one of 'deg2', 'arcsec2', or 'sr'")
+            per_sr = math.degrees(1.0) ** 2
+        elif unit_norm in {"arcsec2", "arcsec^2", "arcsec**2"}:
+            per_sr = math.degrees(3600.0) ** 2
+        elif unit_norm in {"sr", "steradian", "steradians"}:
+            per_sr = 1.0
+        else:
+            raise ValueError("unit must be one of 'deg2', 'arcsec2', or 'sr'")
+        wcs = self._float64_view()._longitude_first()
+        y, x = torch.meshgrid(
+            torch.arange(height + 1, dtype=torch.float64, device=wcs.device) - 0.5,
+            torch.arange(width + 1, dtype=torch.float64, device=wcs.device) - 0.5,
+            indexing="ij",
+        )
+        corner = _unit_vectors(*wcs.pixel_to_world(x, y))
+        first, last = corner[:-1, :-1], corner[1:, 1:]
+        area = _spherical_triangle_area(first, corner[:-1, 1:], last)
+        area = area + _spherical_triangle_area(first, last, corner[1:, :-1])
+        return _to(area * per_sr, self.device, self._wcs_coord_dtype(self.device))
 
 
 class _HeaderIOMixin:

@@ -27,7 +27,7 @@ from ..renderers.image import zscale_limits
 from ._safe_path import resolve_under_root
 
 if TYPE_CHECKING:
-    from ...wcs import WCS
+    from ...wcs.core import WCS
 
 router = APIRouter()
 
@@ -94,7 +94,7 @@ def _register_survey_sync(
     The survey ID is used as the prefix for all subsequent tile requests.
     """
     from torchfits import read_shape, read_tensor as read_image
-    from ...wcs import WCS
+    from ...wcs.core import _sky_wcs
 
     root: Path = request.app.state.root_dir
     abs_path = str(resolve_under_root(root, path))
@@ -142,7 +142,7 @@ def _register_survey_sync(
 
     try:
         tensor, header = read_image(abs_path, hdu=hdu, return_header=True)
-        wcs = WCS(dict(header))
+        wcs = _sky_wcs(dict(header))
         max_order = compute_hips_order(wcs, (h, w))
 
         if vmin is None or vmax is None:

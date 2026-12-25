@@ -1,0 +1,296 @@
+# The Learned Prior
+
+!!! warning "Experimental surface"
+    `torchsky.experimental.learned` is under test. Names, signatures and
+    behaviour may change or disappear without a deprecation period, and no
+    stable namespace re-exports it.
+
+One line turns the exposures of any telescopes into a sky, in all their filters at
+once, with an error in every cell:
+
+```python
+# fragment: `exposures` and `target` as in the guide to records
+from torchsky.experimental.learned import Learned
+from torchsky.experimental.record import gather, infer
+
+sky = infer(gather(exposures, target), Learned())
+```
+
+[`Learned`](../reference/experimental-learned.md#torchsky.experimental.learned.Learned) is a
+prior for a [record](records.md). Two small networks hold what public exposures have
+taught them about skies: how light is spread over scales and filters, and how far to trust
+a value. The weights are the same for every place, scale, filter and telescope. No
+catalogue, no simulation and no finished image went into them.
+
+## Choose a Prior
+
+| You want | Prior |
+|---|---|
+| The least error from the exposures that you have, and to know that error | [`Learned`](../reference/experimental-learned.md#torchsky.experimental.learned.Learned) |
+| A filter that nobody has observed yet, from the others | [`Learned`](../reference/experimental-learned.md#torchsky.experimental.learned.Learned) |
+| An image that depends on your exposures and nothing else | [`Positive`](../reference/experimental-record.md#torchsky.experimental.record.Positive) |
+| To start from a sky of your own, such as a fitted model or last year's | [`Around`](../reference/experimental-record.md#torchsky.experimental.record.Around) |
+
+## How It Works
+
+1. **A tree of scales.** The maps of the record are summed four by four, again and again,
+   until one cell covers the whole map. From this level to the finest, the first network
+   says how far the light of a cell may be from what the coarser cells say. The data then
+   decide, with the exact rule for two Gaussians. A cell that the exposures cover only in
+   part counts for less, the more so the brighter it is. The coarse levels are read from
+   four sides and averaged, because the sky has no preferred direction.
+2. **All filters together.** After each level, every filter hears what the others say of
+   it, through a prior of spectra that is learned too. It keeps its own colour from level
+   to level, so a line or a star among dust can differ from what the others tell.
+3. **One exact solve.** The result is compared with the data through the blur of every
+   exposure, with the photon noise of the light found. It may move by the error that the
+   first network states, and a source as a whole by about a third of its light.
+4. **The error.** The second network says how much of this last step to take in every
+   cell, and how wrong the solve is. The error of the result goes from the one that the
+   first network states to that one, just as the sky does.
+
+Bands are told apart by a short description of the instrument alone: wavelength, width of
+the filter, blur and noise. So the networks also take filters and telescopes that they
+have not seen. An instrument that is further out than any of the training is described to
+them as the nearest that they know.
+
+## A First Sky
+
+Three exposures in each of two filters see a few stars and a galaxy. The sky has a smaller
+error than the best image without a prior, and says how large it is.
+
+<!-- docs: run -->
+```python
+import math
+
+import torch
+
+from torchsky.experimental.learned import Learned
+from torchsky.experimental.record import Exposure, Positive, Response, gather, infer
+from torchsky.map import Target
+from torchsky.wcs import WCS
+
+CELL, PIXEL, NOISE = 0.03, 0.06, 0.05  # arcsec; arcsec; MJy/sr, of one value
+WIDTH = {"F277W": 0.046, "F444W": 0.062}  # arcsec, standard deviation of the blur
+# of each source: place in arcsec, light in F277W and in F444W, and its own width in arcsec
+SOURCES = ((-1.2, 0.8, 0.02, 0.01, 0.0), (0.9, -0.5, 0.01, 0.02, 0.0), (0.3, 1.1, 0.06, 0.09, 0.3))
+
+
+def header(pitch, size, turn=0.0):
+    c, s = (pitch / 3600 * f(math.radians(turn)) for f in (math.cos, math.sin))
+    return {
+        "NAXIS": 2, "NAXIS1": size, "NAXIS2": size,
+        "CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN",
+        "CRPIX1": (size + 1) / 2, "CRPIX2": (size + 1) / 2, "CRVAL1": 150.0, "CRVAL2": 2.0,
+        "CD1_1": -c, "CD1_2": s, "CD2_1": s, "CD2_2": c,
+    }
+
+
+target = Target(header(CELL, 192))
+
+
+def light(band, x, y):
+    """The blurred sky at the cells (x, y) of the target, in MJy/sr."""
+    total = torch.zeros_like(x)
+    for at_x, at_y, *flux, width in SOURCES:
+        square = WIDTH[band] ** 2 + width**2
+        away = ((x - 95.5) * CELL - at_x) ** 2 + ((y - 95.5) * CELL - at_y) ** 2
+        peak = flux[list(WIDTH).index(band)] / (2 * math.pi * square)
+        total += peak * torch.exp(-away / 2 / square)
+    return total
+
+
+def expose(band, i):
+    """One exposure, turned by its own angle. The pixels are read as points of the blurred sky."""
+    wcs = WCS(header(PIXEL, 110, 25.0 * i))
+    v, u = torch.meshgrid(*[torch.arange(110, dtype=torch.float64)] * 2, indexing="ij")
+    x, y = target.wcs.world_to_pixel(*wcs.pixel_to_world(u, v))
+    data = light(band, x, y).float()
+    photon = NOISE**2  # the variance that a unit of light adds
+    variance = torch.full_like(data, NOISE**2)
+    noise = torch.randn(data.shape, generator=torch.Generator().manual_seed(i))
+    data = data + (variance + photon * data).sqrt() * noise
+    r = torch.arange(-9, 10) * CELL / WIDTH[band]
+    blur = torch.exp(-(r**2) / 2)[:, None] * torch.exp(-(r**2) / 2)  # on the cells of the target
+    return Exposure(data, variance, wcs, Response(blur[None] / blur.sum()), band, photon=photon)
+
+
+exposures = [expose(band, i) for band in WIDTH for i in range(3)]
+record = gather(exposures, target)
+sky = infer(record, Learned())
+
+y, x = torch.meshgrid(*[torch.arange(192, dtype=torch.float64)] * 2, indexing="ij")
+inner = (slice(24, -24), slice(24, -24))
+for band in WIDTH:
+    truth = light(band, x, y)[inner]
+    mean, variance = (m[inner] for m in sky.image(band))
+    error = (mean - truth).square().mean()
+    best = min(
+        (infer(record, Positive(n)).image(band)[0][inner] - truth).square().mean()
+        for n in (10, 40, 160)
+    )
+    assert error < 0.5 * best  # the best of three images that are never negative
+    assert error < 1.5 * variance.mean()  # and no larger than it says
+```
+
+## On Real Exposures
+
+[An example](../published-examples/jwst_learned_sky.py) makes one sky of the galaxy
+cluster SMACS 0723 from nine JWST exposures, three in each of F277W, F356W and F444W. The
+first sky corrects the pointing and the background of every exposure and finds its cosmic
+rays. The second one is made about the first, because the galaxies here are bright.
+
+```python
+# fragment: `given` holds the exposures, cut from the files of the archive
+sky = infer(gather(given, target), Learned())
+given, moved = calibrate(given, sky, gain_error=0.01, reject=8.0)
+sky = infer(gather(given, target, sky=sky), Learned())
+```
+
+![One exposure per filter, the sky from three exposures per filter, and its error in per cent of the light](../assets/gallery/examples/jwst_learned_sky.png)
+
+JWST's long-wave exposures also share noise that stays on the pixels of the detector. If you
+have whole arrays instead of cutouts,
+[`whiten`](records.md#take-out-noise-that-stays-on-the-detector) takes it out before the second
+sky.
+
+A fourth exposure of each filter, which no step has read, tells how good the sky is. The
+mean square of what the sky leaves in it is 1.16 to 1.41 times that of the noise, where the
+light is more than five times the noise. The best of three images that know only that
+nothing is negative leaves 1.44 to 2.08 times.
+
+## How Well It Does
+
+The table compares it with classical skies, in F277W, on three JWST fields that no
+training has read. It gives the squared error of the sky over that of the best classical
+one, by the signal-to-noise ratio of a cell. Below 1 the learned prior is better.
+
+| Field | Exposures | Below 1 | 1 to 3 | 3 to 10 | 10 to 50 | 50 to 200 | Above 200 |
+|---|---|---|---|---|---|---|---|
+| SMACS 0723, a cluster of galaxies | 1 | 0.46 | 0.62 | 0.78 | 0.88 | 0.85 | 0.92 |
+| SMACS 0723, a cluster of galaxies | 4 | 0.40 | 0.56 | 0.52 | 0.41 | 0.28 | 0.27 |
+| NGDEEP, blank sky | 1 | 0.72 | 0.70 | 0.73 | 0.63 | 0.36 | 0.63 |
+| NGDEEP, blank sky | 4 | 0.63 | 0.69 | 0.68 | 0.75 | 0.84 | 0.52 |
+| Stephan's Quintet, nearby galaxies | 1 | 0.33 | 0.63 | 0.78 | 0.84 | 0.91 | 1.08 |
+| Stephan's Quintet, nearby galaxies | 3 | 0.30 | 0.66 | 0.74 | 0.90 | 0.42 | 0.00 |
+
+- **How the error is measured.** Two halves of the other exposures check each sky. The
+  product of what it leaves in the one and in the other holds no noise on average. The last
+  entry of the table came out at zero.
+- **What it is compared with.** The best classical sky is picked afterwards for each entry,
+  from six coadds with different smoothing and from fits by `Positive` of up to 640 steps.
+  No user could pick so well. The learned prior had the two passes that
+  [bright sources](#bright-sources) need, and always the same settings.
+- **Where a classical fit does better.** In F090W the pixels of JWST are wide for the blur.
+  From one exposure of a star field, `Positive` with 1,280 steps on cells half as wide had
+  0.7 times the squared error of the learned prior at a signal-to-noise ratio of 10 to 50,
+  and 0.6 times between 50 and 200.
+- **Its stated error.** It tends to be too large. On six other JWST and Hubble fields that
+  no training has read, the stated variance is in the median 1.7 times the squared error of
+  a filter at one brightness, and within a factor of two of it in 54% of the cases.
+- **Its cost.** A target of 1,068 by 1,068 cells in five filters takes 32 seconds on four
+  CPU cores, after its record is gathered. One core needs 14 seconds for a million cells of
+  one filter.
+
+## Recipes
+
+### Bright Sources
+
+The sums of a record hold a value to about 1% of the light there. For sources with a
+signal-to-noise ratio above about fifty, repeat the line about its own result. The error
+then acts only on what the first sky has missed.
+
+```python
+# fragment: as above
+sky = infer(gather(exposures, target), Learned())
+sky = infer(gather(exposures, target, sky=sky), Learned())
+```
+
+### Predict a Filter Without Exposures
+
+Give one exposure of the filter, with its blur and its noise, and mask all its values.
+
+```python
+# fragment: `exposures` as above; `planned` is an exposure in another filter, with any values
+from dataclasses import replace
+
+import torch
+
+blank = replace(planned, mask=torch.zeros_like(planned.data, dtype=torch.bool))
+sky = infer(gather([*exposures, blank], target), Learned())
+mean, variance = sky.image(planned.band)
+```
+
+Such a guess is as good as the colours of the sources are usual. On 18 JWST fields that no
+training has read, the light of a filter without exposures was off by 40 to 64%, as a root
+mean square over the pixels of one brightness. A power law through the two nearest filters
+was off by 44 to 60%. The stated variance was twice the real squared error in the median.
+It was within a factor of two of it in 38% of the cases.
+
+### A Filter That It Does Not Know
+
+`FILTERS` holds the filters of the telescopes in the campaign. For any other one, tell the
+pivot wavelength and the width, in micron.
+
+```python
+# fragment: as above
+from torchsky.experimental.learned import FILTERS, Learned
+
+sky = infer(record, Learned({**FILTERS, "HSC-G": (0.477, 0.139)}))
+```
+
+### A Large Sky
+
+The coarse levels of the tree always cover the whole record. The fine ones, and the last
+solve, go through squares of about `tile` cells along a side, 1,024 if you do not say
+otherwise. The squares overlap, and the sky is the same as in one piece, to about 1% of its
+error. This bounds the memory that the prior needs to about 1 kB per cell and band of one
+square. The record itself holds the maps of its whole target, so cut a survey into targets
+that fit.
+
+### Take a Gradient
+
+Gradients pass through the whole line, from the sky and its variance to the values, the
+variances and `photon` of the exposures. This tells how much every value counts in a flux:
+
+```python
+# fragment: `exposures` and `target` as above
+from dataclasses import replace
+
+import torch
+
+values = exposures[0].data.clone().requires_grad_()
+first = replace(exposures[0], data=values)
+sky = infer(gather([first, *exposures[1:]], target), Learned())
+flux = sky.image("F277W")[0][90:100, 90:100].sum()
+counts = torch.autograd.grad(flux, values)[0]
+```
+
+A gradient keeps every step of the solves. That takes about 13 kB per cell and band, and
+three times as long, so choose a small target. The gradient for a blur is not complete,
+because a record keeps only the ways in which the blurs of its exposures differ.
+
+## What It Needs
+
+- **One unit for all filters.** Values are in MJy/sr, because the prior compares filters.
+- **A background of about zero.** Take it out before you gather.
+- **The photon noise.** Set `photon`, the variance that a unit of light adds, and give the
+  variance without the light of the sources.
+
+## Pitfalls
+
+- **The error is that of one cell.** Neighbouring cells share a part of their errors, so
+  the error of a sum over many cells is larger than that of independent ones.
+- **Noise is taken as white.** The level of a near-infrared detector drifts while it is
+  read. In F115W exposures of one JWST field, the mean over 64 by 64 pixels had 29 times the
+  variance that white noise would give it. The stated error knows nothing of this, so check
+  faint light that is wide against other exposures.
+- **A guess is not a measurement.** Where the exposures say little, the sky is what usually
+  is there. A faint source of a rare kind comes out too low or too smooth until the data
+  outweigh the prior. Look at `Record.residual` before you claim something new, and at
+  `Record.detect`, which knows no prior.
+
+## See Also
+
+- [Records](records.md): exposures, sums, fits, fluxes and changes.
+- Reference: [`torchsky.experimental.learned`](../reference/experimental-learned.md).

@@ -7,10 +7,10 @@ from torch import Tensor
 
 
 from . import healpix as _healpix
+from ._modes import wigner_d_sequence
 from ._spectral_cache import SpectralCacheNamespace
 
 from ._spectral_config import (
-    _LEGENDRE_REC_CACHE,
     _RING_ALIAS_INDEX_CACHE,
     _RING_AZIMUTH_PHASE_CACHE,
     _RING_GROUP_CACHE,
@@ -33,136 +33,12 @@ from ._spectral_layout import (
 )
 
 
-def _legendre_rec_coeffs(
-    m: int, lmax: int
-) -> tuple[tuple[float, ...], tuple[float, ...]]:
-    """Return recurrence coefficients a_lm, b_lm for l=m+2..lmax."""
-    key = (m, lmax)
-
-    def build() -> tuple[tuple[float, ...], tuple[float, ...]]:
-        a_list = []
-        b_list = []
-        for ell in range(m + 2, lmax + 1):
-            a_lm = math.sqrt((4.0 * ell * ell - 1.0) / (ell * ell - m * m))
-            b_lm = math.sqrt(
-                (2.0 * ell + 1.0)
-                / (2.0 * ell - 3.0)
-                * (((ell - 1.0) * (ell - 1.0)) - m * m)
-                / (ell * ell - m * m)
-            )
-            a_list.append(a_lm)
-            b_list.append(b_lm)
-        return tuple(a_list), tuple(b_list)
-
-    return _LEGENDRE_REC_CACHE.get_or_build(key, build)
-
-
-def _legendre_l_sequence_loop(
-    x: Tensor,
-    prev2: Tensor,
-    prev1: Tensor,
-    a_list: tuple[float, ...],
-    b_list: tuple[float, ...],
-) -> list[Tensor]:
-    """Inner recurrence loop, potentially compilable."""
-    res = []
-    p2 = prev2
-    p1 = prev1
-    for i in range(len(a_list)):
-        cur = a_list[i] * x * p1 - b_list[i] * p2
-        res.append(cur)
-        p2 = p1
-        p1 = cur
-    return res
-
-
-def _legendre_l_sequence(m: int, x: Tensor, lmax: int) -> Tensor:
-    """Fully normalized Associated Legendre P_l^m(x) for l=m..lmax. shape [lmax-m+1, npix]."""
-    # Standard normalization for Ylm includes 1/sqrt(4pi)
-    # Pmm = (-1)^m * sqrt( (2m+1)!! / (2m)!! ) * (1-x^2)^(m/2) * sqrt(1/4pi)
-
-    x.shape[0]
-
-    sin2theta = torch.clamp(1.0 - x * x, min=1e-30)
-
-    ln_4pi = math.log(4.0 * math.pi)
-    ln2 = math.log(2.0)
-
-    # log_norm_mm = 0.5 * (log(2m+1) - log(4pi) + lgamma(2m+1) - 2*(m*log(2) + lgamma(m+1)))
-    log_pmm = 0.5 * (
-        math.log(2 * m + 1)
-        - ln_4pi
-        + math.lgamma(2 * m + 1)
-        - 2 * (m * ln2 + math.lgamma(m + 1))
-    )
-    log_sin_m = 0.5 * m * torch.log(sin2theta)
-
-    pmm = torch.exp(log_pmm + log_sin_m)
-    if (m % 2) != 0:
-        pmm = -pmm
-
-    if lmax == m:
-        return pmm.unsqueeze(0)
-
-    pm1 = x * math.sqrt(2 * m + 3) * pmm
-
-    if lmax == m + 1:
-        return torch.stack([pmm, pm1], dim=0)
-
-    a_list, b_list = _legendre_rec_coeffs(m, lmax)
-
-    # Note: torch.compile overhead is often not worth it for small L,
-    # but for large L (>512) it can be beneficial.
-    # We use a simple loop here which is already faster than the old version.
-    seq = [pmm, pm1]
-    seq.extend(_legendre_l_sequence_loop(x, pmm, pm1, a_list, b_list))
-
-    return torch.stack(seq, dim=0)
-
-
-def _wigner_d_element(ell: int, m: int, mp: int, theta: Tensor) -> Tensor:
-    """
-    Compute Wigner small-d element d^ell_{m,mp}(theta).
-    Direct implementation using Wigner's formula.
-    WARNING: Numerically unstable for large ell. Use for small ell only (e.g. bootstrapping).
-    """
-    if abs(m) > ell or abs(mp) > ell:
-        return torch.zeros_like(theta)
-
-    ct = torch.cos(theta * 0.5)
-    st = torch.sin(theta * 0.5)
-    out = torch.zeros_like(theta)
-
-    log_pref = 0.5 * (
-        math.lgamma(float(ell + m + 1))
-        + math.lgamma(float(ell - m + 1))
-        + math.lgamma(float(ell + mp + 1))
-        + math.lgamma(float(ell - mp + 1))
-    )
-    kmin = max(0, m - mp)
-    kmax = min(ell + m, ell - mp)
-    if kmin > kmax:
-        return out
-
-    for k in range(kmin, kmax + 1):
-        a = ell + m - k
-        b = k
-        c = mp - m + k
-        d = ell - mp - k
-        if min(a, b, c, d) < 0:
-            continue
-        sign = -1.0 if ((k + mp - m) & 1) else 1.0
-        log_den = (
-            math.lgamma(float(a + 1))
-            + math.lgamma(float(b + 1))
-            + math.lgamma(float(c + 1))
-            + math.lgamma(float(d + 1))
-        )
-        coeff = sign * math.exp(log_pref - log_den)
-        p_ct = 2 * ell + m - mp - 2 * k
-        p_st = mp - m + 2 * k
-        out = out + coeff * (ct**p_ct) * (st**p_st)
-    return out
+def _legendre_l_sequence(m: int, theta: Tensor, lmax: int) -> Tensor:
+    """``Y_lm(theta, 0)`` for l = m..lmax, shape ``[lmax - m + 1, n]``."""
+    ell = torch.arange(m, lmax + 1, dtype=theta.dtype, device=theta.device)
+    norm = torch.sqrt((2 * ell + 1) / (4.0 * math.pi))
+    sign = -1.0 if m % 2 else 1.0
+    return sign * norm[:, None] * wigner_d_sequence(lmax, m, 0, theta)
 
 
 def _build_spin_ylm_basis(
@@ -211,7 +87,7 @@ def _build_spin_ylm_basis(
             continue
 
         # Get d-matrix sequence for all required l
-        d_seq = _core_mod._wigner_d_l_sequence(ell_start, lmax, m, -spin, theta)
+        d_seq = wigner_d_sequence(lmax, m, -spin, theta)
 
         # ⚡ Bolt: Fast slice from pre-calculated norms
         # ell_start - abs_spin is the offset into our pre-calculated norms tensor
@@ -494,10 +370,9 @@ def _build_ring_scalar_bases_for_nside(
     nside: int, lmax: int, mmax: int
 ) -> tuple[Tensor, ...]:
     _, _, theta_ring_cpu, _ = _ring_layout_for_nside(int(nside))
-    x_ring = torch.cos(theta_ring_cpu)
     blocks: list[Tensor] = []
     for m in range(int(mmax) + 1):
-        p_seq = _legendre_l_sequence(m, x_ring, int(lmax))
+        p_seq = _legendre_l_sequence(m, theta_ring_cpu, int(lmax))
         blocks.append(p_seq.to(torch.complex128))
     return tuple(blocks)
 
@@ -612,9 +487,7 @@ def _build_ring_spin_bases_for_nside(
             )
             continue
 
-        d_seq = _core_mod._wigner_d_l_sequence(
-            ell_start, int(lmax), m, -sp, theta_ring_cpu
-        )
+        d_seq = wigner_d_sequence(int(lmax), m, -sp, theta_ring_cpu)
 
         ell_vec = torch.arange(
             ell_start, int(lmax) + 1, dtype=torch.float64, device=theta_ring_cpu.device

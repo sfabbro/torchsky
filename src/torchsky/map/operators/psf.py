@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -53,9 +54,13 @@ class LearnedPSFOp(PSFOp):
         self.model = model
 
 
+# Gaussian kernels reach this many sigma: 4e-6 of the light lies beyond.
+_GAUSSIAN_REACH = 5.0
+
+
 def gaussian_support_radius(sigma_pix: float) -> int:
-    """Return the exact finite radius used by :func:`gaussian_blur`."""
-    return 0 if sigma_pix <= 0.0 else max(1, int(round(3.0 * float(sigma_pix))))
+    """Return the exact finite radius used by :func:`gaussian_blur`: five sigma."""
+    return 0 if sigma_pix <= 0.0 else math.ceil(_GAUSSIAN_REACH * float(sigma_pix))
 
 
 def psf_support_radius(psf_spec: object | None) -> tuple[int, int]:
@@ -91,7 +96,7 @@ def gaussian_kernel1d(
     radius = gaussian_support_radius(sigma_pix)
     x = torch.arange(-radius, radius + 1, device=device, dtype=dtype)
     kernel = torch.exp(-0.5 * torch.square(x / float(sigma_pix)))
-    return kernel / torch.clamp(kernel.sum(), min=1e-8)
+    return kernel / kernel.sum()
 
 
 def gaussian_blur(image: Tensor, sigma_pix: float) -> Tensor:
@@ -138,7 +143,7 @@ def _normalized_kernel2d(reference: Tensor, kernel2d: Tensor) -> Tensor:
     if not bool(torch.isfinite(kernel).all()):
         raise ValueError("kernel2d PSF must contain only finite values")
     kernel_sum = kernel.sum()
-    tolerance = torch.finfo(kernel.dtype).eps ** 0.5 * kernel.abs().sum().clamp_min(1.0)
+    tolerance = torch.finfo(kernel.dtype).eps ** 0.5 * kernel.abs().sum()
     if bool(kernel_sum.abs() <= tolerance):
         raise ValueError("kernel2d PSF sum must not be zero or near zero")
     return kernel / kernel_sum
@@ -210,7 +215,7 @@ def _cell_kernels_from_spec(
             )
     params = _to(model(u_pix, lam_norm), device=device, dtype=dtype)
     sigma_max = torch.max(params[:, 0], params[:, 1]).max().item()
-    radius = max(1, int(torch.ceil(torch.tensor(3.0 * sigma_max)).item()))
+    radius = max(1, gaussian_support_radius(sigma_max))
     size = min(2 * radius + 1, 101)
     return gaussian_kernels_from_params(params, size=size)
 

@@ -132,14 +132,14 @@ def test_windowed_flux_area_matches_full_area_map(monkeypatch, kernel, mapping) 
     weight[40:44, :] = 0.0  # a masked band inside the window
 
     evaluated: list[int] = []
-    real_map = projection_mod.pixel_area_sr_map
+    real_map = projection_mod.pixel_area_arcsec2_map
 
     def counting_map(*args, **kwargs):
         out = real_map(*args, **kwargs)
         evaluated.append(int(out.numel()))
         return out
 
-    monkeypatch.setattr(projection_mod, "pixel_area_sr_map", counting_map)
+    monkeypatch.setattr(projection_mod, "pixel_area_arcsec2_map", counting_map)
     windowed = _resample(
         source_header, target_header, image, weight, kernel=kernel, mapping=mapping
     )

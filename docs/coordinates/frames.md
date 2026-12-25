@@ -195,6 +195,36 @@ jyear = utc.to(TimeSpec(format="jyear", scale="tt")).value
 assert 2023.14 < float(jyear) < 2023.16
 ```
 
+### Closest Approach and Parallax
+
+`closest_approach` gives the smallest and the largest separation of moving
+sources from fixed positions over a window of epochs, and when the smallest is
+reached. Use it to find the stars that passed a transient, or a detection dated
+only by the interval it was observed in.
+
+<!-- docs: run -->
+```python
+import torch
+from torchsky.wcs import apply_annual_parallax, closest_approach
+
+# Barnard's star in Gaia DR3, and a point it passed in 1995.
+passing = closest_approach(
+    269.448503, 4.739420, -801.551, 10362.394, 269.453194, 4.678973,
+    source_epoch_jyear=2016.0, start_epoch_jyear=1990.0, end_epoch_jyear=2000.0,
+)
+assert abs(float(passing.epoch_jyear) - 1995.0) < 0.01
+assert float(passing.separation_arcsec) < 0.02 < float(passing.max_separation_arcsec)
+
+# Seen from the Earth it also moves by its parallax, 0.55 arcsec, within a year.
+dates = torch.linspace(2000.0, 2001.0, 13, dtype=torch.float64)
+_, dec = apply_annual_parallax(269.452, 4.693, 546.976, epoch_jyear=dates)
+assert float(dec.max() - dec.min()) * 3600.0 > 0.5
+```
+
+`apply_annual_parallax` moves barycentric positions, such as Gaia's, to where
+they are seen from the Earth at each epoch. Surveys that observed each source
+once, such as 2MASS, publish the latter.
+
 ### Propagate Uncertainties
 
 `propagate_proper_motion_with_jacobian` and

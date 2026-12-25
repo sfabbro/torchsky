@@ -128,8 +128,8 @@ class _RotationMixin:
         Z = u * ez + v * nz + w * rz
 
         # Convert X,Y,Z back to RA, Dec
-        # Dec = asin(Z)
-        dec_out_rad = torch.asin(Z)
+        # atan2 keeps the digits that asin(Z) loses next to a pole
+        dec_out_rad = torch.atan2(Z, _hypot(X, Y))
 
         # RA = atan2(Y, X)
         ra_out_rad = torch.atan2(Y, X)
@@ -178,7 +178,10 @@ class _RotationMixin:
         z = v * self._pole_north_z + w * self._pole_radial_z
 
         ra = torch.remainder(torch.atan2(y, x) * r2d, 360.0)
-        dec = torch.asin(torch.clamp(z, -1.0, 1.0)) * r2d
+        if z.dtype == torch.float64:
+            dec = torch.asin(torch.clamp(z, -1.0, 1.0)) * r2d
+        else:  # asin is an arcminute off next to a pole in float32
+            dec = torch.atan2(z, _hypot(x, y)) * r2d
 
         return ra, dec
 
@@ -264,9 +267,7 @@ class _RotationMixin:
             Z = u * ez + v * (-rz) + w * nz
 
         # 4. Convert Cartesian to RA/Dec
-        # Dec = asin(Z)
-        Z = torch.clamp(Z, -1.0, 1.0)
-        dec_rad = torch.asin(Z)
+        dec_rad = torch.atan2(Z, _hypot(X, Y))
 
         # alpha - alpha_p = atan2(y, x) -> NO.
         # X, Y, Z are absolute celestial coordinates.

@@ -61,7 +61,7 @@ def _project(
 ):
     kwargs = {
         "value_semantics": "surface_brightness",
-        "pixel_area_sr_map_fn": _unused_pixel_area,
+        "pixel_area_map_fn": _unused_pixel_area,
         "chunk_pixels": chunk_pixels,
     }
     if kernel == "point":

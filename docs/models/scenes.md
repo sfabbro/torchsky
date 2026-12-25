@@ -115,8 +115,8 @@ The [forced photometry example](../published-examples/legacy_forced_photometry.p
 does this on a 100 arcsec Legacy Surveys DR10 g/r/z cutout 4 arcmin from the
 globular cluster NGC 288. It uses the 143 Gaia stars in the DR10 Tractor
 catalogue of the field. The PSF is a Gaussian whose width is fitted per band
-by minimising chi-square over a grid of widths, giving FWHM 1.29, 0.98 and
-0.86 arcsec in g, r and z.
+by minimising chi-square over a grid of widths, giving FWHM 1.28, 0.99 and
+0.88 arcsec in g, r and z.
 
 ![DR10 r image with Gaia positions, rendered scene, residual, and forced against Tractor fluxes](../assets/gallery/examples/legacy_forced_photometry.png)
 
@@ -140,7 +140,7 @@ result = fit_forced_photometry(observations, scene, background="constant")
 ```
 
 The forced fluxes follow the Tractor fluxes star by star with a robust scatter
-of 3 % in every band. Their median ratio, 0.82–0.86, is an aperture
+of 3 to 4 % in every band. Their median ratio, 0.80–0.85, is an aperture
 correction, not an error: Tractor fits pixelized PSF models with extended
 wings to the individual exposures, and a Gaussian core misses that light. Use
 a measured PSF (a kernel `PSFSpec` or a template morphology) when absolute
@@ -148,6 +148,12 @@ fluxes matter. The residual image also shows what a forced fit cannot
 do: stars missing from the input catalogue stay in the data, and each blend
 group absorbs them into its local background. A full fit of all 143 stars and
 three bands takes about a second on a CPU.
+
+Every source is rendered at its true position between pixel centres. A Gaussian through
+a Gaussian PSF is integrated in closed form, and a kernel `PSFSpec` is shifted by sinc
+interpolation, so a well-sampled kernel keeps its flux and shape. Blends that are solved
+apart but touch exchange their light until the fluxes settle. Images, variances and
+fluxes may be in any unit.
 
 ## Many Gaussian Items
 

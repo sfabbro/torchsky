@@ -18,6 +18,7 @@ from ..operators.bundle import (
     field_observation_operator_bundle,
 )
 from ..operators.psf import apply_psf_spec
+from .losses import _nonzero, _TINY
 from .rendering import render_field_observation
 from .types import FieldFitResult, FieldObservation, ForwardContext
 from ...device import _as_tensor, _to
@@ -85,7 +86,7 @@ def _weighted_mean(value: Tensor, weight: Tensor) -> Tensor:
     weight_sum = weight.sum()
     return torch.where(
         weight_sum > 0.0,
-        torch.sum(weight * value) / torch.clamp(weight_sum, min=1.0e-8),
+        torch.sum(weight * value) / _nonzero(weight_sum),
         torch.full((), float("nan"), device=value.device, dtype=value.dtype),
     )
 
@@ -115,7 +116,7 @@ def _sharpness_energy(image: Tensor, weight: Tensor, valid: Tensor) -> Tensor:
         denom = denom + weight_y.sum()
     return torch.where(
         denom > 0.0,
-        total / torch.clamp(denom, min=1.0e-8),
+        total / _nonzero(denom),
         torch.full((), float("nan"), device=image.device, dtype=image.dtype),
     )
 
@@ -158,7 +159,7 @@ def _multiscale_residual_rmse(
     for scale in _normalized_residual_scales(scales):
         block_weight = _block_sum_2d(weight, scale=scale)
         block_weighted_residual = _block_sum_2d(weight * residual, scale=scale)
-        block_residual = block_weighted_residual / torch.clamp(block_weight, min=1.0e-8)
+        block_residual = block_weighted_residual / _nonzero(block_weight)
         rmse = torch.sqrt(
             torch.sum(block_weight * block_residual * block_residual)
             / block_weight.sum()
@@ -283,14 +284,14 @@ def _aggregate_quality_metrics(
         rmse = aggregate.get("weighted_rmse", math.nan)
         target_rms = aggregate.get("target_rms", math.nan)
         aggregate["residual_snr"] = (
-            target_rms / max(rmse, 1.0e-12)
+            target_rms / max(rmse, _TINY)
             if math.isfinite(target_rms) and math.isfinite(rmse)
             else math.nan
         )
     if "residual_snr_db" in keys:
         snr = aggregate.get("residual_snr", math.nan)
         aggregate["residual_snr_db"] = (
-            20.0 * math.log10(max(snr, 1.0e-12)) if math.isfinite(snr) else math.nan
+            20.0 * math.log10(max(snr, _TINY)) if math.isfinite(snr) else math.nan
         )
     for key in keys:
         if key.startswith("residual_rmse_scale_"):
@@ -444,12 +445,12 @@ def field_image_quality_metrics(
     residual_std = _weighted_std(residual, w)
     target_rms = torch.sqrt(_weighted_mean(target_valid * target_valid, w))
     prediction_rms = torch.sqrt(_weighted_mean(pred_valid * pred_valid, w))
-    snr = target_rms / torch.clamp(weighted_rmse, min=1.0e-12)
-    snr_db = 20.0 * torch.log10(torch.clamp(snr, min=1.0e-12))
+    snr = target_rms / _nonzero(weighted_rmse)
+    snr_db = 20.0 * torch.log10(_nonzero(snr))
 
     pred_sharpness = _sharpness_energy(pred_valid, w, valid)
     target_sharpness = _sharpness_energy(target_valid, w, valid)
-    sharpness_ratio = pred_sharpness / torch.clamp(target_sharpness, min=1.0e-12)
+    sharpness_ratio = pred_sharpness / _nonzero(target_sharpness)
     support_fraction = (valid & (w > 0.0)).to(dtype=pred.dtype).mean()
     support_count = (valid & (w > 0.0)).sum()
     pixel_count = pred.numel()
@@ -511,23 +512,15 @@ def _psf_residual_alignment(
     weight_sum = valid_weight.sum()
     if float(weight_sum.detach().cpu()) <= 0.0:
         return math.nan
-    residual_mean = torch.sum(valid_weight * residual) / torch.clamp(
-        weight_sum,
-        min=1.0e-12,
-    )
-    psf_mean = torch.sum(valid_weight * psf_residual) / torch.clamp(
-        weight_sum,
-        min=1.0e-12,
-    )
+    residual_mean = torch.sum(valid_weight * residual) / _nonzero(weight_sum)
+    psf_mean = torch.sum(valid_weight * psf_residual) / _nonzero(weight_sum)
     residual_centered = residual - residual_mean
     psf_centered = psf_residual - psf_mean
     numerator = torch.sum(valid_weight * residual_centered * psf_centered)
     denominator = torch.sqrt(
         torch.sum(valid_weight * residual_centered * residual_centered)
-        * torch.sum(valid_weight * psf_centered * psf_centered)
-        + 1.0e-12
-    )
-    return float((numerator / denominator).detach().cpu())
+    ) * torch.sqrt(torch.sum(valid_weight * psf_centered * psf_centered))
+    return float((numerator / _nonzero(denominator)).detach().cpu())
 
 
 def field_image_residual_product(
