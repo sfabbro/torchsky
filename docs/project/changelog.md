@@ -15,9 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of every pixel, and the light that trails and faint columns add with its variance, so
   that a fit can leave pixels out, let them count less, or model what lies on them.
   `link_trails` follows trails across the detectors of a camera, and `trail_light` draws
-  one with gradients. For tools that take no mask, `Defects.restored` guesses the hidden
-  pixels from the width of the stars, with an error. Guide: [Find Defects and
-  Trails](../models/find-defects.md).
+  one with gradients. `measure_crosstalk` finds the amplifiers of a camera that show copies
+  of the bright stars of others, and `crosstalk_light` gives what that adds to each
+  detector, for `find_defects` to flag and to model. For tools that take no mask,
+  `Defects.restored` guesses the hidden pixels from the width of the stars, with an error.
+  Guide: [Find Defects and Trails](../models/find-defects.md).
+- `QualityBit.CROSSTALK` (64), for pixels that show light of another amplifier. It is one of
+  `DEFAULT_ZERO_WEIGHT_BITS`, so `build_weight_product` gives such pixels no weight.
 
 ### Security
 

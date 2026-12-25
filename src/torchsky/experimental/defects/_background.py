@@ -69,6 +69,17 @@ class Background:
         return torch.cat(parts, 1) if len(parts) > 1 else parts[0].contiguous()
 
 
+def check_image(image: Tensor, mask: Tensor | None) -> None:
+    """Raise an error for an image without a sky to measure, or for a mask of another one."""
+    if image.ndim != 2 or min(image.shape) < _CELL:
+        raise ValueError(f"image must be (H, W) with at least {_CELL} of each")
+    if mask is not None:
+        if mask.shape != image.shape:
+            raise ValueError("mask must have the shape of image")
+        if mask.dtype != torch.bool:
+            raise TypeError("mask must be Boolean, True for the values to use")
+
+
 def measure_background(
     data: Tensor, good: Tensor, amplifiers: Amplifiers
 ) -> Background:

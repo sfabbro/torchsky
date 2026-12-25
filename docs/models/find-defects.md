@@ -6,9 +6,9 @@
     namespace re-exports it.
 
 Some light on an exposure did not come from the sky that a fit describes: cosmic rays,
-satellites and aircraft, bad columns, the bleed of a full well. `find_defects` finds it on
-a **single** exposure, on the CPU or a GPU, and says for every pixel what is wrong with it
-and how sure that is.
+satellites and aircraft, bad columns, the bleed of a full well, the copy that a bright star
+leaves on another amplifier. `find_defects` finds it on a **single** exposure, on the CPU or
+a GPU, and says for every pixel what is wrong with it and how sure that is.
 
 It never changes the image. A pixel that is filled in pretends to be a measurement, and
 light that was subtracted by mistake is gone for good. What to do about a defect is left to
@@ -18,7 +18,7 @@ the fit that uses the image, which has three choices:
 |---|---|---|
 | Leave the pixel out | `found.ivar()` is zero there | The default: photometry, coadds, a [record](records.md) |
 | Let it count less | `found.ivar(soft=True)` | Robust fits, and cosmic rays at the limit of what can be told |
-| Keep it, and model the light | `found.mean()` and its error in `found.variance()`, or [`trail_light`](../reference/experimental-defects.md#torchsky.experimental.defects.trail_light) with gradients | A trail over a source of interest |
+| Keep it, and model the light | `found.mean()` and its error in `found.variance()`, or [`trail_light`](../reference/experimental-defects.md#torchsky.experimental.defects.trail_light) with gradients | A trail or a copy of a star over a source of interest |
 
 Tools that take no mask, such as a detection filter, a neural network or a display, can ask
 for `found.restored(image)`: the image with the best guess in place of each hit and bad
@@ -60,6 +60,18 @@ What can be told by arithmetic is told by arithmetic, and learning is kept for t
 
 The limits of the search rise with the level that random chords reach on the same image,
 so a structured sky does not fill with false trails.
+
+**Crosstalk** needs the whole camera, so it is measured before all that, by
+[`measure_crosstalk`](../reference/experimental-defects.md#torchsky.experimental.defects.measure_crosstalk).
+The amplifiers of a camera are read in step. What leaks from one to another therefore lands
+at the same place of the readout, perhaps on a detector far away. Where one amplifier has
+its brightest pixels, all others are looked at, with their rows and columns both ways round.
+A star may lie there by chance, so each place has one vote of bounded size, and many must
+agree: more than at wrong places of the same exposure, and not only along a line, which may
+be a trail that crosses both detectors. What is found is then fitted. A copy is a share of
+the light, which may change with the light, and a constant for full wells, because their
+light is more than the scale of the data shows. The errors come from leaving out strips of
+the detector, so one very bright star cannot pass for certainty.
 
 `restored` learns nothing either. The air blurs the sky, so nothing on the image is sharper
 than a star, and pixels next to each other share most of their light. How much follows from
@@ -145,6 +157,81 @@ from torchsky.quality import DEFAULT_ZERO_WEIGHT_BITS, QualityBit
 usable = found.ivar(ignore=DEFAULT_ZERO_WEIGHT_BITS & ~QualityBit.STREAK) > 0
 ```
 
+### Take Crosstalk Into Account
+
+A bright star can leave a faint copy, lighter or darker than the sky, on another detector.
+Measure who leaks into whom on a few exposures, and tell `find_defects` what that adds. Here
+the stars of one simulated detector leave one per cent of their light on a second one.
+
+<!-- docs: run -->
+```python
+import torch
+
+from torchsky.experimental.defects import (
+    Detector,
+    crosstalk_light,
+    find_defects,
+    measure_crosstalk,
+)
+from torchsky.quality import QualityBit
+
+SIDE, SKY, GAIN = 512, 400.0, 1.5
+r = torch.Generator().manual_seed(2)
+y, x = torch.meshgrid(torch.arange(SIDE), torch.arange(SIDE), indexing="ij")
+
+
+def stars() -> torch.Tensor:
+    across, down, bright = torch.rand(3, 80, 1, 1, generator=r)
+    away = (x - SIDE * across) ** 2 + (y - SIDE * down) ** 2
+    light = 1000 * 300**bright * (1 + away / 15) ** -3
+    return light.sum(0).clamp(max=70000)  # the charge that a well holds
+
+
+first, second = stars(), stars()
+leak = 0.01 * first
+images = [
+    (torch.poisson((light + SKY) * GAIN, generator=r) / GAIN + added).clamp(max=60000)
+    for light, added in ((first, 0), (second, leak))
+]
+detectors = [Detector(gain=GAIN, saturation=60000)] * 2
+
+(pair,) = measure_crosstalk(images, detectors)
+assert pair.source == (0, 0) and pair.target == (1, 0)  # detector and amplifier
+assert abs(pair.slope / 0.01 - 1) < 0.05
+assert abs(pair.full / 700 - 1) < 0.05  # what a full well leaves
+
+nothing, light = crosstalk_light(images, detectors, [pair])
+assert nothing is None  # the first detector shows no light of the second
+found = find_defects(images[1], detectors[1], crosstalk=light)
+copies = found.bits & QualityBit.CROSSTALK > 0
+assert copies[leak > 20].all()  # that is a little more than the noise of the sky
+assert (found.mean() - leak)[leak > 20].abs().median() < 2
+```
+
+On real data, measure on images without their bias but before the flat field, because what
+leaks is the signal as it was read. Crosstalk stays the same until somebody works on the
+electronics. So one table, made of a few exposures with bright stars, serves all exposures of
+that period, also those that show too little of it to be measured:
+
+```python
+# fragment: `exposures` holds a list of images per exposure, one per detector
+table = ()
+for images in exposures:
+    table = measure_crosstalk(images, detectors, known=table)  # adds to what is known
+
+lights = crosstalk_light(images, detectors, table)
+for image, flat, detector, light in zip(images, flats, detectors, lights):
+    if light is not None:
+        light = light.divided_by(flat)
+    found = find_defects(image / flat, detector, crosstalk=light)
+```
+
+Both functions take an `executor`, which runs the detectors side by side. An entry of the
+table is a [`Crosstalk`](../reference/experimental-defects.md#torchsky.experimental.defects.Crosstalk):
+the two amplifiers and a few plain numbers. If you know from the wiring where to look, ask
+for a pair by an entry with infinite errors in `known`. It is then measured however faint it
+is, and gains with every exposure.
+
 ### Fit a Trail With the Sky
 
 `trail_light` draws the trail with a gradient in its place, its brightness along the way
@@ -174,8 +261,8 @@ clean, variance = found.restored(image)
 measured = found.bits == 0  # keep this next to the image
 ```
 
-The light of trails and faint columns is taken off, and hits and bad pixels get the best
-guess. Full wells keep their value. It needs the width of the stars, which
+The light of trails, crosstalk and faint columns is taken off, and hits and bad pixels get
+the best guess. Full wells keep their value. It needs the width of the stars, which
 `find_defects` measures if it finds enough of them; give it `fwhm` otherwise.
 
 ### Mask a Line That Is Only Listed
@@ -261,8 +348,23 @@ On ten more exposures of OmegaCAM, drawn at random and divided by the flat field
 pieces of two trails were found, none was missed, and no line was made up on a working
 detector.
 
+Crosstalk, on six raw exposures of OmegaCAM from 2014 to 2023 and on the 21 exposures of
+MegaCam:
+
+| Question | Data | Answer |
+|---|---|---|
+| Is it found? | Detectors 31 and 32 of OmegaCAM, which are known to show each other's stars | Both ways on all six exposures. In January 2014 a full well left −520 and +215 units, within 3% of what [KiDS](https://arxiv.org/abs/1507.00742) took off in the months before |
+| Are pairs made up? | A million pairs and orientations on both cameras | None that the readout rules out. Six more pairs were found among detectors 27 to 32 of OmegaCAM and 14 on MegaCam, and all 20 are turned as the readout demands |
+| What is left of a copy? | Copies of up to 40 times the noise on OmegaCAM | At most 0.35 of the noise in the median, at any brightness of the star |
+| What does it change? | Nine detectors of OmegaCAM on four nights, with and without it | 27 527 pixels of copies were flagged as bad and 59 still are, 611 as cosmic rays and 58 still are. Of 56 columns that stood off, 22 were copies of bleeds |
+| Does a table hold for other exposures? | Neighbours in the readout of MegaCam, measured on nine exposures from 2005 to 2024 | On a tenth, in a narrow band, 0.79 of the noise is expected at the brighter copies, and 0.91 ± 0.03 is seen |
+
+A full well of MegaCam leaves only two to six units on its neighbours. That is a tenth of
+the noise in a broad band, but more than the noise in a narrow one.
+
 One exposure of MegaCam takes 25 to 51 seconds on four CPU cores, from the file to the linked
-trails. The median of 21 exposures is 31 seconds.
+trails. The median of 21 exposures is 31 seconds. Crosstalk adds 2.5 seconds to that if a
+table is at hand, and nine more on an exposure where it is measured.
 
 ## Pitfalls
 
@@ -312,8 +414,12 @@ trails. The median of 21 exposures is 31 seconds.
   of them is masked.
 - **The light of a faint trail** is uncertain by more than `variance()` says, two to three
   times for its sum, because the level of the sky under it is not in there.
-- **Crosstalk is not looked for.** Where the full wells of a star leave a copy on another
-  detector, the copy has no flag, or only its middle columns have one.
+- **Crosstalk is found only where there is light for it.** `find_defects` flags what
+  `crosstalk_light` tells it, and looks for no copies of its own. To find a pair, some thirty
+  places of an amplifier must be bright, so one bleeding star is not enough. Leave full wells
+  in `masks`, because they show the most. If a detector is read towards its top and its
+  bottom, give each half as a detector: all amplifiers must have the same rows and columns. A
+  copy that comes late by a part of a pixel is modelled as if it came in time.
 - **Offsets of rows are measured, not flagged.** Where an amplifier hums, `found.rows` has
   them and `found.mean(rows=True)` adds them. A row that stands off alone is flagged.
 - **Few stars.** Where there are too few to tell their width, `found.fwhm` is `None`.

@@ -1,4 +1,4 @@
-"""torchsky.experimental.defects: cosmic rays, trails, bad columns and full wells.
+"""torchsky.experimental.defects: cosmic rays, trails, bad columns, full wells, crosstalk.
 
 The scenes are made here, star by star and electron by electron, so the truth does not come
 from the code that is tested.
@@ -8,21 +8,32 @@ from __future__ import annotations
 
 import math
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 import pytest
 import torch
 
 from torchsky.experimental.defects import (
+    Crosstalk,
     Defects,
     DefectNetwork,
     Detector,
     Line,
+    crosstalk_light,
     find_defects,
     link_trails,
+    measure_crosstalk,
     trail_light,
 )
 from torchsky.experimental.defects._background import measure_background
+from torchsky.experimental.defects._crosstalk import (
+    _mean,
+    _on_lines,
+    _score,
+    _Side,
+    _Voters,
+)
 from torchsky.experimental.defects._detector import (
     bad_columns,
     bounded,
@@ -1314,3 +1325,259 @@ def test_cuda_gives_the_same_bits(scene):
     same = there.bits.cpu() == scene["found"].bits
     assert same.float().mean() > 0.9995
     assert len(there.trails) == 1
+
+
+# ------------------------------------------------------------------ crosstalk
+CAMERA = [DETECTOR] * 4
+# The well holds more than the scale shows, so a full one leaves more than its value tells.
+WELL = 75000.0
+STRONG = Crosstalk((1, 0), (0, 0), (False, False), -1e-2, 5e-8)
+MIRRORED = Crosstalk((0, 1), (3, 0), (False, True), 2e-3)
+UPSIDE_DOWN = Crosstalk((3, 1), (1, 1), (True, False), 3e-3)
+SAME_DETECTOR = Crosstalk((2, 0), (2, 1), (False, True), 2.5e-3)
+PAIRS = (STRONG, UPSIDE_DOWN, SAME_DETECTOR, MIRRORED)  # in the order of the targets
+
+
+def left_by(pair: Crosstalk, light: torch.Tensor) -> torch.Tensor:
+    """What the electrons of an amplifier leave on another one."""
+    held = light.clamp(max=WELL)
+    return pair.slope * held + pair.bend * held**2
+
+
+def bright_stars(count: int, seed: int) -> torch.Tensor:
+    """Stars with peaks from 2000 up to six times the full well, each on a square of its own."""
+    r, reach = draw(3000 + seed), 40
+    light = torch.zeros(ROWS + 2 * reach, COLUMNS + 2 * reach, dtype=torch.float64)
+    empty = light.new_zeros(2 * reach + 1, 2 * reach + 1)
+    for x, y, bright in torch.rand(count, 3, generator=r).tolist():
+        x, y = x * COLUMNS, y * ROWS
+        near = (slice(int(y), int(y) + len(empty)), slice(int(x), int(x) + len(empty)))
+        at = (reach + x % 1, reach + y % 1)
+        light[near] += star(*at, 2000 * 200**bright, 3.9, empty)
+    return light[reach:-reach, reach:-reach]
+
+
+def camera(seed: int, pairs: tuple = PAIRS, count: int = 160):
+    """An exposure of four detectors with bright stars, and what crosstalk adds to each."""
+    lights = [bright_stars(count, 100 * seed + n) for n in range(len(CAMERA))]
+    added = [torch.zeros_like(light) for light in lights]
+    for pair in pairs:
+        (source, one), (target, two) = pair.source, pair.target
+        copy = left_by(pair, lights[source][:, slice(*AMPLIFIERS[one])])
+        copy = copy.flip([axis for axis, turn in enumerate(pair.turned) if turn])
+        added[target][:, slice(*AMPLIFIERS[two])] += copy
+    images = [
+        expose(light, 100 * seed + number) + copy.float()
+        for number, (light, copy) in enumerate(zip(lights, added, strict=True))
+    ]
+    return images, added
+
+
+@pytest.fixture(scope="module")
+def mosaic():
+    images, added = camera(1)
+    return dict(images=images, added=added, pairs=measure_crosstalk(images, CAMERA))
+
+
+def test_crosstalk_is_found_and_measured(mosaic):
+    pairs = mosaic["pairs"]
+    assert [(p.source, p.target, p.turned) for p in pairs] == [
+        (p.source, p.target, p.turned) for p in PAIRS
+    ]
+    light = torch.tensor([3000.0, 10000.0, 30000.0, 55000.0])
+    for pair, true in zip(pairs, PAIRS, strict=True):
+        off = left_by(pair, light) - left_by(true, light)
+        assert (off.abs() < 0.3 * NOISE + 0.04 * left_by(true, light).abs()).all()
+        full = float(left_by(true, torch.tensor(WELL)))
+        assert abs(pair.full - full) < 5 * pair.full_error + 0.03 * abs(full)
+        assert 0 < pair.slope_error < 3e-4 and 0 < pair.full_error < NOISE
+
+
+def test_no_crosstalk_is_made_up():
+    images, _ = camera(2, ())
+    assert measure_crosstalk(images, CAMERA) == ()
+    assert measure_crosstalk(images[:1], [Detector(GAIN)]) == ()
+    # A trail may cross two detectors at the same place.
+    line = trail(100.0, (-50.0, 220.0), (700.0, 380.0), 20.0)
+    images = [
+        expose(bright_stars(12, 90 + n) + (line if n < 2 else 0), n) for n in range(4)
+    ]
+    assert measure_crosstalk(images, CAMERA) == ()
+
+
+@pytest.mark.parametrize("kind", [0, 1])
+def test_a_score_does_not_come_from_a_line(kind):
+    r = draw(5)
+    side = _Side((0, 0), (4000, 2000), 0, *torch.zeros(6, 1))
+    squares = torch.rand(300, 2, generator=r) * torch.tensor([250.0, 125.0])
+    votes = torch.randn(300, generator=r)
+    # Every place agrees a little.
+    voters = _Voters(side, votes, squares.long(), votes)
+    assert not _on_lines(votes + 0.7, voters, kind)
+    # A third of the places agree well, and they lie on a line.
+    along = torch.arange(100.0)
+    squares[:100] = torch.stack((40 + 0.3 * along, 10 + along), 1)
+    votes[:100] = 3.0
+    voters = replace(voters, squares=squares.long())
+    assert float(_score(votes)) > 8
+    assert _on_lines(votes, voters, kind)
+
+
+def test_known_pairs_are_measured_on_every_exposure(mosaic):
+    faint = replace(MIRRORED, slope=1.5e-4)
+    images, _ = camera(3, (faint,))
+    assert measure_crosstalk(images, CAMERA) == ()
+    asked = replace(faint, slope=0.0, slope_error=math.inf, full_error=math.inf)
+    (first,) = measure_crosstalk(images, CAMERA, known=[asked])
+    images, _ = camera(4, (faint,))
+    (both,) = measure_crosstalk(images, CAMERA, known=[first])
+    (second,) = measure_crosstalk(images, CAMERA, known=[asked])
+    for pair in (first, second, both):
+        assert abs(pair.slope - faint.slope) < 4 * pair.slope_error
+        assert abs(pair.full - faint.slope * WELL) < 4 * pair.full_error
+    assert both.slope_error < min(first.slope_error, second.slope_error)
+    assert min(first.full, second.full) < both.full < max(first.full, second.full)
+    # What has no error stays as it is, and so does a pair without any light.
+    fixed = replace(PAIRS[0], full=-470.0)
+    assert measure_crosstalk(mosaic["images"], CAMERA, known=[fixed])[0] == fixed
+    dark = [expose(torch.zeros(ROWS, COLUMNS).double(), n) for n in range(4)]
+    assert measure_crosstalk(dark, CAMERA, known=[first]) == (first,)
+
+
+def test_one_bright_region_does_not_bend_the_curve():
+    faint = replace(MIRRORED, slope=1.5e-4)
+    images, _ = camera(7, (faint,), 60)
+    # A bleed along the edge that holds less than a full well, and a faint pattern of the
+    # target where its copy lies.
+    y, x = grid()
+    wave = torch.sin(x / 5)
+    bleed = torch.where((y < 48) & (x < 280), 50000 + 3000 * wave, 0.0)
+    images[0] += bleed.flip(1).float()
+    images[3] += (faint.slope * bleed + 0.3 * NOISE * wave * (bleed > 0)).float()
+    asked = replace(faint, slope=0.0, slope_error=math.inf, full_error=math.inf)
+    (pair,) = measure_crosstalk(images, CAMERA, known=[asked])
+    assert pair.bend == 0
+    assert abs(pair.slope - faint.slope) < 3 * pair.slope_error < 5e-4
+
+
+def test_very_bright_stars_do_not_mislead_the_fit():
+    # Two of them at the same place: most full wells leave their copy on a star.
+    lights = [bright_stars(160, 500 + n) for n in range(4)]
+    for number, x, y in ((1, 160.0, 380.0), (0, 150.0, 400.0)):
+        lights[number] += star(x, y, 1e7, 33.0, lights[number])
+    images = [expose(light, 500 + n) for n, light in enumerate(lights)]
+    images[0][:, :320] += left_by(STRONG, lights[1][:, :320]).float()
+    asked = replace(
+        STRONG, slope=0.0, bend=0.0, slope_error=math.inf, full_error=math.inf
+    )
+    (pair,) = measure_crosstalk(images, CAMERA, known=[asked])
+    light, full = torch.tensor(30000.0), torch.tensor(WELL)
+    assert float(left_by(pair, light) / left_by(STRONG, light)) == pytest.approx(
+        1, abs=0.04
+    )
+    assert pair.full == pytest.approx(float(left_by(STRONG, full)), rel=0.05)
+
+
+def test_crosstalk_light_is_what_was_added(mosaic):
+    table = [replace(p, full=float(left_by(p, torch.tensor(WELL)))) for p in PAIRS]
+    lights = crosstalk_light(mosaic["images"], CAMERA, table)
+    for light, added in zip(lights, mosaic["added"], strict=True):
+        model, error = torch.zeros(2, ROWS, COLUMNS, dtype=torch.float64)
+        model[light.rows, light.columns] = light.mean.double()
+        error[light.rows, light.columns] = light.variance.sqrt().double()
+        off = (model - added).abs()
+        # The light of a star is known to its noise, and at the rim of a well to less.
+        assert float((off < 0.1 * NOISE + 3 * error).double().mean()) > 0.9999
+        assert off[added.abs() > NOISE].median() < 0.02 * NOISE + 0.03 * NOISE
+    assert crosstalk_light(mosaic["images"], CAMERA, table[:1])[1:] == [None] * 3
+    # The order of the pixels in memory does not matter, nor how the work is shared.
+    turned = [image.T.contiguous().T for image in mosaic["images"]]
+    with ThreadPoolExecutor(2) as pool:
+        assert measure_crosstalk(turned, CAMERA, executor=pool) == mosaic["pairs"]
+        again = crosstalk_light(turned, CAMERA, table, executor=pool)
+    for one, two in zip(lights, again, strict=True):
+        for name in ("rows", "columns", "mean", "variance"):
+            assert torch.equal(getattr(one, name), getattr(two, name))
+    flat = torch.full((ROWS, COLUMNS), 0.5)
+    flat[light.rows[0], light.columns[0]] = 0.0
+    halved = light.divided_by(flat)
+    assert halved.mean[0] == 0 and torch.equal(halved.mean[1:], 2 * light.mean[1:])
+    assert torch.equal(halved.variance[1:], 4 * light.variance[1:])
+
+
+def test_a_full_well_on_the_flank_of_a_star_may_hold_less():
+    light = star(160.0, 380.0, 1e6, 12.0, torch.zeros(ROWS, COLUMNS))
+    images = [expose(light if n == 1 else 0 * light, n) for n in range(4)]
+    table = [replace(STRONG, full=float(left_by(STRONG, torch.tensor(WELL))))]
+    model = crosstalk_light(images, CAMERA, table)[0]
+    here = (model.rows, model.columns)
+    error = model.variance.sqrt()
+    off = (model.mean - left_by(STRONG, light)[here]).abs() / error
+    # Left and right of the core, where all wells of a column are full.
+    beside, held = (model.rows - 380).abs() < 6, light[here]
+    between = beside & (held > FULL) & (held < WELL)
+    assert between.sum() > 10 and off[between].max() < 1.2
+    # Further inside and outside the copy is known better.
+    known = beside & ((held > 3 * WELL) | (held < 0.9 * FULL))
+    share = error / model.mean.abs()
+    assert share[known].median() < 0.031 and share[between].min() > 0.05
+
+
+def test_copies_of_stars_are_no_defects(mosaic):
+    image, added = mosaic["images"][0], mosaic["added"][0]
+    light = crosstalk_light(mosaic["images"], CAMERA, mosaic["pairs"])[0]
+    before = image.clone()
+    without = find_defects(image, DETECTOR)
+    found = find_defects(image, DETECTOR, crosstalk=light)
+    assert torch.equal(image, before)
+    copies = flagged(found, QualityBit.CROSSTALK)
+    assert not flagged(without, QualityBit.CROSSTALK).any()
+    assert copies[added.abs() > 0.5 * NOISE].double().mean() > 0.99
+    assert copies[added.abs() < 0.1 * NOISE].double().mean() < 1e-3
+    wrong = QualityBit.BAD_PIXEL | QualityBit.COSMIC_RAY
+    assert flagged(without, wrong)[copies].sum() > 500
+    assert flagged(found, wrong)[copies].sum() < 10
+    # What was added is in the mean, and how well it is known in the variance.
+    share = (found.mean() - added)[copies] / found.variance()[copies].sqrt()
+    assert share.abs().median() < 0.3 and share.abs().quantile(0.99) < 2
+    assert (found.ivar()[copies] == 0).all()
+    kept = found.ivar(ignore=wrong | QualityBit.SATURATED)
+    assert (kept[copies] > 0).double().mean() > 0.98
+    clean, _ = found.restored(image)
+    assert float((clean - (image - added))[copies].abs().median()) < 0.3 * NOISE
+
+
+def test_measures_of_a_pair_are_averaged_by_their_errors():
+    one = replace(MIRRORED, slope=2e-3, bend=1e-8, slope_error=3e-4)
+    two = replace(MIRRORED, slope=3e-3, slope_error=4e-4, full=90.0, full_error=2.0)
+    both = _mean(one, two)
+    assert both.slope == pytest.approx(0.64 * 2e-3 + 0.36 * 3e-3)
+    assert both.bend == pytest.approx(0.64e-8)
+    assert both.slope_error == pytest.approx(2.4e-4)
+    assert (both.full, both.full_error) == (90.0, 2.0)
+    # What is not known adds nothing, and what has no error does not change.
+    unknown = replace(two, slope=0.0, slope_error=math.inf)
+    assert _mean(one, unknown) == replace(one, full=90.0, full_error=2.0)
+    assert _mean(unknown, one) == replace(one, full=90.0, full_error=2.0)
+    exact = replace(one, slope_error=0.0, full=80.0, full_error=0.0)
+    assert _mean(exact, two) == exact
+
+
+def test_crosstalk_arguments(mosaic):
+    images, light = mosaic["images"], crosstalk_light(mosaic["images"], CAMERA, PAIRS)
+    with pytest.raises(ValueError, match="same length"):
+        measure_crosstalk(images, CAMERA[:3])
+    with pytest.raises(ValueError, match="same length"):
+        crosstalk_light(images, CAMERA, PAIRS, masks=[images[0] > 0])
+    with pytest.raises(TypeError, match="Boolean"):
+        measure_crosstalk(images, CAMERA, masks=images)
+    uneven = [DETECTOR] * 3 + [Detector(GAIN, FULL, ((0, 256), (256, 640)))]
+    with pytest.raises(ValueError, match="same number"):
+        measure_crosstalk(images, uneven)
+    with pytest.raises(ValueError, match="differ in size"):
+        crosstalk_light(images, uneven, PAIRS)
+    for name in ((4, 0), (0, 2), (-1, 0)):
+        with pytest.raises(ValueError, match="no amplifier"):
+            crosstalk_light(images, CAMERA, [replace(STRONG, source=name)])
+    with pytest.raises(ValueError, match="light on this image"):
+        find_defects(images[0][:300], DETECTOR, crosstalk=light[0])
