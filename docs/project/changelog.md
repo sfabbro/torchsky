@@ -33,11 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `open_exposures` marks them from the flags of Hubble and Euclid, which also cover the
   middles of bright stars.
 - `Record.motion` (experimental): how far a source lies from where a sky has it on one date,
-  and how much brighter it is, with the errors of both and what they share. Sources that lie
-  close together are solved for together. `calibrate(motion_error=...)` lets single stars
-  move by themselves, so that a bright one does not take the pointing of its exposures with
-  it, however far it went. Seven stars of GOODS-South, on two dates of Euclid half a year
-  apart, moved as Gaia DR4 says to 3 milliarcseconds along each axis. Guide:
+  and how much brighter it is, with the errors of both and what they share. Where sources
+  lie close together, every cell belongs to the nearest one. `calibrate(motion_error=...)`
+  lets single stars move by themselves, so that a bright one does not take the pointing of
+  its exposures with it, however far it went. Seven stars of GOODS-South, on two dates of
+  Euclid half a year apart, moved as Gaia DR4 says to 3 milliarcseconds along each axis. Guide:
   [Measure How Stars Move](../models/records.md#measure-how-stars-move).
 - Example `jwst_supernova.py`: a supernova in GOODS-South, found and measured in twelve
   public JWST exposures of four dates with `open_exposures`, `calibrate` and
@@ -86,7 +86,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   made 295 false changes between two dates, and none of them is left. Where all exposures
   differ, as they do in the halo of a very bright star, a square must also stand out from the
   scatter of the others. The better search takes a little longer: four exposures on 1,000 by
-  1,000 cells take 2.8 seconds instead of 2.4.
+  1,000 cells take 3.3 seconds instead of 2.4.
 
 ### Fixed
 
