@@ -11,56 +11,6 @@ from torch import Tensor
 PointMap = Callable[[Tensor], Tensor]
 
 
-def bounded_subdivide_segment(
-    start: Tensor,
-    stop: Tensor,
-    mapped_start: Tensor,
-    mapped_stop: Tensor,
-    *,
-    map_points: PointMap,
-    tolerance: float,
-    max_depth: int,
-    depth: int = 0,
-) -> list[Tensor]:
-    """Return the mapped segment endpoint sequence within a chord-error bound."""
-    fractions = start.new_tensor((0.25, 0.5, 0.75))
-    points = start.unsqueeze(0) + fractions.unsqueeze(1) * (stop - start).unsqueeze(0)
-    mapped = map_points(points)
-    if mapped.shape != points.shape or not bool(torch.isfinite(mapped).all()):
-        raise RuntimeError("Bounded subdivision produced non-finite mapped coordinates")
-    linear = mapped_start.unsqueeze(0) + fractions.unsqueeze(1) * (
-        mapped_stop - mapped_start
-    ).unsqueeze(0)
-    error = torch.linalg.vector_norm(mapped - linear, dim=1).amax()
-    if float(error) <= float(tolerance):
-        return [mapped_stop]
-    if depth >= int(max_depth):
-        raise RuntimeError(
-            "Could not resolve mapped boundary within the requested tolerance"
-        )
-    midpoint = points[1]
-    mapped_midpoint = mapped[1]
-    return bounded_subdivide_segment(
-        start,
-        midpoint,
-        mapped_start,
-        mapped_midpoint,
-        map_points=map_points,
-        tolerance=tolerance,
-        max_depth=max_depth,
-        depth=depth + 1,
-    ) + bounded_subdivide_segment(
-        midpoint,
-        stop,
-        mapped_midpoint,
-        mapped_stop,
-        map_points=map_points,
-        tolerance=tolerance,
-        max_depth=max_depth,
-        depth=depth + 1,
-    )
-
-
 def bounded_subdivide_boundary(
     corners: Sequence[Tensor],
     *,
@@ -75,26 +25,48 @@ def bounded_subdivide_boundary(
         raise ValueError("tolerance must be finite and positive")
     if int(max_depth) < 0:
         raise ValueError("max_depth must be non-negative")
-    corner_tensor = torch.stack(tuple(corners), dim=0)
-    mapped_corners = map_points(corner_tensor)
-    if mapped_corners.shape != corner_tensor.shape or not bool(
-        torch.isfinite(mapped_corners).all()
+    start = torch.stack(tuple(corners), dim=0)
+    mapped_start = map_points(start)
+    if mapped_start.shape != start.shape or not bool(
+        torch.isfinite(mapped_start).all()
     ):
         raise RuntimeError("Bounded subdivision produced non-finite corner coordinates")
-    output = [mapped_corners[0]]
-    for index in range(len(corners)):
-        output.extend(
-            bounded_subdivide_segment(
-                corner_tensor[index],
-                corner_tensor[(index + 1) % len(corners)],
-                mapped_corners[index],
-                mapped_corners[(index + 1) % len(corners)],
-                map_points=map_points,
-                tolerance=float(tolerance),
-                max_depth=int(max_depth),
+    first = mapped_start[:1]
+    stop, mapped_stop = start.roll(-1, 0), mapped_start.roll(-1, 0)
+    # Where a segment ends along the boundary, in sides, and how long it is.
+    end = torch.arange(1, len(start) + 1, dtype=torch.float64)
+    length = 1.0
+    fractions = start.new_tensor((0.25, 0.5, 0.75))[:, None]
+    ends, output = [], []
+    # Each turn maps the inner points of all segments of one length together.
+    for _ in range(int(max_depth) + 1):
+        inner = start[:, None] + fractions * (stop - start)[:, None]
+        mapped = map_points(inner.reshape(-1, 2)).reshape(inner.shape)
+        if not bool(torch.isfinite(mapped).all()):
+            raise RuntimeError(
+                "Bounded subdivision produced non-finite mapped coordinates"
             )
+        chord = (
+            mapped_start[:, None] + fractions * (mapped_stop - mapped_start)[:, None]
         )
-    return torch.stack(output, dim=0)
+        error = torch.linalg.vector_norm(mapped - chord, dim=-1).amax(dim=1)
+        split = (error > float(tolerance)).cpu()
+        ends.append(end[~split])
+        output.append(mapped_stop[~split])
+        if not bool(split.any()):
+            return torch.cat((first, torch.cat(output)[torch.cat(ends).argsort()]))
+        middle, mapped_middle = inner[split, 1], mapped[split, 1]
+        start, stop = (
+            torch.cat((start[split], middle)),
+            torch.cat((middle, stop[split])),
+        )
+        mapped_start = torch.cat((mapped_start[split], mapped_middle))
+        mapped_stop = torch.cat((mapped_middle, mapped_stop[split]))
+        length /= 2
+        end = torch.cat((end[split] - length, end[split]))
+    raise RuntimeError(
+        "Could not resolve mapped boundary within the requested tolerance"
+    )
 
 
-__all__ = ["bounded_subdivide_boundary", "bounded_subdivide_segment"]
+__all__ = ["bounded_subdivide_boundary"]

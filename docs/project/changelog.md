@@ -39,9 +39,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other exposures explain them.
 - Example `jwst_supernova.py`: a supernova in GOODS-South, found and measured in twelve
   public JWST exposures of four dates.
+- `torchsky.experimental.tiles` (experimental): `Tiles` cuts a survey into the pixels of a
+  HEALPix grid. Its sky can be made in parts, on any number of machines, and joins without
+  gaps or doubles. `open_exposures(..., device="meta")` reads only headers, which is enough
+  to find the tiles of a file. Guide: [Map a Survey in
+  Tiles](../models/records.md#map-a-survey-in-tiles).
+- `Record.detect(..., beside=True)` (experimental) lists only the sources that the light
+  needs, all solved together, and `background="own"` gives each a level of its own.
+  `Record.measure(..., about=sky)` measures sources about a sky that has them, so the light
+  that a point takes of a galaxy does not depend on which pixels saw it.
 
 ### Changed
 
+- `coadd`, `coadd_image_plane`, `coadd_healpix`, `resample`, `blot`, `match_sky`,
+  `detect_outliers` and `aperture_uncertainty` take the exposures of
+  `torchsky.experimental.record` as they are, with their inverse variance as weight.
+- `whiten` (experimental) also takes out the noise that the values of a detector's row or
+  column share, and raises the variances where neighbours share noise, so that the stated
+  error of a point's light is right. One call takes detectors of different shapes. Guide:
+  [Noise That Rows, Columns and Neighbours
+  Share](../models/records.md#noise-that-rows-columns-and-neighbours-share).
 - `calibrate` (experimental) gives an exposure the pointing and gain that most patches of its
   sky agree on, so a star that moved or changed does not set them, however bright it is. It
   ends where the values cost least, and keeps the mean gain of the exposures of a band at
@@ -68,12 +85,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `plan` puts an image in galactic or ecliptic coordinates on a grid around it. It took its
+  outline for one in ICRS, so the grid was elsewhere, or an error said that the image
+  crosses the horizon. Only the default projection and frame were concerned.
 - `Record.change` (experimental) solves for what the sky misses in both records. An error
   of this sky passed for a change beside every source above about 1,000 times the noise.
 - `Record.detect` (experimental) counted a source twice when it lay in the middle between
   two cells of equal value.
 - `whiten` (experimental) allows for the noise that a sky follows in its own exposures. The
-  variances it stated were 8 to 28% too small for two or three of them.
+  variances it stated were 8 to 28% too small for two or three of them. A side of 65, 129 or
+  another multiple of 64 pixels and one more no longer ends in an error.
 
 ### Security
 

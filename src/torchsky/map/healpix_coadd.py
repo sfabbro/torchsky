@@ -28,9 +28,11 @@ from .observation import (
     HealpixResult,
     MapResult,
     Observation,
+    ObservationLike,
     OutlierConfig,
     SkyConfig,
     Target,
+    _as_observations,
 )
 from .operators.image_grid import normalized_header_for_shape, target_shape_from_header
 from .operators.resampling import (
@@ -212,7 +214,7 @@ def _add_contributions(
 
 @in_noise_units(restore_result)
 def coadd_healpix(
-    observations: Sequence[Observation],
+    observations: Sequence[Observation | ObservationLike],
     nside: int,
     *,
     nest: bool = False,
@@ -266,6 +268,7 @@ def coadd_healpix(
         >>> callable(coadd_healpix)
         True
     """
+    observations = _as_observations(observations)
     from ..sphere import healpix as _hp
     from ..sphere.sparse import SparseHealpixMap
 

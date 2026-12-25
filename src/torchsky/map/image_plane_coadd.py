@@ -28,12 +28,14 @@ from .observation import (
     MapResult,
     MultibandResult,
     Observation,
+    ObservationLike,
     OutlierConfig,
     PlannedImagePlaneCubeTarget,
     ResampleConfig,
     SkyConfig,
     StackConfig,
     Target,
+    _as_observations,
 )
 from .operators.config import (
     MapResamplingKernel,
@@ -879,7 +881,7 @@ def _coadd_image_plane_spatial_tiles(
 
 @in_noise_units(restore_result)
 def coadd_image_plane(
-    observations: Sequence[ImageObservation],
+    observations: Sequence[ImageObservation | ObservationLike],
     *,
     target_header: dict | None = None,
     output_path: str | None = None,
@@ -941,6 +943,7 @@ def coadd_image_plane(
         stacking weights its samples with the propagated variance, so it still
         computes it internally (results unchanged) and only drops the outputs.
     """
+    observations = _as_observations(observations)
     if not observations:
         raise ValueError("At least one observation is required")
     if footprint_order is not None and footprint_order < 0:
@@ -1910,7 +1913,9 @@ def coadd_image_plane_multiband(
 
 
 def resample(
-    observation: Observation | Sequence[Observation],
+    observation: Observation
+    | ObservationLike
+    | Sequence[Observation | ObservationLike],
     target: Target | Mapping[str, Any] | WCS | None = None,
     *,
     config: ResampleConfig | None = None,
@@ -1944,8 +1949,8 @@ def resample(
     resolved_kernel = kernel if kernel is not None else cfg.kernel
     resolved_pixfrac = pixfrac if pixfrac is not None else cfg.pixfrac
     resolved_semantics = semantics if semantics is not None else cfg.semantics
-    single = isinstance(observation, ImageObservation)
-    obs_list = [observation] if single else list(observation)
+    single = isinstance(observation, (ImageObservation, ObservationLike))
+    obs_list = _as_observations([observation] if single else observation)
     if not obs_list:
         raise ValueError("At least one Observation is required")
     target_header = _coerce_target_header(target)
@@ -1982,13 +1987,15 @@ def resample(
 def blot(
     coadd_or_data: MapResult | Tensor,
     source_or_target: Observation
-    | Sequence[Observation]
+    | ObservationLike
+    | Sequence[Observation | ObservationLike]
     | Target
     | Mapping[str, Any]
     | WCS,
     *,
     target: Observation
-    | Sequence[Observation]
+    | ObservationLike
+    | Sequence[Observation | ObservationLike]
     | Target
     | Mapping[str, Any]
     | WCS
@@ -2028,7 +2035,7 @@ def blot(
                 "When passing a raw Tensor to blot(), specify coadd WCS/header as second argument and target=... as keyword"
             )
         if isinstance(
-            source_or_target, (ImageObservation, Sequence)
+            source_or_target, (ImageObservation, ObservationLike, Sequence)
         ) and not isinstance(source_or_target, Mapping):
             raise TypeError(
                 "Second argument must be coadd Target/header/WCS when first argument is a raw Tensor"
@@ -2045,8 +2052,10 @@ def blot(
     h_c, w_c = coadd_shape
 
     def _blot_single(
-        dest: Observation | Target | Mapping[str, Any] | WCS,
+        dest: Observation | ObservationLike | Target | Mapping[str, Any] | WCS,
     ) -> Tensor:
+        if isinstance(dest, ObservationLike):
+            dest = dest.as_observation()
         if isinstance(dest, ImageObservation):
             obs_img, obs_hdr = load_observation_image_and_header(
                 dest, device=str(map_device)
@@ -2252,7 +2261,7 @@ def _apply_observation_astrometric_shifts(
 
 @in_noise_units(restore_result)
 def coadd(
-    observations: Sequence[Observation],
+    observations: Sequence[Observation | ObservationLike],
     target: Target | Mapping[str, Any] | WCS | None = None,
     *,
     resample: ResampleConfig | None = None,
@@ -2298,6 +2307,7 @@ def coadd(
         >>> callable(coadd)
         True
     """
+    observations = _as_observations(observations)
     r_cfg = resample or ResampleConfig()
     s_cfg = stack or StackConfig()
     resolved_kernel = kernel if kernel is not None else r_cfg.kernel
@@ -2487,7 +2497,7 @@ def coadd_multiband(
 
 
 def aperture_uncertainty(
-    observations: Sequence[Observation],
+    observations: Sequence[Observation | ObservationLike],
     result: MapResult,
     aperture_weights: Tensor,
     *,
@@ -2503,7 +2513,7 @@ def aperture_uncertainty(
     """Propagate independent detector noise through one finite map aperture."""
     r_cfg = resample or ResampleConfig()
     return _propagate_aperture_uncertainty(
-        observations,
+        _as_observations(observations),
         result,
         aperture_weights,
         resampling_kernel=kernel if kernel is not None else r_cfg.kernel,
