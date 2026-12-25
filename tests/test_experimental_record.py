@@ -1992,6 +1992,22 @@ def test_the_shifts_settle_beside_a_very_bright_star_in_a_sharp_blur():
         assert float((table[k] / table[f"{k}_error"]).abs().max()) < 4
 
 
+@pytest.mark.parametrize("times", [0.0, 0.3, 2.5, 8.0])
+def test_the_shifts_settle_where_a_star_changed_its_light(times):
+    """The step of its patch went as many times too far as the star is brighter than in the
+    sky. From twice on it swung from side to side, and further each time."""
+    (there,), (now,) = (
+        with_a_star(ROUND, flux, place)
+        for flux, place in ((3e3, (160.3, 150.6)), (times * 3e3, (160.5, 150.5)))
+    )
+    _, table = calibrate(
+        observe(now, ROUND, n=2), there, gain_error=0.02, motion_error=0.01
+    )
+    for name in ("dx_arcsec", "dy_arcsec"):
+        assert float((table[name] / table[f"{name}_error"]).abs().max()) < 4
+        assert float(table[name].abs().max()) < 0.03 * PITCH
+
+
 def test_the_shifts_settle_where_stars_lie_at_the_border_of_the_sky():
     """The brightest value of one lies on the sky or just beyond it, by the shift that is
     found without it or with it. The fit went to and fro between the two."""

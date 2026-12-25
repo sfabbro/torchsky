@@ -148,10 +148,12 @@ def _spline(t: Tensor, nodes: int = _NODES) -> Tensor:
     return torch.stack(w, -1)
 
 
-def _spline_slope(t: Tensor) -> Tensor:
-    """What a step of ``t`` changes in the weights of the quintic B-splines."""
-    lower = _spline(t, _NODES - 1)
-    return F.pad(lower, (1, 0)) - F.pad(lower, (0, 1))
+def _spline_slope(t: Tensor, order: int = 1) -> Tensor:
+    """The derivative of the weights of the quintic B-splines, or one of higher ``order``."""
+    w = _spline(t, _NODES - order)
+    for _ in range(order):
+        w = F.pad(w, (1, 0)) - F.pad(w, (0, 1))
+    return w
 
 
 def _spline_response(turns: Tensor) -> Tensor:
@@ -277,33 +279,36 @@ def _read(maps: Tensor, taps: _Taps) -> Tensor:
 
 
 def _read_slopes(
-    maps: Tensor, count: int, x: Tensor, y: Tensor
-) -> tuple[Tensor, Tensor, Tensor]:
+    maps: Tensor, count: int, x: Tensor, y: Tensor, order: int = 1
+) -> list[Tensor]:
     """The splines ``maps`` ``(M, H, W)`` at ``N`` positions inside the grid, and the slopes
-    of the first ``count`` of them along ``x`` and along ``y``.
+    of the first ``count`` of them along ``x`` and along ``y``. With ``order`` two, also
+    their second derivatives: along ``x``, along both, and along ``y``.
 
-    Every node is read once for all three, and on a processor for as many positions at a
+    Every node is read once for all of these, and on a processor for as many positions at a
     time as its cache holds."""
     flat, width = maps.reshape(maps.shape[0], -1), int(maps.shape[2])
     some = _AT_ONCE if maps.device.type == "cpu" else max(len(x), 1)
+    orders = [(n - k, k) for n in range(order + 1) for k in range(n + 1)]
     parts = []
     for u, v in zip(x.split(some), y.split(some), strict=True):
-        taps = _taps(u, v, width, _spline, maps)
-        steep = _taps(u, v, width, _spline_slope, maps)
-        value = flat.new_zeros(len(flat), len(u))
-        along, across = (value.new_zeros(count, len(u)) for _ in range(2))
-        for i in range(taps.wy.shape[1]):
-            row, lean = torch.zeros_like(value), torch.zeros_like(along)
-            for j in range(taps.wx.shape[1]):
-                node = flat[:, taps.start + (i * width + j)]
-                row = row + node * taps.wx[:, j]
-                lean = lean + node[:count] * steep.wx[:, j]
-            value = value + row * taps.wy[:, i]
-            along = along + lean * taps.wy[:, i]
-            across = across + row[:count] * steep.wy[:, i]
-        parts.append((value, along, across))
-    value, along, across = (torch.cat(m, 1) for m in zip(*parts, strict=True))
-    return value, along, across
+        ways = [partial(_spline_slope, order=k) for k in range(order + 1)]
+        taps = [_taps(u, v, width, way, maps) for way in ways]
+        out = [flat.new_zeros(count if sum(k) else len(flat), len(u)) for k in orders]
+        for i in range(_NODES):
+            rows = [
+                torch.zeros_like(out[0]),
+                *map(torch.zeros_like, out[1 : order + 1]),
+            ]
+            for j in range(_NODES):
+                node = flat[:, taps[0].start + (i * width + j)]
+                rows[0] = rows[0] + node * taps[0].wx[:, j]
+                for k in range(1, order + 1):
+                    rows[k] = rows[k] + node[:count] * taps[k].wx[:, j]
+            for n, (k, m) in enumerate(orders):
+                out[n] = out[n] + rows[k][: len(out[n])] * taps[m].wy[:, i]
+        parts.append(out)
+    return [torch.cat(m, 1) for m in zip(*parts, strict=True)]
 
 
 def _sample(knots: Tensor, x: Tensor, y: Tensor) -> Tensor:
@@ -2469,38 +2474,37 @@ def _calibrate(
     start = torch.tensor([0.0, 0.0, 1.0, 0.0], dtype=dtype, device=device)
     patches = _Patches.of(x, y, kernel.shape[-1], motion / pitch)
 
-    def look(
-        p: Tensor, patches: _Patches, among: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-        """Which values the shifted sky covers, their residual, slopes and variance, and
-        their share in a fit. It falls to zero at the border of the sky. If it did not, a
-        star there could swing without end between shifts with and without one value."""
+    def look(p: Tensor, patches: _Patches, among: Tensor, order: int = 1) -> _Seen:
+        """The values that the shifted sky covers."""
         at_x, at_y = patches.places(x + p[0], y + p[1])
         on = _inside(at_x, at_y, target.shape) & among
         at_x, at_y = at_x[on], at_y[on]
-        read = _read_slopes(layers, modes, at_x, at_y)
-        seen, *slopes = (_to(m, device, dtype) for m in read)
-        value, slope_x, slope_y = (
-            (m[:modes] * c[:, on]).sum(0) for m in (seen, *slopes)
-        )
+        read = _read_slopes(layers, modes, at_x, at_y, order)
+        read = [_to(m, device, dtype) for m in read]
+        value, *slopes = ((m[:modes] * c[:, on]).sum(0) for m in read)
         extra = photon[on] * (p[2] * value).clamp(min=0)
-        extra = extra + seen[modes:].sum(0) * p[2] ** 2
-        design = torch.stack(
-            [p[2] * slope_x, p[2] * slope_y, value, torch.ones_like(value)], -1
+        extra = extra + read[0][modes:].sum(0) * p[2] ** 2
+        slopes = [p[2] * m for m in slopes]
+        return _Seen(
+            on,
+            d[on] - p[3] - p[2] * value,
+            torch.stack([*slopes[:2], value, torch.ones_like(value)], -1),
+            slopes[2:],
+            noise[on] + extra,
+            _depth(at_x, at_y, target.shape),
         )
-        share = _depth(at_x, at_y, target.shape)
-        return on, d[on] - p[3] - p[2] * value, design, noise[on] + extra, share
 
     def fit(
         p: Tensor, patches: _Patches, among: Tensor
     ) -> tuple[Tensor, _Patches, Tensor]:
         """The four numbers from some of the values, the patches with their own shifts, and
         the covariance of the free numbers."""
+        order = 2 if patches.error else 1
         for _ in range(20):
-            on, z, a, variance, share = look(p, patches, among)
+            on, z, a, bends, variance, share = look(p, patches, among, order)
             soft, own = torch.ones_like(z), patches.at(on)
             for _ in range(5):
-                normal, right, moves = own.solve(a, z, share * soft / variance)
+                normal, right, moves = own.solve(a, z, share * soft / variance, bends)
                 normal = (normal + torch.diag(prior))[free][:, free]
                 right = (right + prior * (start - p))[free]
                 covariance, bad = torch.linalg.inv_ex(normal)
@@ -2530,7 +2534,7 @@ def _calibrate(
     ) -> tuple[Tensor, Tensor | None]:
         """``(H, W)`` Booleans for the values too far from the shifted sky, and for those
         that stay in doubt."""
-        on, z, a, variance, _ = look(p, patches, torch.ones_like(sure))
+        on, z, a, _, variance, _ = look(p, patches, torch.ones_like(sure))
         # those in doubt may have had no part in the fit, so its error counts
         variance = variance + ((a[:, free] @ covariance) * a[:, free]).sum(-1)
         variance = variance + patches.at(on).variance(a)
@@ -2576,6 +2580,19 @@ def _small(step: Tensor, covariance: Tensor) -> bool:
     return bool((step.abs() <= 0.1 * covariance.diagonal(0, -2, -1).sqrt()).all())
 
 
+class _Seen(NamedTuple):
+    """The values of an exposure that a shifted sky covers, beside what it shows there."""
+
+    on: Tensor  # which ones of all values
+    left: Tensor  # (N,) what the sky does not explain
+    design: Tensor  # (N, 4) the slopes along x and y, the light, and one
+    bends: list[Tensor]  # (N,) each, the second derivatives; only if patches move
+    variance: Tensor  # (N,)
+    # their share in a fit. It falls to zero at the border of the sky. If it did not, a star
+    # there could swing without end between shifts with and without one value
+    share: Tensor
+
+
 class _Moves(NamedTuple):
     """One step of the shifts of all patches."""
 
@@ -2607,9 +2624,10 @@ class _Patches(NamedTuple):
         """The patches of these positions, ``side`` cells wide."""
         index, count = x.new_zeros(len(x), dtype=torch.long), 1
         if error:
-            cells = torch.stack([torch.floor(y / side), torch.floor(x / side)])
-            found, index = torch.unique(cells, dim=1, return_inverse=True)
-            count = found.shape[1]
+            row, column = ((at / side).floor().long() for at in (y, x))
+            row, column = row - row.min(), column - column.min()
+            width = int(column.max()) + 1
+            index, count = row * width + column, (int(row.max()) + 1) * width
         return cls(index, error, x.new_zeros(count, 2), x.new_zeros(count, 2, 2))
 
     def at(self, some: Tensor) -> _Patches:
@@ -2628,10 +2646,14 @@ class _Patches(NamedTuple):
         return x + dx, y + dy
 
     def solve(
-        self, a: Tensor, z: Tensor, weight: Tensor
+        self, a: Tensor, z: Tensor, weight: Tensor, bends: list[Tensor]
     ) -> tuple[Tensor, Tensor, _Moves]:
         """Normal matrix and right side of the unknowns with the design ``a`` ``(N, P)``,
-        whose first two are the shift of all, and the step of every patch without them."""
+        whose first two are the shift of all, and the step of every patch without them.
+
+        The light that is left, ``z``, bends the cost of a shift as well. A star that is
+        ``f`` times as bright as the sky has it would go ``f`` times too far without the
+        ``bends``, and from ``f = 2`` on it would swing from side to side without end."""
         aw = a * weight[:, None]
         normal, right = aw.T @ a, aw.T @ z
         count = len(self.shift)
@@ -2648,9 +2670,16 @@ class _Patches(NamedTuple):
         tie = 1 / (self.error**2 + (self.shift**2).sum(-1, keepdim=True))
         each[..., -1] -= 5 * tie * self.shift
         known = tie[..., None] * torch.eye(2, dtype=a.dtype, device=a.device)
+        covariance = torch.linalg.inv(each[..., :2] + known)
+        bend = torch.stack([total(-weight * z * m) for m in bends], 1)
+        low, ways = torch.linalg.eigh(bend[:, [0, 1, 1, 2]].view(-1, 2, 2))
+        bend = (
+            ways * low.clamp(min=0)[:, None]
+        ) @ ways.mT  # no step longer than without
+        each[..., :2] += bend
+        normal[:2, :2] += bend.sum(0)
         share = torch.linalg.solve(each[..., :2] + 5 * known, each)
         lost = torch.einsum("tij,tik->jk", each[..., :-1], share)
-        covariance = torch.linalg.inv(each[..., :2] + known)
         moves = _Moves(share[..., -1], share[..., :-1], covariance)
         return normal - lost[:, :-1], right - lost[:, -1], moves
 
