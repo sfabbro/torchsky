@@ -19,6 +19,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pixels from the width of the stars, with an error. Guide: [Find Defects and
   Trails](../models/find-defects.md).
 
+### Security
+
+- The run-time C kernels (`TORCHSKY_NATIVE=1`) no longer load a shared object that
+  another user could have put in their cache. The default cache lies under the system
+  temporary directory, and any file found there was loaded, so on a shared host another
+  user could run code in the process. The cache must now be a directory of the current
+  user's (narrowed to its owner if group or others may write it), and a cached kernel a
+  regular file of theirs that no one else may write. Otherwise the kernel is refused with a
+  `RuntimeWarning` that names the file, and the torch code runs.
+
 ## [0.7.0] - 2026-12-24
 
 ### Highlights
