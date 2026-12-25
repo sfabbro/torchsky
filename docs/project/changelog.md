@@ -94,6 +94,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sky that was made from them they all look too bright, since it follows a part of their
   noise, and every round took up to 1% of their light. `reference=True` fits their gain to a
   sky that was made without them, as before.
+- `calibrate` (experimental) ends where the values cost least. A step counts only if they
+  cost less after it, so it cannot go to and fro, and values that are far off no longer slow
+  it down. In twelve made-up exposures one star with more light than all others had moved or
+  changed, and nothing allowed for that. 0.7.0 stopped 36 to 1,000 times its stated error
+  from the least cost there. Eleven of them now end within 0.2 times that error, and the
+  last one within 1.1.
 - `Record.detect` (experimental) counted a source twice when it lay in the middle between
   two cells of equal value.
 - `Record.change` (experimental) solves for what the sky misses in both records. An error
