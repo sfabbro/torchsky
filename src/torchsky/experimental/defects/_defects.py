@@ -14,7 +14,13 @@ from torch import Tensor
 
 from ...quality import DEFAULT_ZERO_WEIGHT_BITS, QualityBit
 from ._axes import find_column_trails, find_row_trails
-from ._background import Amplifiers, Background, check_image, measure_background
+from ._background import (
+    Amplifiers,
+    Background,
+    check_image,
+    measure_sky,
+    usable_pixels,
+)
 from ._crosstalk import CrosstalkLight
 from ._detector import (
     FLAGGED,
@@ -334,7 +340,8 @@ def find_defects(
             columns.
         detector: its gain, full well and amplifiers.
         mask: ``(H, W)`` Boolean, ``True`` for the values to use. The others are flagged as
-            bad pixels, and so are those that are not finite.
+            bad pixels, and so are those that are not finite, blocks of 16 by 16 pixels or
+            more that hold one value, and an amplifier that shows no sky.
         crosstalk: light of other amplifiers, from :func:`crosstalk_light`. Without it the
             copy of a bright star passes for a star, or for bad pixels if it is dark.
         network: the network to use. If not given, the one that comes with the package.
@@ -353,13 +360,11 @@ def find_defects(
     _check(image, mask, crosstalk, fwhm, threshold)
     values = data = image.to(torch.float32)
     amplifiers = detector.spans(data.shape[1])
-    good = torch.isfinite(data)
-    if mask is not None:
-        good = good & mask
+    good, full = usable_pixels(values, mask, detector.saturation)
     if crosstalk is not None:
         place = (crosstalk.rows, crosstalk.columns)
         data = data.index_put(place, -crosstalk.mean, accumulate=True)
-    background = measure_background(data, good, amplifiers)
+    background, good = measure_sky(data, good, full, amplifiers)
     residual = _in_noise(data, good, background, crosstalk)
     # Rules. The pixels of a dark column or row tell on it, so dead ones go last.
     wells, bleeds = saturation(values, good, detector.saturation, residual)
@@ -437,7 +442,7 @@ def find_defects(
             # A wide trail, or many of them, fill enough of the cells of the sky to raise it,
             # which takes a part of their light. So the sky is measured without that light.
             others = data - _light(compress(lines, again), background.noise())
-            background = measure_background(others, good, amplifiers)
+            background, _ = measure_sky(others, good, full, amplifiers)
             residual = levelled(_in_noise(data, good, background, crosstalk))
             lines = _apart(residual, weight, lines, again)
         for line in lines:

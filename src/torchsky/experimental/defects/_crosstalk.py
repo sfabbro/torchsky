@@ -22,7 +22,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from ._background import Background, check_image, measure_background
+from ._background import Background, check_image, measure_sky, usable_pixels
 
 if TYPE_CHECKING:
     from ._defects import Detector
@@ -53,8 +53,11 @@ _CONTROLS = 128
 _HALO = 150
 # Squares that must agree for a fit, the strips of rows and of columns that give its errors, its
 # largest number of rounds, and in units of the error the change at which it ends and the
-# least change of the share with the light that is taken for real.
-_ENOUGH, _STRIPS, _ROUNDS, _STILL, _BENT = 8, 16, 20, 0.05, 3.0
+# least value that is taken for real, of a new pair or of the change of the share with light.
+_ENOUGH, _STRIPS, _ROUNDS, _STILL, _REAL = 8, 16, 20, 0.05, 3.0
+# Ten times what the worst cameras leave. A larger share means that the source shows copies of
+# the target, or that both show copies of a star elsewhere.
+_MOST_SHARE = 0.1
 # Error of the model itself, as a share of the copy, and the size of a copy that is worth
 # keeping, as a share of the noise.
 _MODEL, _KEPT = 0.03, 0.03
@@ -148,13 +151,15 @@ def measure_crosstalk(
 
     Args:
         images: ``(H, W)`` image of each detector without its bias, best before it is divided
-            by the flat field: what is copied is the signal as it was read.
+            by the flat field: what is copied is the signal as it was read. Give all that are
+            read together, or two copies of a star elsewhere may pass for a pair.
         detectors: what is known of each. All amplifiers must have the same size.
         masks: ``(H, W)`` Boolean for each, ``True`` for the values to use. Leave full wells
             in: they give the most.
         known: pairs from earlier exposures of the same camera. They are measured again,
             however faint they are here, and the mean of all measures is given, each by its
-            error. A pair with infinite errors asks for a first measure.
+            error. A pair with infinite errors asks for a first measure. One of which an
+            amplifier is dead here stays as it is.
         executor: runs the detectors side by side if it is given, for example a
             ``ThreadPoolExecutor``.
 
@@ -177,16 +182,17 @@ def measure_crosstalk(
     del looks
     turns = _search(list(sides.values()), votes, apply)
     turns |= {names: pair.turned for names, pair in pairs.items()}
-    sources: dict[_Name, list[tuple[_Side, _Turned]]] = {}
+    sources: dict[int, dict[_Side, list[tuple[_Side, _Turned]]]] = {}
     for (source, target), turned in sorted(turns.items()):
-        sources.setdefault(target, []).append((sides[source], turned))
-
-    def fit(target: _Name) -> list[Crosstalk]:
-        return _fit(views[target[0]], sides[target], sources[target])
-
-    for pair in itertools.chain(*apply(fit, sorted(sources))):
+        targets = sources.setdefault(target[0], {})
+        targets.setdefault(sides[target], []).append((sides[source], turned))
+    fits = apply(lambda number: _fits(views[number], sources[number]), sources)
+    for pair in itertools.chain(*fits):
         names = (pair.source, pair.target)
-        pairs[names] = _mean(pairs[names], pair) if names in pairs else pair
+        if names in pairs:
+            pairs[names] = _mean(pairs[names], pair)
+        elif _confirmed(pair):
+            pairs[names] = pair
     return tuple(sorted(pairs.values(), key=lambda pair: (pair.target, pair.source)))
 
 
@@ -291,6 +297,13 @@ def _copy(pair: Crosstalk, side: _Side) -> tuple[Tensor, Tensor]:
     return mean, variance + (_MODEL * mean) ** 2
 
 
+def _confirmed(pair: Crosstalk) -> bool:
+    """Whether the fit tells what a pair leaves from nothing. A copy of a copy is found by the
+    search too, and explained by the others in the fit."""
+    share = abs(pair.slope) > _REAL * pair.slope_error
+    return share or abs(pair.full or 0.0) > _REAL * pair.full_error
+
+
 def _mean(one: Crosstalk, two: Crosstalk) -> Crosstalk:
     """The mean of two measures of a pair, each by its error."""
 
@@ -330,17 +343,22 @@ class _View:
         return self.image.to(torch.float32).contiguous()
 
     @cached_property
-    def good(self) -> Tensor:
-        good = torch.isfinite(self.data)
-        return good if self.mask is None else good & self.mask
-
-    @cached_property
     def spans(self) -> tuple[tuple[int, int], ...]:
         return self.detector.spans(self.image.shape[1])
 
     @cached_property
+    def sky(self) -> tuple[Background, Tensor]:
+        """The sky, and which values can be compared with it."""
+        good, wells = usable_pixels(self.data, self.mask, self.detector.saturation)
+        return measure_sky(self.data, good, wells, self.spans)
+
+    @property
     def background(self) -> Background:
-        return measure_background(self.data, self.good, self.spans)
+        return self.sky[0]
+
+    @property
+    def good(self) -> Tensor:
+        return self.sky[1]
 
     def shape(self, amplifier: int) -> tuple[int, int]:
         first, last = self.spans[amplifier]
@@ -504,12 +522,19 @@ def _votes(residual: Tensor) -> Tensor:
 
 def _around(image: Tensor) -> Tensor:
     """Mean of the values within some 28 pixels."""
-    cells = F.avg_pool2d(
-        image[None, None], _CELL, ceil_mode=True, count_include_pad=False
-    )
-    cells = F.avg_pool2d(cells, _CELLS, 1, _CELLS // 2, count_include_pad=False)
-    wide = F.interpolate(cells, scale_factor=_CELL, mode="nearest")[0, 0]
-    return wide[: image.shape[0], : image.shape[1]]
+    wide = F.interpolate(_smooth(_cells(image)), scale_factor=_CELL, mode="nearest")
+    return wide[0, 0, : image.shape[0], : image.shape[1]]
+
+
+def _cells(image: Tensor) -> Tensor:
+    """Mean of the values in each cell, ``(1, 1, GY, GX)``."""
+    image = image[None, None]
+    return F.avg_pool2d(image, _CELL, ceil_mode=True, count_include_pad=False)
+
+
+def _smooth(cells: Tensor) -> Tensor:
+    """Mean of the cells around each cell."""
+    return F.avg_pool2d(cells, _CELLS, 1, _CELLS // 2, count_include_pad=False)
 
 
 # ------------------------------------------------------------------ all pairs
@@ -660,33 +685,50 @@ class _Voters:
 
 # ------------------------------------------------------------------ one target
 @torch.no_grad()
+def _fits(
+    view: _View, sources: Mapping[_Side, Sequence[tuple[_Side, _Turned]]]
+) -> list[Crosstalk]:
+    """All pairs of the targets on one detector."""
+    good, light = view.good & ~view.full(), view.light()
+    noise, pairs = view.background.noise(), []
+    for target, own in sources.items():
+        columns = slice(target.first, target.first + target.shape[1])
+        maps = [part[:, columns].contiguous() for part in (light, good, noise)]
+        pairs += _fit(target, own, *maps)
+    return pairs
+
+
 def _fit(
-    view: _View, target: _Side, sources: Sequence[tuple[_Side, _Turned]]
+    target: _Side,
+    sources: Sequence[tuple[_Side, _Turned]],
+    light: Tensor,
+    good: Tensor,
+    noise: Tensor,
 ) -> list[Crosstalk]:
     """All pairs of one target, measured one after the other, each without the copies of the
     others, until nothing changes."""
-    own = slice(target.first, target.first + target.shape[1])
-    good = (view.good & ~view.full())[:, own]
-    noise = view.background.noise()[:, own]
-    seen = (view.light()[:, own] / noise).masked_fill_(~good, 0.0)
-    parts = [_Part(side, turned, target, good, noise) for side, turned in sources]
-    model = torch.zeros_like(seen)
+    # A copy may be bright enough to pass for a star of its amplifier. What it seems to leave
+    # lies where the star itself leaves something, so there only the brightest source counts.
+    brightest = torch.zeros_like(light)
+    for side, turned in sources:
+        place = side.copies(turned)
+        brightest[place] = brightest[place].maximum(side.light)
+    maps = (good, noise, brightest)
+    parts = [_Part(side, turned, target, *maps) for side, turned in sources]
+    rest = light.masked_fill(~good, 0.0)
     for part in parts:
-        part.start(seen)
-        part.add(model, 1.0)
+        part.start(rest)
     parts = [part for part in parts if any(part.use)]
+    cut = _CUT * noise
     for _ in range(_ROUNDS):
         moved = 0.0
         for part in parts:
-            rest = seen - model
-            near = (good & (rest.abs() < _CUT)).to(rest.dtype)
-            rest = near * (rest - _around(near * rest) / _around(near).clamp_min(1e-6))
-            part.add(model, -1.0)
+            near = (good & (rest.abs() < cut)).to(rest.dtype)
             moved = max(moved, part.solve(rest, near))
-            part.add(model, 1.0)
         if moved < _STILL:
             break
-    return [part.result() for part in parts]
+    pairs = [part.result() for part in parts]
+    return [pair for pair in pairs if abs(pair.slope) < _MOST_SHARE]
 
 
 class _Part:
@@ -696,10 +738,17 @@ class _Part:
     full wells. The mean around each pixel is taken off the data and off the terms alike, so
     that no halo or level of the target enters. Values that lie further from the model than the
     cut are left out, at the copies and around them: a star of the target hides what is there.
+    So wells that are full all around tell nothing: what they leave is a part of the sky.
     """
 
     def __init__(
-        self, side: _Side, turned: _Turned, target: _Side, good: Tensor, noise: Tensor
+        self,
+        side: _Side,
+        turned: _Turned,
+        target: _Side,
+        good: Tensor,
+        noise: Tensor,
+        brightest: Tensor,
     ) -> None:
         rows, columns = side.copies(turned)
         use = good[rows, columns] & (side.full != 0.5)
@@ -714,61 +763,77 @@ class _Part:
         self.strips = [place * _STRIPS // size for place, size in places]
         self.scale = float(side.light.max()) if len(rows) else 1.0
         light = side.light / self.scale * (1 - side.full)
-        self.terms = torch.stack((light, light**2, side.full)) / noise[rows, columns]
-        flat, around = torch.zeros_like(noise), []
-        for term in self.terms:
-            flat[rows, columns] = term
-            around.append(_around(flat)[rows, columns])
-        self.sharp = self.terms - torch.stack(around)
+        self.terms = torch.stack((light, light**2, side.full))
+        fainter = side.light < brightest[rows, columns]
+        self.noise = noise[rows, columns].masked_fill_(fainter, torch.inf)
+        # The cell of each copy, and how much of the mean of the cell is due to one pixel.
+        (height, width), down, across = side.shape, rows // _CELL, columns // _CELL
+        self.cell = down * math.ceil(width / _CELL) + across
+        tall, wide = height - _CELL * down, width - _CELL * across
+        self.part = 1.0 / (tall.clamp_max(_CELL) * wide.clamp_max(_CELL))
         # Whether enough is seen of the light below full wells, and of full wells.
         self.use = [False, False]
         self.values, self.errors = torch.zeros(2, 3, dtype=torch.float64)
 
-    def add(self, model: Tensor, sign: float) -> None:
-        """Adds the copy to a model of the target, in units of the noise."""
-        copy = sign * self.values.to(self.terms) @ self.terms
-        model.view(-1).index_add_(0, self.place, copy)
+    def _set(self, values: Tensor, rest: Tensor) -> None:
+        """New values, and the ``rest`` of the target with the old copy but without the new."""
+        change = (self.values - values).to(self.terms) @ self.terms
+        rest.view(-1).index_add_(0, self.place, change)
+        self.values = values
 
-    def start(self, seen: Tensor) -> None:
+    def start(self, rest: Tensor) -> None:
         """The slope and the full wells that the squares agree on."""
-        here = seen.flatten()[self.place]
+        here, values = rest.flatten()[self.place] / self.noise, self.values.clone()
         for kind, i in enumerate((0, 2)):
-            pixels = torch.nonzero(self.terms[i])[:, 0]
-            if len(pixels):
-                values = (self.terms[i][pixels], here[pixels], self.member[pixels])
-                slope, agree = _agreed(*values)
+            term = self.terms[i] / self.noise
+            use = term != 0
+            if use.any():
+                slope, agree = _agreed(term[use], here[use], self.member[use])
                 if agree >= _ENOUGH:
-                    self.use[kind], self.values[i] = True, slope
+                    self.use[kind], values[i] = True, slope
+        self._set(values, rest)
 
     def solve(self, rest: Tensor, near: Tensor) -> float:
         """Least squares on the values that are ``near`` the model, and by how many times its
         error a term has changed at most."""
-        seen = rest.flatten()[self.place] + self.values.to(self.sharp) @ self.sharp
-        weight, before = near.flatten()[self.place], self.values
-        slope, full = self.use
-        self._solve(seen, weight, [slope, slope, full])
-        if abs(self.values[1]) < _BENT * self.errors[1]:
-            self._solve(seen, weight, [slope, False, full])
-        change = (self.values - before).abs() / self.errors
-        return float(change[self.errors > 0].amax())
+        here, share = near.flatten()[self.place], _smooth(_cells(near)).clamp_min(1e-6)
+        level = _smooth(_cells(near * rest)) / share
+        cells = share.new_zeros(len(self.terms), share.numel())
+        cells.index_add_(1, self.cell, here * self.part * self.terms)
+        around = _smooth(cells.view(-1, *share.shape[1:])) / share
+        terms = self.terms - around.flatten(1)[:, self.cell]
+        seen = rest.flatten()[self.place] - level.flatten()[self.cell]
+        seen = seen + self.values.to(terms) @ terms
+        weight, (slope, full) = here / self.noise**2, self.use
+        values, errors = self._solve(terms, seen, weight, [slope, slope, full])
+        if abs(values[1]) < _REAL * errors[1]:
+            values, errors = self._solve(terms, seen, weight, [slope, False, full])
+        change = (values - self.values).abs() / errors
+        self._set(values, rest)
+        self.errors = errors
+        return float(change[errors > 0].amax())
 
-    def _solve(self, seen: Tensor, weight: Tensor, use: list[bool]) -> None:
-        terms = self.sharp[torch.tensor(use, device=seen.device)]
+    def _solve(
+        self, terms: Tensor, seen: Tensor, weight: Tensor, use: list[bool]
+    ) -> tuple[Tensor, Tensor]:
+        terms = terms[torch.tensor(use, device=seen.device)]
         count = len(terms)
         # Normal equations of each strip, the right side last.
         products = weight * terms * torch.cat((terms, seen[None]))[:, None]
-        self.values, self.errors = torch.zeros(2, 3, dtype=torch.float64)
+        values, errors = torch.zeros(2, 3, dtype=torch.float64)
         for strip in self.strips:
             sums = products.new_zeros(count + 1, count, _STRIPS)
             sums = sums.index_add_(2, strip, products).cpu().double().movedim(2, 0)
             total = sums.sum(0)
-            self.values[use] = _least_squares(total)
+            values[use] = _least_squares(total)
             # The error is what it changes to leave out each strip in turn, or more if there is
             # more noise than that.
-            change = _least_squares(total - sums) - self.values[use]
-            noise = torch.linalg.pinv(total[:-1], hermitian=True).diagonal()
-            error = change.square().sum(0).maximum(noise).sqrt()
-            self.errors[use] = self.errors[use].maximum(error)
+            change = _least_squares(total - sums) - values[use]
+            least = torch.linalg.pinv(total[:-1], hermitian=True).diagonal()
+            error = change.square().sum(0).maximum(least).sqrt()
+            error[least == 0] = torch.inf  # nothing tells of this term
+            errors[use] = errors[use].maximum(error)
+        return values, errors
 
     def result(self) -> Crosstalk:
         slope, bend, full = self.values.tolist()

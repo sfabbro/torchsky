@@ -31,7 +31,9 @@ What can be told by arithmetic is told by arithmetic, and learning is kept for t
 
 1. **Sky and noise.** The level of the sky and its noise are measured on cells of 128
    pixels for every amplifier, from the data alone. All that follows is in units of that
-   noise, so the unit of the image does not matter.
+   noise, so the unit of the image does not matter. Full wells are left out of the sky. No
+   sky is without noise, so a block of 16 by 16 pixels or more that holds one value was not
+   read, or was filled in, and is bad. So is an amplifier that shows no sky at all.
 2. **Wells, columns, rows, dead pixels.** Rules find them. A column is bad if it stands off
    its neighbours over some 450 rows, or over 200 if it is sharper than the stars, as no
    light can be. One that does so by a small part of the noise is not thrown away: its
@@ -71,7 +73,9 @@ agree: more than at wrong places of the same exposure, and not only along a line
 be a trail that crosses both detectors. What is found is then fitted. A copy is a share of
 the light, which may change with the light, and a constant for full wells, because their
 light is more than the scale of the data shows. The errors come from leaving out strips of
-the detector, so one very bright star cannot pass for certainty.
+the detector, so one very bright star cannot pass for certainty. Some copies are bright enough
+to pass for stars themselves. What they seem to leave lies where the star leaves something, and
+there only the brightest source counts.
 
 `restored` learns nothing either. The air blurs the sky, so nothing on the image is sharper
 than a star, and pixels next to each other share most of their light. How much follows from
@@ -209,7 +213,8 @@ assert (found.mean() - leak)[leak > 20].abs().median() < 2
 ```
 
 On real data, measure on images without their bias but before the flat field, because what
-leaks is the signal as it was read. Crosstalk stays the same until somebody works on the
+leaks is the signal as it was read. Give all detectors that are read together: two copies of a
+star that is not given may pass for a pair. Crosstalk stays the same until somebody works on the
 electronics. So one table, made of a few exposures with bright stars, serves all exposures of
 that period, also those that show too little of it to be measured:
 
@@ -354,17 +359,18 @@ MegaCam:
 | Question | Data | Answer |
 |---|---|---|
 | Is it found? | Detectors 31 and 32 of OmegaCAM, which are known to show each other's stars | Both ways on all six exposures. In January 2014 a full well left −520 and +215 units, within 3% of what [KiDS](https://arxiv.org/abs/1507.00742) took off in the months before |
-| Are pairs made up? | A million pairs and orientations on both cameras | None that the readout rules out. Six more pairs were found among detectors 27 to 32 of OmegaCAM and 14 on MegaCam, and all 20 are turned as the readout demands |
+| Are pairs made up? | A million pairs and orientations on both cameras | None that the readout rules out. Six more pairs were found among detectors 27 to 32 of OmegaCAM and 13 on MegaCam, and all 19 are turned as the readout demands |
 | What is left of a copy? | Copies of up to 40 times the noise on OmegaCAM | At most 0.35 of the noise in the median, at any brightness of the star |
 | What does it change? | Nine detectors of OmegaCAM on four nights, with and without it | 27 527 pixels of copies were flagged as bad and 59 still are, 611 as cosmic rays and 58 still are. Of 56 columns that stood off, 22 were copies of bleeds |
-| Does a table hold for other exposures? | Neighbours in the readout of MegaCam, measured on nine exposures from 2005 to 2024 | On a tenth, in a narrow band, 0.79 of the noise is expected at the brighter copies, and 0.91 ± 0.03 is seen |
+| Does a table hold for other exposures? | Neighbours in the readout of MegaCam, measured on nine exposures from 2005 to 2024 | On a tenth, in a narrow band, 0.82 of the noise is expected at the brighter copies, and 0.92 ± 0.03 is seen |
 
 A full well of MegaCam leaves only two to six units on its neighbours. That is a tenth of
 the noise in a broad band, but more than the noise in a narrow one.
 
 One exposure of MegaCam takes 25 to 51 seconds on four CPU cores, from the file to the linked
 trails. The median of 21 exposures is 31 seconds. Crosstalk adds 2.5 seconds to that if a
-table is at hand, and nine more on an exposure where it is measured.
+table is at hand, and nine more on an exposure where it is measured, or 18 if all 236
+neighbours in the readout are asked for.
 
 ## Pitfalls
 
@@ -372,7 +378,9 @@ table is at hand, and nine more on an exposure where it is measured.
   it. `found.background` is there to find defects, not to subtract a sky: light that is as
   smooth as its cells is in it.
 - **Mask what is known to be bad.** Give `mask` for the pixels that calibration has
-  condemned. Those that hold a constant, such as zero, spoil the noise of their cell.
+  condemned. Blocks of zeros are found without it, but many single columns of zeros spoil
+  the noise of their cell, and a dead amplifier that still has read noise passes for a dark
+  sky.
 - **Flat-field the image first**, above all in the blue. There a thinned detector has a
   pattern like bricks, whose joints cross it in straight lines. On a raw frame some of them
   pass for trails.

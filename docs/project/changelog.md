@@ -10,10 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `torchsky.experimental.defects` (experimental): `find_defects` finds cosmic rays, trails
-  of satellites and aircraft, bad columns, dead pixels and full wells on a single
-  exposure, on any device. It never changes the image. It gives quality bits, the log odds
-  of every pixel, and the light that trails and faint columns add with its variance, so
-  that a fit can leave pixels out, let them count less, or model what lies on them.
+  of satellites and aircraft, bad columns, dead pixels and amplifiers, and full wells on a
+  single exposure, on any device. It never changes the image. It gives quality bits, the
+  log odds of every pixel, and the light that trails and faint columns add with its
+  variance, so that a fit can leave pixels out, let them count less, or model what lies on
+  them.
   `link_trails` follows trails across the detectors of a camera, and `trail_light` draws
   one with gradients. `measure_crosstalk` finds the amplifiers of a camera that show copies
   of the bright stars of others, and `crosstalk_light` gives what that adds to each

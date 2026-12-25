@@ -26,7 +26,10 @@ from torchsky.experimental.defects import (
     measure_crosstalk,
     trail_light,
 )
-from torchsky.experimental.defects._background import measure_background
+from torchsky.experimental.defects._background import (
+    blank_pixels,
+    measure_background,
+)
 from torchsky.experimental.defects._crosstalk import (
     _mean,
     _on_lines,
@@ -1168,6 +1171,44 @@ def test_an_image_without_any_good_value_is_all_bad():
     assert (found.ivar(image) == 0).all()
 
 
+@pytest.mark.parametrize("value", [0.0, SKY, math.nan])
+def test_a_dead_amplifier_is_bad_and_tells_nothing_of_the_other(value):
+    """It holds one value, and no sky is without noise."""
+    image = expose(stars(60, 51), 51)
+    alone = find_defects(image[:, :320], Detector(GAIN, FULL))
+    image[:, 320:] = value
+    found = find_defects(image, DETECTOR)
+    assert found.background.measured == (True, False)
+    assert flagged(found, QualityBit.BAD_PIXEL)[:, 320:].all()
+    assert (found.ivar()[:, 320:] == 0).all() and not found.trails
+    assert found.background.typical_noise() == alone.background.typical_noise()
+    assert (found.bits[:, :320] != alone.bits).float().mean() < 1e-4
+
+
+def test_blocks_of_one_value_are_bad():
+    """Zeros where nothing was read, and the level of the sky where it was filled in."""
+    image, blocks = expose(stars(60, 52), 52), torch.zeros(ROWS, COLUMNS).bool()
+    image[100:180, 50:300] = 0.0
+    image[500:516, 400:416] = SKY
+    blocks[100:180, 50:300] = blocks[500:516, 400:416] = True
+    bad = flagged(find_defects(image, DETECTOR), QualityBit.BAD_PIXEL)
+    assert bad[blocks].all() and bad[~blocks].sum() < 10
+    # Not by chance, even where the noise is small against the step between two values.
+    steps = (0.3 * torch.randn(ROWS, COLUMNS, generator=draw(53))).round()
+    assert not blank_pixels(steps).any()
+
+
+def test_a_giant_star_at_the_border_does_not_raise_the_sky():
+    """Its full wells cover several cells. They differ, because the flat field does."""
+    image = expose(stars(60, 54), 54)
+    image[600:, 200:] = 1.05 * FULL + 500 * torch.randn(168, 440, generator=draw(54))
+    found = find_defects(image, DETECTOR)
+    assert (found.background.level() / SKY - 1).abs().max() < 0.03
+    assert (found.background.noise() / NOISE - 1).abs().max() < 0.2
+    assert flagged(found, QualityBit.SATURATED)[600:, 200:].all()
+    assert flagged(found, QualityBit.BAD_PIXEL).sum() < 10
+
+
 def test_the_offsets_of_rows_are_known_but_not_flagged():
     r = draw(11)
     image = expose(stars(60, 60), 60)
@@ -1357,9 +1398,14 @@ def bright_stars(count: int, seed: int) -> torch.Tensor:
     return light[reach:-reach, reach:-reach]
 
 
-def camera(seed: int, pairs: tuple = PAIRS, count: int = 160):
-    """An exposure of four detectors with bright stars, and what crosstalk adds to each."""
+def camera(seed: int, pairs: tuple = PAIRS, count: int = 160, only: tuple = ()):
+    """An exposure of four detectors with bright stars, and what crosstalk adds to each. The
+    stars lie on all amplifiers, or on one ``only``."""
     lights = [bright_stars(count, 100 * seed + n) for n in range(len(CAMERA))]
+    if only:
+        dark = torch.ones(len(CAMERA), COLUMNS)
+        dark[only[0], slice(*AMPLIFIERS[only[1]])] = 0.0
+        lights = [light * (1 - no) for light, no in zip(lights, dark, strict=True)]
     added = [torch.zeros_like(light) for light in lights]
     for pair in pairs:
         (source, one), (target, two) = pair.source, pair.target
@@ -1442,6 +1488,48 @@ def test_known_pairs_are_measured_on_every_exposure(mosaic):
     assert measure_crosstalk(mosaic["images"], CAMERA, known=[fixed])[0] == fixed
     dark = [expose(torch.zeros(ROWS, COLUMNS).double(), n) for n in range(4)]
     assert measure_crosstalk(dark, CAMERA, known=[first]) == (first,)
+
+
+@pytest.mark.parametrize("value", [0.0, SKY, 1.02 * FULL])
+def test_an_amplifier_without_a_sky_tells_nothing_of_a_pair(mosaic, value):
+    images = [image.clone() for image in mosaic["images"]]
+    images[1][:, :320] = images[3][:, :320] = value
+    known = mosaic["pairs"]  # in the order of PAIRS
+    strong, upside_down, same_detector, mirrored = measure_crosstalk(
+        images, CAMERA, known=known
+    )
+    for pair, before in ((strong, known[0]), (mirrored, known[3])):
+        assert pair.slope == before.slope and pair.slope_error == before.slope_error
+        assert pair.full == pytest.approx(before.full, rel=1e-6)
+    assert upside_down.slope_error < known[1].slope_error
+    assert same_detector.slope_error < known[2].slope_error
+    # A pair that asks for its first measure still asks for it.
+    asked = replace(STRONG, slope=0.0, slope_error=math.inf, full_error=math.inf)
+    first, *_ = measure_crosstalk(images, CAMERA, known=[asked])
+    assert first.source == STRONG.source and first.slope_error == math.inf
+    light = crosstalk_light(images, CAMERA, known)[0]
+    if value < FULL:
+        assert light is None
+    else:
+        assert (light.mean == known[0].full).all() and len(light.mean) == ROWS * 320
+
+
+@pytest.mark.parametrize(
+    "shares, only", [((8e-3, 3e-3), ()), ((8e-3, 3e-3), (1, 0)), ((3e-2, 1e-2), (1, 0))]
+)
+def test_a_copy_of_a_copy_is_no_pair(shares, only):
+    """Copies that are bright pass for stars, and may be the only ones of their amplifier. What
+    they seem to leave lies where the star itself leaves something, or on the star."""
+    one = Crosstalk((1, 0), (2, 0), (False, True), shares[0])
+    two = Crosstalk((1, 0), (3, 1), (True, False), shares[1])
+    images, _ = camera(101, (one, two), 300, only)
+    pairs = measure_crosstalk(images, CAMERA)
+    assert [(p.source, p.target, p.turned) for p in pairs] == [
+        (p.source, p.target, p.turned) for p in (one, two)
+    ]
+    for pair, share in zip(pairs, shares, strict=True):
+        assert pair.slope == pytest.approx(share, rel=0.03)
+        assert pair.full == pytest.approx(share * WELL, abs=0.02 * share * WELL + 3)
 
 
 def test_one_bright_region_does_not_bend_the_curve():
