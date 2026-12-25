@@ -81,9 +81,7 @@ def main() -> None:
     # One sky of all dates, the exposures brought to one pointing, and that sky once more.
     exposures = open_exposures(files, blurs, target=target, device=args.device)
     sky = infer(gather(exposures, target), Learned())
-    exposures, moved = calibrate(
-        exposures, sky, reach_arcsec=0.15, pointing_error=0.1, gain_error=0.03
-    )
+    exposures, moved = calibrate(exposures, sky, pointing_error=0.05, gain_error=0.03)
     sky = infer(gather(exposures, target, sky=sky), Learned())
     shift = 1e3 * torch.hypot(moved["dx_arcsec"], moved["dy_arcsec"])
     print(

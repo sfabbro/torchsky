@@ -246,18 +246,11 @@ def aperture(east, north):  # arcsec from the position
     return (torch.hypot(east, north) < 0.5).double()
 
 
-def less_its_ring(east, north):
-    away = torch.hypot(east, north)
-    ring = (away > 0.8) & (away < 1.2)
-    return aperture(east, north) - 0.5**2 / (1.2**2 - 0.8**2) * ring.double()
-
-
 def long_to_the_north(east, north):
     return (north**2 - east**2) * torch.exp(-(east**2 + north**2) / 0.3)
 
 
 flux, error = sky.sum("F277W", ra, dec, aperture, 0.5)  # MJy/sr times arcsec^2
-flux, error = sky.sum("F277W", ra, dec, less_its_ring, 1.2)
 shape, error = sky.sum("F277W", ra, dec, long_to_the_north, 1.5)
 ```
 

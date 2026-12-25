@@ -51,7 +51,7 @@ from .learned import FILTERS
 from .record import Exposure, Response, _window
 from .render import PSFModes
 
-__all__ = ["blur_files", "open_exposures", "read_blur"]
+__all__ = ["blur_files", "open_exposures"]
 
 _Path = str | os.PathLike[str]
 
@@ -540,27 +540,8 @@ def blur_files(files: _Path | Iterable[_Path]) -> dict[str, str]:
     return {s.name: s.url for image in _images(files) for s in _sources(image)}
 
 
-def read_blur(path: _Path, *, modes: int = 1) -> Response:
-    """The blur of an instrument, from a public table.
-
-    This reads the tables of JWST's and Hubble's cameras by STScI (``STDPSF_*.fits``),
-    those of Euclid's two cameras (``*MDL-PSF*.psf`` and ``*CAL-PSF*.fits``) and those of
-    WISE (``pass2_w?_psf.tar.gz``).
-
-    Args:
-        path: the file.
-        modes: 1 gives the mean over the detector. A table of STScI holds the blur at
-            many places, and more modes follow its change from one to the next. That
-            matters for shapes, and where exposures see a source at different places of
-            the detector. With three modes stars of ACS F606W differ from their blur by
-            3% instead of 8%, while those of F814W gain nothing. The record then holds
-            that many kernels, and takes longer. The response is for positions on the
-            whole detector.
-    """
-    return _response(_read_tables(Path(path)), modes)
-
-
 def _response(tables: _Tables, modes: int, error: float = 0.0) -> Response:
+    """The blur of some tables: their mean, and the ``modes - 1`` strongest ways to differ."""
     if modes < 1:
         raise ValueError("modes must be one or more")
     values = tables.values.double()
@@ -835,8 +816,12 @@ def open_exposures(
         target: a grid. Only the detectors that see it are read, and only the part of each
             that shows it is kept. The background still comes from the whole detector, and
             the blur takes the shape that the pixels have in the middle of the part.
-        modes: how closely the blur follows its change over the detector, as in
-            :func:`read_blur`. It counts for the tables of JWST and Hubble in a folder.
+        modes: 1 takes the mean of the public tables over the detector. Those of JWST and
+            Hubble hold the blur at many places, and more modes follow its change from one
+            to the next. That matters for shapes, and where exposures see a source at
+            different places of the detector. With three modes stars of ACS F606W differ
+            from their blur by 3% instead of 8%, while those of F814W gain nothing. The
+            record then holds that many kernels, and takes longer.
         device: where the values go. ``None`` is the CPU.
 
     Returns:

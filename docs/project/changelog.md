@@ -19,104 +19,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pixels from the width of the stars, with an error. Guide: [Find Defects and
   Trails](../models/find-defects.md).
 - `torchsky.experimental.telescopes` (experimental): `open_exposures` opens the calibrated
-  exposures of JWST NIRCam, Hubble ACS and WFC3, Euclid and WISE. They come out alike
-  whatever the archive: light above the background in MJy/sr, the noise of a blank pixel,
-  the pixels to use, the pointing and the blur, and only the part of a detector that shows
-  the target if there is one. `blur_files` names the public blur tables that a set of
-  exposures needs, and `read_blur` reads one, with its change over the detector if asked.
-  Guide: [Open Real Exposures](../models/records.md#open-real-exposures).
+  exposures of JWST NIRCam, Hubble ACS and WFC3, Euclid and WISE, all alike: light in MJy/sr,
+  noise, the pixels to use, pointing and blur. `blur_files` names the public blur tables that
+  they need. Guide: [Open Real Exposures](../models/records.md#open-real-exposures).
 - `Sky.sum` (experimental): the light in an aperture, or in any other weighted sum over a
-  sky, at a list of positions, with an error that counts what neighbouring cells share.
-  `Sky.draw` gives another sky that is as likely. A third small network of `Learned` states
-  the errors that cells share. Guide:
+  sky, with an error that counts what neighbouring cells share. `Sky.draw` gives another sky
+  that is as likely. Guide:
   [Measure an Aperture or a Shape](../models/learned-prior.md#measure-an-aperture-or-a-shape).
-- `Response(error=...)` (experimental) states the share of a source's light that a blur gets
-  wrong, and `open_exposures` states what real exposures show, from 0.5% for WISE to 4% for
-  JWST filters without a blur table of their own. `Record.measure`, `Record.detect`,
-  `Record.change`, `calibrate` and `whiten` count it, by a law that has no scale of its own.
-  Errors then also hold for sources above 30 times the noise, and far less of what a wrong
-  blur moves beside a bright source is found as a change. Guide:
+- `Response(error=...)` (experimental): the share of a source's light that a blur gets wrong.
+  Fluxes, changes, detections, `calibrate` and `whiten` count it, so their errors hold for
+  bright sources too. `open_exposures` states what real exposures show. Guide:
   [State the Error of a Blur](../models/records.md#state-the-error-of-a-blur).
-- `Exposure(doubt=...)` (experimental) marks values that a cosmic ray may have hit.
-  `calibrate` with `reject` takes back those that the sky or the other exposures explain.
-  `open_exposures` marks them from the flags of Hubble and Euclid, which also cover the
-  middles of bright stars.
 - `Record.motion` (experimental): how far a source lies from where a sky has it on one date,
-  and how much brighter it is, with the errors of both and what they share. Where sources
-  lie close together, every cell belongs to the nearest one. `calibrate(motion_error=...)`
-  lets single stars move by themselves, so that a bright one does not take the pointing of
-  its exposures with it, however far it went. Seven stars of GOODS-South, on two dates of
-  Euclid half a year apart, moved as Gaia DR4 says to 3 milliarcseconds along each axis. Guide:
+  and how much brighter it is, with the errors of both. Guide:
   [Measure How Stars Move](../models/records.md#measure-how-stars-move).
+- `calibrate` (experimental): `pointing_error` says how well the pointing is known, of any
+  kind and not only of a FITS header. `motion_error` lets single stars move by themselves.
+  Values in `Exposure.doubt`, which an archive only suspects, come back where the sky or the
+  other exposures explain them.
 - Example `jwst_supernova.py`: a supernova in GOODS-South, found and measured in twelve
-  public JWST exposures of four dates with `open_exposures`, `calibrate` and
-  `Record.change`. `jwst_learned_sky.py` opens its exposures with `open_exposures` too.
-- `calibrate` (experimental) moves a pointing of any kind, not only a FITS header, and
-  `pointing_error` says how well it is known already. Zero keeps it.
+  public JWST exposures of four dates.
 
 ### Changed
 
-- `gather` (experimental) sums an exposure in the modes of its own blur, and writes whole
-  maps on the kernels of its band. An exposure used to pay for the blurs of all others: 36
-  exposures of JWST at seven roll angles, which need 14 kernels, took 19.5 seconds and take
-  1.8. `infer`, `Record.change` and `Record.detect` look for the eigenvalues of a weight only
-  in the few cells that need them, and are two to six times faster with that many kernels.
-- `Learned` (experimental) comes with new weights for the two networks that state its
-  errors, taught on more fields and now on exposures of Euclid too. On 45 public fields that
-  no training has read, the stated variance is within a factor of two in 71% of all cases
-  where it was in 68%, and for Euclid in 73% where it was in 56%. The sky itself is better
-  above 200 times the noise, where JWST's squared error is 19 to 30% smaller.
-- `calibrate` (experimental) reads the sky once or twice for each exposure, where it took six
-  times. It reads the exact slopes and second slopes with it, and settles on the parabola
-  that they give around every value. Four exposures on a sky of 2,000 by 2,000 cells took 16
-  seconds on four cores and take 9. On 1,000 by 1,000 cells or fewer they take about as long
-  as before, 2 seconds and less.
 - `calibrate` (experimental) gives an exposure the pointing and gain that most patches of its
-  sky agree on, once `Response.error` or `motion_error` says that single sources may be off.
-  A star that has changed does not set the gain then. Neither does the glow of a very bright
-  star, which fills hundreds of patches. In 40 exposures of Euclid beside a star of tenth
-  magnitude that had moved by 0.05 arcseconds, the pointings agree with those of the sources
-  far from it, to their errors.
-- `Learned` and `Around` (experimental) solve until nothing is left that would move a point
-  source by more than 3% of its error, where they made a fixed number of steps. Most skies
-  take 20 to 140 steps instead of 160, also beside a very bright star. On 11 public fields,
-  judged with exposures that made neither sky, the squared error is as before, and 1 to 3%
-  smaller above 200 times the noise. A gradient through a sky takes a third of the memory.
+  sky agree on, so a star that moved or changed does not set them, however bright it is. It
+  ends where the values cost least, and keeps the mean gain of the exposures of a band at
+  one. `reference=True` fits their gain to a sky that was made without them, as before.
 - `calibrate` with `reject` (experimental) asks the other exposures of the call whether a
-  value is wrong, not the sky alone. It finds a cosmic ray that the sky has followed, and
-  keeps a source that the sky does not know, such as a supernova: the others show that one
-  too. The exposures of a call must see the same sky, so use one call for each date. In 35
-  exposures of Euclid, on two dates between which a quasar grew fainter, it leaves out 192
-  values. The sky of both dates alone left out 264, and 48 of these were the quasar's.
-- `calibrate` with `reject` (experimental) finds false light of which no single value stands
-  out, such as the wings of a satellite's trail, a bad column or a faint cosmic ray. It also
-  judges the means over small squares of the sky by the other exposures, from the width of
-  the blur to that of its kernel. In Euclid's exposures of one place, a satellite's trail had
-  made 295 false changes between two dates, and none of them is left. Where all exposures
-  differ, as they do in the halo of a very bright star, a square must also stand out from the
-  scatter of the others. The better search takes a little longer: four exposures on 1,000 by
-  1,000 cells take 3.3 seconds instead of 2.4.
+  value is wrong, not the sky alone, and judges the means over small squares too. It finds
+  cosmic rays that the sky has followed and the trails of satellites, and keeps a supernova
+  that the sky does not know. Use one call for each date.
+- `gather` (experimental) sums an exposure in the modes of its own blur: 36 exposures of JWST
+  at seven roll angles take 1.8 seconds instead of 19.5. `infer`, `Record.change` and
+  `Record.detect` are two to six times faster with that many kernels.
+- `Learned` (experimental) has new weights for the networks that state its errors. On 45
+  public fields that no training has read, the stated variance is within a factor of two in
+  71% of all cases (68% before), and for Euclid in 73% (56% before).
+- `Learned` and `Around` (experimental) solve until nothing is left that would move a point
+  source by more than 3% of its error. Most skies take 20 to 140 steps instead of 160, and a
+  gradient through one takes a third of the memory.
+
+### Removed
+
+- `calibrate` (experimental) has no `reach_arcsec`: it searches within three of the
+  `pointing_error`. The distance at which values count less, `clip` of `calibrate` and
+  `whiten`, is always four standard deviations, and the `wide` of `whiten` always 33 pixels.
 
 ### Fixed
 
-- `calibrate` (experimental) keeps the mean gain of the exposures of a band at one. Beside a
-  sky that was made from them they all look too bright, since it follows a part of their
-  noise, and every round took up to 1% of their light. `reference=True` fits their gain to a
-  sky that was made without them, as before.
-- `calibrate` (experimental) ends where the values cost least. A step counts only if they
-  cost less after it, so it cannot go to and fro, and values that are far off no longer slow
-  it down. In twelve made-up exposures one star with more light than all others had moved or
-  changed, and nothing allowed for that. 0.7.0 stopped 36 to 1,000 times its stated error
-  from the least cost there. Eleven of them now end within 0.2 times that error, and the
-  last one within 1.1.
+- `Record.change` (experimental) solves for what the sky misses in both records. An error
+  of this sky passed for a change beside every source above about 1,000 times the noise.
 - `Record.detect` (experimental) counted a source twice when it lay in the middle between
   two cells of equal value.
-- `Record.change` (experimental) solves for what the sky misses in both records. An error
-  of this sky passed for a change beside every source above about 1,000 times the noise, up
-  to 250 sigma, and a true change through another blur came out 6% too faint.
-- `whiten` (experimental) allows for the noise that a sky follows in the exposures that it
-  was fitted to. The variances it stated were 8 to 28% too small for two or three
-  exposures, and are within 5% now.
+- `whiten` (experimental) allows for the noise that a sky follows in its own exposures. The
+  variances it stated were 8 to 28% too small for two or three of them.
 
 ### Security
 

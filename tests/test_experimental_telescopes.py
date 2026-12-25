@@ -19,10 +19,11 @@ import pytest
 import torch
 import torchfits
 
+from torchsky.experimental import telescopes as tel
 from torchsky.experimental.learned import FILTERS
 from torchsky.experimental.record import Response, gather
 from torchsky.experimental.render import PSFModes
-from torchsky.experimental.telescopes import blur_files, open_exposures, read_blur
+from torchsky.experimental.telescopes import blur_files, open_exposures
 from torchsky.map import Target
 from torchsky.wcs import WCS
 
@@ -371,19 +372,22 @@ def test_a_blur_follows_its_table_over_the_detector(tmp_path):
         table = torch.einsum("q,qij->ij", share.double(), blur.psf.modes.double())
         return table / blur.psf.modes[0].sum()
 
-    full = read_blur(path, modes=4)
+    def read(path: Path, modes: int) -> Response:
+        return tel._response(tel._read_tables(path), modes)
+
+    full = read(path, 4)
     for (x, y), table in zip(((0, 0), (100, 0), (0, 200), (100, 200)), tables):
         torch.testing.assert_close(at(full, x, y), table, atol=1e-6, rtol=0)
     mean = sum(tables) / 4
     torch.testing.assert_close(at(full, 50, 100), mean, atol=1e-6, rtol=0)
     # beyond the last place it stays as it is there
     torch.testing.assert_close(at(full, 300, 500), tables[3], atol=1e-6, rtol=0)
-    one = read_blur(path)
+    one = read(path, 1)
     assert one.weights is None and isinstance(one.psf, PSFModes)
     kept = one.psf.modes[0].double()
     torch.testing.assert_close(kept / kept.sum(), mean, atol=1e-6, rtol=0)
     # two shapes are nearer to each place than one
-    two = read_blur(path, modes=2)
+    two = read(path, 2)
     miss = [
         float((at(two, 100, 200) - tables[3]).norm()),
         float((mean - tables[3]).norm()),
@@ -391,9 +395,9 @@ def test_a_blur_follows_its_table_over_the_detector(tmp_path):
     assert miss[0] < 0.3 * miss[1]
     # a table that is the same everywhere has no other shapes
     same = stsci(tmp_path / "s.fits", *tables[:1] * 4, places=[[0, 100], [0, 200]])
-    assert len(read_blur(same, modes=3).psf.modes) == 1
+    assert len(read(same, 3).psf.modes) == 1
     with pytest.raises(ValueError, match="one or more"):
-        read_blur(path, modes=0)
+        read(path, 0)
 
 
 def test_a_filter_without_a_table_takes_those_of_its_neighbours(tmp_path):

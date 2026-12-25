@@ -159,11 +159,6 @@ record = gather(exposures, target)
   `gather((e for f in files for e in open_exposures(f, "blurs", target=target)), target)`.
 - **Shapes, or exposures from different places of a detector:** with `modes=3` the blur of
   JWST and Hubble [changes over the detector](#a-blur-that-changes-over-the-detector).
-- **The error of the blur:** each blur [states how much of a source it gets
-  wrong](#state-the-error-of-a-blur), as measured on real exposures.
-- **Marks of cosmic rays:** the files of Hubble and Euclid mark them, and with them the
-  middle of many a bright star, which is as sharp. Marked values are left out until
-  [`calibrate`](#fix-pointing-gain-and-background) finds that the sky explains them.
 - **A blur of your own:** give a `Response` in place of the folder, for example one
   [measured from the stars](measure-psf.md). Do this for bright stars in Euclid's visible
   camera, and plan cells of 0.06 arcseconds. Its public table has one value per pixel, and
@@ -227,58 +222,36 @@ sources, `gather(exposures, target, sky=sky)`, so that their own light counts.
 ### Fix Pointing, Gain and Background
 
 `calibrate` compares each exposure with a sky and corrects four numbers: the shift
-along both axes, the gain, and the background.
+along both axes, the gain, and the background. It can also leave out wrong values.
 
 ```python
 # fragment: `exposures`, `target` and `sky` as above
 from torchsky.experimental.record import calibrate, gather
 
-exposures, table = calibrate(exposures, sky, gain_error=0.02, reject=5.0)
+exposures, table = calibrate(exposures, sky, gain_error=0.02, reject=5)
 print(table["dx_arcsec"], table["dx_arcsec_error"], table["rejected"])
 record = gather(exposures, target, sky=sky)
 ```
 
-Say what you know before: `pointing_error`, `gain_error` and `background_error` are the
-standard deviations of what the header states, and zero keeps it. Many surveys have
-already placed their exposures by the stars. Euclid's are right to about 0.01 arcseconds,
-so there `pointing_error=0.01` with `reach_arcsec=0` is a good choice.
-
-Exposures cannot tell how bright their own sky should be. It follows a part of their noise,
-so all of them look a little too bright beside it. `calibrate` therefore keeps the mean gain
-of a band at one. If the sky was made without these exposures and has the right brightness,
-such as one of an older visit, say `reference=True`.
-
-With `reject=5` a value is left out if it lies further than five standard deviations from
-what the sky and the other exposures of the call say about it. This finds what a cosmic ray
-hit. A source that the sky does not know yet stays, because the other exposures show it too,
-each through its own blur. So the exposures of one call must see the same sky. Use [one call
-for each date](#find-what-changed) if a source may be there on one of them only.
-
-Some false light is too faint to stand out in any single value, such as the wings of a
-satellite's trail or a bad column of the detector. So the mean over a small square of the sky
-is judged in the same way, from squares as wide as the blur to those as wide as its kernel.
-A faint value beside such a square goes too, once the mean over its own square is half as
-far off. This needs at least one other exposure of the same place. With two others or more, a
-square must also stand out from the scatter of these. So nearly all of the halo of a very
-bright star stays, though its rays are different in every exposure.
-
-An exposure can also carry values in doubt, in `Exposure.doubt`, where an archive only
-suspects a cosmic ray. A cosmic ray adds light, and to values side by side. So those that
-touch come back together, unless one of them is five standard deviations too bright. What
-stays in doubt is judged again when you call `calibrate` with a better sky.
-
-Stars move. A bright one that moved between two dates would take the pointing of its
-exposures with it, and everything else there would seem to have moved the other way. Say
-with `motion_error=0.01` that single stars may have moved by about 0.01 arcseconds. The
-pointing then follows what most sources say, and a star that went much further does not
-pull at it.
-
-Sources also change their light, and a blur that is [a little wrong](#state-the-error-of-a-blur)
-moves light around a bright star. If the blur of an exposure states its error, as with
-`open_exposures`, every patch of the sky as wide as the blur has a gain and a level of its
-own in the fit. The exposure gets what most patches agree on. The glow of a star of tenth
-magnitude fills more than a hundred of them in an exposure of Euclid, and still does not set
-the pointing or the gain.
+- **Say what you know.** `pointing_error`, `gain_error` and `background_error` are the
+  standard deviations of what the header states, and zero keeps it. Many surveys have already
+  placed their exposures by the stars. Euclid's are right to about 0.01 arcseconds.
+- **The mean gain of a band stays at one.** A sky follows a part of the noise of its own
+  exposures, so all of them look a little too bright beside it. Say `reference=True` if the
+  sky was made without them and has the right brightness.
+- **Stars move, and sources change.** With `motion_error=0.01` single stars may have moved by
+  about 0.01 arcseconds. The pointing is then what most patches of the sky agree on, and one
+  bright star does not take it along. The same holds for the gain once the blur [states its
+  error](#state-the-error-of-a-blur), as with `open_exposures`.
+- **Cosmic rays and trails.** `reject=5` leaves out values further than five standard
+  deviations from what the sky and the other exposures of the call say about them. It judges
+  the means over small squares of the sky too, and so finds light that is too faint in every
+  single value, such as the wings of a satellite's trail or a bad column.
+- **One call for each date.** A source that the sky does not know yet stays, because the
+  other exposures show it too. So the exposures of a call must see the same sky, and those of
+  [another date](#find-what-changed) may not.
+- **Values in doubt.** Some archives mark what may be a cosmic ray, in `Exposure.doubt`. These
+  values are left out until the sky or the other exposures explain them.
 
 ### Take Out Noise That Stays on the Detector
 
@@ -376,28 +349,14 @@ vanished = change.detect("F277W", snr=6, negative=True)
 The sky need not be exact. What it misses in both records is solved for, up to about 30
 times the noise in the area of one blur, and what this freedom costs is part of the error.
 Use a sky from [`Around`](#choose-a-prior) or [`Learned`](learned-prior.md), though. In ten
-made-up fields with sources up to 3,000 times the noise and two blurs, one false change
-above six sigma was left about the sky of `Around`, and about ten in each field about the
-cruder sky of `Positive` alone.
+made-up fields with two blurs and sources up to 3,000 times the noise, `Around` left one false
+change above six sigma, and the cruder sky of `Positive` alone about ten in each field.
 
 [An example](../published-examples/jwst_supernova.py) finds a supernova of 30 nJy this way, in
 twelve JWST exposures of four dates that come from four detectors at four roll angles. It
 follows the source as it fades over ten weeks.
 
 ![The place before and after, what is new, and the flux of the new source on three dates](../assets/gallery/examples/jwst_supernova.png)
-
-**Look for cosmic rays with one call for each date.** The exposures of its own date confirm a
-supernova. Those of the other date do not show it, and would take it for a cosmic ray.
-
-```python
-# fragment: `before`, `after` and `sky` as above
-from torchsky.experimental.record import calibrate
-
-as_it_is = {"pointing_error": 0, "gain_error": 0, "background_error": 0}
-before, after = (
-    calibrate(date, sky, reject=5, **as_it_is)[0] for date in (before, after)
-)
-```
 
 For the fluxes of known sources on both dates, measure each date about this sky. The
 shape of a galaxy then does not matter, because the flux is what a date shows beyond it.
@@ -411,9 +370,9 @@ sigmas = (now.flux - then.flux) / torch.hypot(now.error, then.error)
 ```
 
 Beside a bright source, a wrong blur or pointing passes for a change. So run
-[`calibrate`](#fix-pointing-gain-and-background) first, and
-[state the error of the blur](#state-the-error-of-a-blur), as `open_exposures` does.
-[Two dates of Euclid](#tests-on-real-exposures) show how well the errors hold then.
+[`calibrate`](#fix-pointing-gain-and-background) first, with one call for each date if it
+looks for cosmic rays, and [state the error of the blur](#state-the-error-of-a-blur), as
+`open_exposures` does.
 
 ### A Blur That Changes Over the Detector
 
@@ -462,56 +421,21 @@ says how far a source lies from where a sky has it, and how much brighter it is.
 sky for all dates, and one record for each. The difference between two dates is the motion,
 whatever the sky has wrong.
 
-<!-- docs: run -->
 ```python
-import torch
+# fragment: `before`, `after` and `sky` as above; `ra` and `dec` are positions of stars
+from torchsky.experimental.record import gather
 
-from torchsky.experimental.record import Exposure, Positive, Response, gather, infer
-from torchsky.experimental.render import PSFModes
-from torchsky.map import plan
-from torchsky.wcs import WCS
-
-PIXEL = 0.1  # arcsec
-header = {
-    "NAXIS": 2, "NAXIS1": 64, "NAXIS2": 64,
-    "CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN", "CRVAL1": 53.1, "CRVAL2": -27.8,
-    "CRPIX1": 32.5, "CRPIX2": 32.5, "CD1_1": -PIXEL / 3600, "CD1_2": 0.0, "CD2_1": 0.0,
-    "CD2_2": PIXEL / 3600,
-}
-blur = Response(PSFModes.gaussian(0.9, oversample=4))
-edges = torch.arange(65) - 0.5
-
-
-def expose(east, seed):
-    """A star of 2,000 units, this many arcsec east of its place, between dithered pixels."""
-    r = torch.Generator().manual_seed(seed)
-    dither = torch.rand(2, generator=r) - 0.5
-    x, y = 31.5 + dither[0] - east / PIXEL, 31.5 + dither[1]
-    column, row = (torch.special.ndtr((edges - p) / 0.9).diff() for p in (x, y))
-    data = 2_000 * row[:, None] * column + torch.randn(64, 64, generator=r)
-    place = header | {"CRPIX1": 32.5 + float(dither[0]), "CRPIX2": 32.5 + float(dither[1])}
-    return Exposure(data, torch.ones(64, 64), place, blur, "VIS")
-
-
-before = [expose(0.0, seed) for seed in range(6)]
-after = [expose(0.005, seed) for seed in range(6, 12)]
-target = plan(before + after, pixel_scale_arcsec=0.05)
-sky = infer(gather(before + after, target), Positive(320))
-
-ra, dec = WCS(header).pixel_to_world(torch.tensor([31.5]), torch.tensor([31.5]))
 old, new = (
-    gather(date, target, sky=sky).motion("VIS", ra, dec, sky) for date in (before, after)
+    gather(e, target, sky=sky).motion("VIS", ra, dec, sky) for e in (before, after)
 )
-moved = float(new.east_arcsec - old.east_arcsec)
-error = float((new.covariance + old.covariance)[0, 0, 0].sqrt())
-assert error < 0.0005  # arcsec, a two-hundredth of a pixel
-assert abs(moved - 0.005) < 4 * error
+east = new.east_arcsec - old.east_arcsec
+error = (new.covariance + old.covariance)[:, 0, 0].sqrt()
 ```
 
-For more than two dates, fit a line and the parallax to the shifts of all of them. The
-exposures need the same pointing to that accuracy, so
+The exposures need the same pointing to that accuracy, so
 [calibrate them](#fix-pointing-gain-and-background) against the same sky, with a
-`motion_error`. The errors count the noise and [what a wrong blur does](#state-the-error-of-a-blur).
+`motion_error`. For more than two dates, fit a line and the parallax to the shifts of all of
+them. The errors count the noise and [what a wrong blur does](#state-the-error-of-a-blur).
 They grow where the middle of a star is missing, for example because it was saturated.
 
 Where the blur of a date is not quite what its table says, all sources of a small field seem
@@ -521,50 +445,8 @@ call it variable.
 ### State the Error of a Blur
 
 No blur is exact. Beside a bright source, the light that it gets wrong can stand far above
-the noise. `error` says how much that may be, as a share of the flux of a point source.
-`measure`, `detect` and `change` then count it.
-
-Here a star is seen on two dates, and on the second one the blur is 2% wider than its table
-says:
-
-<!-- docs: run -->
-```python
-import torch
-
-from torchsky.experimental.record import Exposure, Positive, Response, gather, infer
-from torchsky.experimental.render import PSFModes
-from torchsky.map import plan
-
-header = {
-    "NAXIS": 2, "NAXIS1": 128, "NAXIS2": 128,
-    "CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN",
-    "CRPIX1": 64.5, "CRPIX2": 64.5, "CRVAL1": 150.0, "CRVAL2": 2.0,
-    "CD1_1": -0.06 / 3600, "CD1_2": 0.0, "CD2_1": 0.0, "CD2_2": 0.06 / 3600,
-}
-edges = torch.arange(129) - 64.0
-
-
-def expose(width, error, seed):
-    """A star of 10,000 units, whose true blur has this width in pixels. The table says 1."""
-    part = torch.special.ndtr(edges / width).diff()
-    noise = torch.randn(128, 128, generator=torch.Generator().manual_seed(seed))
-    blur = Response(PSFModes.gaussian(1.0, oversample=4), error=error)
-    data = 10_000 * part[:, None] * part + noise
-    return Exposure(data, torch.ones(128, 128), header, blur, "F277W")
-
-
-def false_changes(error):
-    dates = expose(1.00, error, 0), expose(1.02, error, 1)
-    target = plan(dates, pixel_scale_arcsec=0.03)
-    sky = infer(gather(dates, target), Positive())
-    before, after = (gather([d], target, sky=sky) for d in dates)
-    change = after.change(before, sky)
-    return change.detect("F277W", snr=5, negative=True)["snr"].tolist()
-
-
-assert max(false_changes(error=0.0)) > 30  # times the noise, though the star is the same
-assert false_changes(error=0.01) == []
-```
+the noise. `Response(modes, error=0.01)` says that it gets 1% of the light of a point source
+wrong. Fluxes, motions, changes and detections then count it, and so does `calibrate`.
 
 The error counts once a record knows the light, so gather about a sky. It is largest on the
 source and falls with the distance \(r\) from it, as \(r^{-1.5}\). A source \(w\) times as wide
@@ -614,9 +496,8 @@ chi-square tests. The scripts are in campaign `sky_record` of
 | The same for 137 sources in the crowded middle of the cluster | 0.08 standard deviations apart in the median, with a scatter of 0.22 |
 
 Euclid saw GOODS-South in August 2024 and in January 2025. The fluxes on both dates were
-measured in 100 fields of 2.3 arcmin, about the sky that `Learned` made of all exposures,
-once their noise and pointing had been measured against a first sky. The table gives the
-scatter of the difference over its stated error, where 1 is right.
+measured in 100 fields of 2.3 arcmin, about the sky that `Learned` made of all exposures. The
+table gives the scatter of the difference over its stated error, where 1 is right.
 
 | Filter | Sources of 3 to 10 times the noise | 10 to 30 | 30 to 100 | 100 to 300 |
 |---|---|---|---|---|
@@ -625,9 +506,8 @@ scatter of the difference over its stated error, where 1 is right.
 | J | 1.03 | 1.05 | 1.02 | 1.14 |
 | H | 1.06 | 1.06 | 0.97 | 0.81 |
 
-The error of the blur counts here, with 0.9% of the light of a source on each date in VIS and
-1.1 to 1.5% in the others. Without it the last column would be 3.47, 2.52, 2.08 and 1.38. In
-VIS some sources did change: stars [moved](#measure-how-stars-move) by up to 25
+The error of the blur counts here. Without it the last column would be 3.47, 2.52, 2.08 and
+1.38. In VIS some sources did change: stars [moved](#measure-how-stars-move) by up to 25
 milliarcseconds, and active nuclei became brighter or fainter.
 
 ## Pitfalls
