@@ -562,9 +562,7 @@ def test_a_star_may_be_wrong_as_a_whole(wide):
 
 def test_the_last_solve_goes_towards_the_exposures(scene):
     """From wherever the rule was. Before it learns, the second network takes an eighth of
-    that step. The error goes an eighth of the way too: from the one that the rule states
-    to that of the formula and half a percent of the light. A cell that no value reaches,
-    here in the corners, takes no step."""
+    that step. A cell that no value reaches, here in the corners, takes no step."""
     _, exposures, record, _ = scene
     torch.manual_seed(0)
     rule = Rule(8).requires_grad_(False)
@@ -576,22 +574,18 @@ def test_the_last_solve_goes_towards_the_exposures(scene):
             solved.record.chi2(sky) for sky in (solved.first, solved.final)
         )
         assert float(after) < float(before)
-        mean, variance = learned.settle(solved, sure)
+        mean, known = learned.settle(solved, sure)
         near = [learned._reached(w[0, 0], one.kernel) for w in one.weight]
         assert 0.999 < float(torch.stack(near).mean()) < 1
         take = share * torch.stack(near)
         some = torch.lerp(solved.first.mean, solved.final.mean, take[:, None])
         torch.testing.assert_close(mean, some, atol=1e-5, rtol=1e-4)
-        light = 0.005 * solved.final.mean[:, 0]
-        formula = learned.stated(solved.final) + light**2
-        error = torch.lerp(learned.stated(solved.first).sqrt(), formula.sqrt(), take)
-        torch.testing.assert_close(variance, error**2, atol=0, rtol=1e-3)
+        light, taken = known[:, 0] * seen.unit[:, None, None], known[:, 2]
+        torch.testing.assert_close(light, mean[:, 0].float(), atol=1e-5, rtol=1e-3)
+        torch.testing.assert_close(taken, take.float(), atol=1e-6, rtol=1e-4)
         # in the middle, the weight within one blur is that of the unit
-        middle = torch.tensor([N // 2 * (N + 1)])
-        for b in range(len(one.bands)):
-            told, _, _ = learned.evidence(solved, b, middle)
-            assert told.shape == (1, learned.NUMBERS + 8)
-            assert abs(float(told[0, 3].mul(2).exp()) - 1) < 0.4
+        middle = known[:, -1, N // 2, N // 2]
+        assert bool(((middle - 1).abs() < 0.4).all())
 
 
 def test_a_second_gathering_serves_bright_stars():
