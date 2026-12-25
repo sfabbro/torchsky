@@ -254,6 +254,14 @@ hit. A source that the sky does not know yet stays, because the other exposures 
 each through its own blur. So the exposures of one call must see the same sky. Use [one call
 for each date](#find-what-changed) if a source may be there on one of them only.
 
+Some false light is too faint to stand out in any single value, such as the wings of a
+satellite's trail or a bad column of the detector. So the mean over a small square of the sky
+is judged in the same way, from squares as wide as the blur to those as wide as its kernel.
+A faint value beside such a square goes too, once the mean over its own square is half as
+far off. This needs at least one other exposure of the same place. With two others or more, a
+square must also stand out from the scatter of these. So nearly all of the halo of a very
+bright star stays, though its rays are different in every exposure.
+
 An exposure can also carry values in doubt, in `Exposure.doubt`, where an archive only
 suspects a cosmic ray. A cosmic ray adds light, and to values side by side. So those that
 touch come back together, unless one of them is five standard deviations too bright. What

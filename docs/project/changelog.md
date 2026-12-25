@@ -59,8 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   above 200 times the noise, where JWST's squared error is 19 to 30% smaller.
 - `calibrate` (experimental) reads the sky once or twice for each exposure, where it took six
   times. It reads the exact slopes and second slopes with it, and settles on the parabola
-  that they give around every value. An exposure on a sky of 2,000 by 2,000 cells took 6.3
-  seconds on four cores and takes 1.7, and on 250 by 250 cells it takes 0.05 instead of 0.08.
+  that they give around every value. Four exposures on a sky of 2,000 by 2,000 cells took 16
+  seconds on four cores and take 9. On 1,000 by 1,000 cells or fewer they take about as long
+  as before, 2 seconds and less.
 - `calibrate` (experimental) gives an exposure the pointing and gain that most patches of its
   sky agree on, once `Response.error` or `motion_error` says that single sources may be off.
   A star that has changed does not set the gain then. Neither does the glow of a very bright
@@ -78,6 +79,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   too. The exposures of a call must see the same sky, so use one call for each date. In 35
   exposures of Euclid, on two dates between which a quasar grew fainter, it leaves out 192
   values. The sky of both dates alone left out 264, and 48 of these were the quasar's.
+- `calibrate` with `reject` (experimental) finds false light of which no single value stands
+  out, such as the wings of a satellite's trail, a bad column or a faint cosmic ray. It also
+  judges the means over small squares of the sky by the other exposures, from the width of
+  the blur to that of its kernel. In Euclid's exposures of one place, a satellite's trail had
+  made 295 false changes between two dates, and none of them is left. Where all exposures
+  differ, as they do in the halo of a very bright star, a square must also stand out from the
+  scatter of the others. The better search takes a little longer: four exposures on 1,000 by
+  1,000 cells take 2.8 seconds instead of 2.4.
 
 ### Fixed
 

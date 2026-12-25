@@ -13,6 +13,7 @@ from functools import partial
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from torchsky.experimental import _sums
 from torchsky.experimental import record as rec
@@ -477,7 +478,7 @@ def test_the_gradient_of_a_repaired_weight_is_exact_for_equal_eigenvalues():
 
 def test_gradients_reach_the_noise_through_a_blur_that_varies(monkeypatch):
     """Cells without data have equal eigenvalues, where autograd of ``eigh`` gives no number."""
-    monkeypatch.setattr(rec, "_SETTLED", 1e-5)  # or the differences show where it ends
+    monkeypatch.setattr(rec, "_SETTLED", 1e-7)  # or the differences show where it ends
     x, y, f = sources(12, low=1.0, dex=0.8)
     truth = blurred(VARYING.double(), x, y, f)
     exposures = [
@@ -509,7 +510,7 @@ def test_gradients_reach_the_noise_through_a_blur_that_varies(monkeypatch):
     with torch.no_grad():
         more, less = (list(totals(one + s)) for s in (0.01, -0.01))
     for slope, up, down in zip(slopes, more, less, strict=True):
-        assert float(slope) == pytest.approx(float(up - down) / 0.02, rel=0.02)
+        assert float(slope) == pytest.approx(float(up - down) / 0.02, rel=1e-3)
 
 
 # ------------------------------------------------------------------ the blur
@@ -2145,6 +2146,104 @@ def test_a_cosmic_ray_that_the_sky_follows_is_found():
     assert table["rejected"].tolist() == [1, 0, 0, 0, 0] and not out[0].keep[at]
 
 
+@pytest.fixture(scope="module")
+def faint_light():
+    """A sky, five exposures of it, and false light for three of them, in units of the noise
+    of a value and never above three: the trail of a satellite, ten pixels of a cosmic ray,
+    and three dark columns."""
+    there = blurred(ROUND, *sources(80, seed=6))
+    exposures = observe(there, ROUND, n=5, seed=2)
+    v, u = torch.meshgrid(torch.arange(150), torch.arange(150), indexing="ij")
+    way = (u - 0.4 * v - 40) / math.hypot(1, 0.4)
+    trail = 2.0 * torch.exp(-(way**2) / 50)
+    ray = 3.0 * (((v - 70).abs() < 1) | ((v - 71).abs() < 1)) * ((u - 100).abs() < 3)
+    column = -1.5 * ((u - 60).abs() < 2)
+    return there, exposures, [trail, ray.double(), column.double()]
+
+
+def spoilt(exposures, false) -> list[Exposure]:
+    """The same with light given in units of the noise in the first of them."""
+    out = [
+        replace(e, data=e.data + (light * e.variance.sqrt()).float())
+        for e, light in zip(exposures, false)
+    ]
+    return [*out, *exposures[len(out) :]]
+
+
+def test_values_that_are_wrong_only_together_are_found(faint_light):
+    there, exposures, false = faint_light
+    _, table = calibrate(exposures, there, reject=5.0, **KNOWN)
+    assert int(table["rejected"].sum()) == 0
+    struck = spoilt(exposures, false)
+    out, table = calibrate(struck, there, reject=5.0, **KNOWN)
+    lost = [e.keep & ~a.keep for e, a in zip(exposures, out, strict=True)]
+    assert table["rejected"].tolist() == [int(m.sum()) for m in lost]
+    for e, m, light in zip(exposures, lost, false):
+        seen = e.keep & ~torch.isnan(predict(there, e))
+        assert float(m[seen & (light.abs() > 1.4)].float().mean()) > 0.9
+        assert float(m[seen & (light.abs() < 0.05)].float().mean()) < 0.05
+    assert int(lost[3].sum()) + int(lost[4].sum()) == 0
+    # and all exposures together show none of it, though they did before
+    most = []
+    for e in (struck, out):
+        image, variance = gather(e, GRID).residual(there).coadd(BAND, 16 * PITCH)
+        most.append(float((image / variance.sqrt()).nan_to_num().abs().max()))
+    assert most[0] > 9 and most[1] < 4
+
+
+def test_of_two_exposures_the_one_with_more_light_is_wrong(faint_light):
+    there, exposures, false = faint_light
+    out, _ = calibrate(spoilt(exposures[:2], false[:1]), there, reject=5.0, **KNOWN)
+    lost = [e.keep & ~a.keep for e, a in zip(exposures, out)]
+    both = ~torch.isnan(predict(there, exposures[0])) & exposures[0].keep
+    assert float(lost[0][both & (false[0] > 1.7)].float().mean()) > 0.7
+    assert int(lost[1].sum()) == 0
+
+
+@pytest.mark.parametrize("n", [3, 4])
+def test_light_that_differs_in_every_exposure_stays(faint_light, n):
+    """So do the rays in the halo of a very bright star, here on half of the detector. No
+    exposure is the odd one out there. On the other half, the trail of a satellite is."""
+    there, _, (trail, *_) = faint_light
+    exposures = observe(there, ROUND, n=n, seed=2)
+    r = torch.Generator().manual_seed(4)
+    halo = (torch.arange(150) < 75)[:, None].expand(150, 150)
+    rays = torch.randn(n, 1, 19, 19, generator=r, dtype=torch.float64)
+    false = halo * F.interpolate(rays, 150, mode="bicubic")[:, 0]
+    false[0] += trail
+    out, _ = calibrate(spoilt(exposures, false), there, reject=5.0, **KNOWN)
+    lost = [e.keep & ~a.keep for e, a in zip(exposures, out, strict=True)]
+    seen = exposures[0].keep & ~torch.isnan(predict(there, exposures[0]))
+    assert float(lost[0][seen & ~halo & (trail > 1.4)].float().mean()) > 0.9
+    kept = [1 - float(m[halo].float().mean()) for m in lost[1:]]
+    # half of it would go if the scatter of the others did not count
+    assert min(kept) > 0.75 and sum(kept) / len(kept) > 0.9
+    assert max(float(m[~halo].float().mean()) for m in lost[1:]) < 0.02
+
+
+@pytest.mark.parametrize("n", [3, 4, 5, 12])
+def test_an_exposure_is_judged_by_the_scatter_of_the_others(n):
+    """However few they are, and however far it lies from them itself."""
+    r = torch.Generator().manual_seed(0)
+    weight = 0.5 + torch.rand(n, 1, 1, generator=r, dtype=torch.float64)
+    weight = weight.expand(n, 256, 256)
+    noise = torch.randn(weight.shape, generator=r, dtype=weight.dtype) / weight.sqrt()
+
+    def scatter(value):
+        sums = torch.stack([weight, weight * value, 0 * weight], 1)
+        return torch.stack(rec._scatter_of_squares([*sums], 4))
+
+    alone, wide = scatter(noise), scatter(3 * noise)
+    assert float((alone > 1).double().mean()) < 0.1 and float(alone.max()) < 1.6
+    assert float(wide.mean()) == pytest.approx(3, rel=0.05)
+    wrong = torch.zeros(n, 1, 1, dtype=weight.dtype)
+    wrong[0] = 20
+    known = scatter(noise + wrong)
+    torch.testing.assert_close(known[0], alone[0])
+    # of four others or more, one can be wrong
+    assert n < 5 or float(known.mean()) < 1.6
+
+
 def test_exposures_of_another_band_are_not_asked():
     """The star is new in both. One band has four exposures, and the other has one."""
     x, y, f = sources(80, seed=6)
@@ -2297,6 +2396,32 @@ def test_the_shifts_settle_where_a_star_changed_its_light(times):
     for name in ("dx_arcsec", "dy_arcsec"):
         assert float((table[name] / table[f"{name}_error"]).abs().max()) < 4
         assert float(table[name].abs().max()) < 0.03 * PITCH
+
+
+@pytest.mark.parametrize("flux, times, sigma", [(2.0, 160, 0.05), (3.0, 80, 0.07)])
+def test_the_shifts_settle_where_faint_light_flares_up(flux, times, sigma):
+    """The sky hardly knows the light there. With that many times its error the values were
+    drowned, and the light was no longer brighter, so the error was small again, and so on."""
+    x, y, f = sources(80, seed=6)
+    far = torch.hypot(x - 160, y - 150) > 45
+    x, y, f = (torch.cat([v[far][:4], v.new_zeros(1)]) for v in (x, y, 0.05 * f))
+    x[-1], y[-1] = 160.3, 150.6
+    there, now = (
+        blurred(ROUND, x, y, torch.cat([f[:-1], torch.tensor([light])]))
+        for light in (flux, times * flux)
+    )
+    there = replace(there, variance=torch.full_like(there.mean[:, 0], sigma**2))
+    _, table = calibrate(
+        [unsure_of_its_blur(e) for e in observe(now, ROUND, n=2, seed=2)],
+        there,
+        pointing_error=0.02,
+        reach_arcsec=0,
+        gain_error=0.02,
+        motion_error=0.01,
+        reference=True,
+    )
+    for name, true in (("dx_arcsec", 0), ("dy_arcsec", 0), ("gain", 1)):
+        assert float(((table[name] - true) / table[f"{name}_error"]).abs().max()) < 4
 
 
 def test_the_shifts_settle_where_stars_lie_at_the_border_of_the_sky():
