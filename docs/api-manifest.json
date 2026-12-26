@@ -167,7 +167,8 @@
     "psf",
     "record",
     "render",
-    "scene_fit"
+    "scene_fit",
+    "trailed"
   ],
   "torchsky.extinction": [
     "ExtinctionLaw",

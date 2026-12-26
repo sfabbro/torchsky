@@ -33,6 +33,9 @@ Modules (imported on first access):
 * :mod:`torchsky.experimental.scene_fit`: one sky of points and Gaussians fitted to
   many exposures, each with its own projection, PSF and noise, with catalogue-free
   births and removals by likelihood ratio.
+* :mod:`torchsky.experimental.trailed`: trailed point-source rendering and native-pixel
+  matched photometry through tabulated, spatially varying PSFs with exact flux and
+  gradients.
 """
 
 from __future__ import annotations
@@ -50,6 +53,7 @@ _MODULES = (
     "record",
     "render",
     "scene_fit",
+    "trailed",
 )
 
 __all__ = list(_MODULES)
@@ -78,4 +82,5 @@ if TYPE_CHECKING:
         record as record,
         render as render,
         scene_fit as scene_fit,
+        trailed as trailed,
     )
