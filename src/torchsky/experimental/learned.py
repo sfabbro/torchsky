@@ -41,7 +41,8 @@ further out than any in the training is described to it as the nearest that it k
 
 **What it needs.** Exposures in MJy/sr, because the prior compares bands; a background of
 about zero; and :attr:`Exposure.photon <torchsky.experimental.record.Exposure>`, the variance
-that a unit of light adds.
+that a unit of light adds. The cells of the target should be about 0.3 times as wide as the
+sharpest blur (full width at half maximum), as in the training.
 
 **Gradients** pass from the sky and the variance of its cells to the values, the variances
 and ``photon`` of the exposures. They take about 4 kB of memory per cell and band. None is
@@ -52,7 +53,8 @@ the errors that cells share.
 predict others that it has not seen; no catalogue, simulation or finished image was used.
 The errors have a second teacher, the sky itself. The exposures enter a record through its
 sums alone, so for any prior the variance of a sum of the light is how much this sum grows
-if the data get a little more of it.
+if the data get a little more of it. What is stated is the error in the middle one of many
+fields, so half of all fields have a larger one.
 The training and the tests are in campaign ``sky_record`` of ``torchsky-harness``.
 """
 
