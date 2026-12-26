@@ -16,6 +16,24 @@ import numpy as np
 ARCSEC_PER_RAD = 180.0 * 3600.0 / math.pi
 
 
+def sky_match_options(matches: str) -> dict[str, Any]:
+    """xmatcher options of a plain angular-separation match that keeps matched rows only (`matches` "best" or
+    "all" per source of catalogue 1), in the installed version's names: 0.8 renamed find, matcher and
+    join_type to matches, match_method and keep_rows."""
+    import re
+
+    import xmatcher
+
+    if tuple(int(v) for v in re.findall(r"\d+", xmatcher.__version__)[:2]) >= (0, 8):
+        return {
+            "match_method": "angular-separation",
+            "matches": matches,
+            "keep_rows": "matched",
+            "engine": "fast",
+        }
+    return {"matcher": "sky", "find": matches, "join_type": "1and2", "engine": "fast"}
+
+
 def tangent_to_radec(
     xy_arcsec: np.ndarray, ra0_deg: float, dec0_deg: float
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -85,10 +103,7 @@ def match_atoms_to_specz(
         left,
         right,
         radius_arcsec=radius_arcsec,
-        matcher="sky",
-        find="best",
-        join_type="1and2",
-        engine="fast",
+        **sky_match_options("best"),
         ra_column_1="ra_atom",
         dec_column_1="dec_atom",
         ra_column_2="ra_obj",
