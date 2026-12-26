@@ -76,6 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Learned` and `Around` (experimental) solve until nothing is left that would move a point
   source by more than 3% of its error. Most skies take 20 to 140 steps instead of 160, and a
   gradient through one takes a third of the memory.
+- `calibrate` (experimental) takes a fifth to a third less time on processors, because it
+  reads the sky between its cells in fewer steps.
 
 ### Removed
 
