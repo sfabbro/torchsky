@@ -425,14 +425,17 @@ def _times(weight: Tensor, maps: Tensor) -> Tensor:
 
 
 class _Spectral(torch.autograd.Function):
-    """``U f(v) U^T`` of symmetric matrices ``U v U^T``, where ``f`` also gives its slope.
+    """``U f(v) U^T`` of symmetric matrices ``U v U^T`` ``(N, P, P)``, where ``f`` also gives
+    its slope.
 
     The gradient holds the divided differences of ``f``. Autograd of ``eigh`` divides by
     the gaps between eigenvalues, and these are zero in a cell without data."""
 
     @staticmethod
     def forward(ctx, matrix, change):  # type: ignore[override]
-        values, vectors = torch.linalg.eigh(matrix)
+        # a GPU asks for a megabyte of room for each matrix, however small it is
+        parts = [torch.linalg.eigh(some) for some in matrix.split(_CHUNK >> 10)]
+        values, vectors = (torch.cat(m) for m in zip(*parts, strict=True))
         new, slope = change(values)
         ctx.save_for_backward(values, vectors, new, slope)
         return (vectors * new[..., None, :]) @ vectors.mT
