@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from itertools import compress
 
 import torch
 import torch.nn.functional as F
@@ -21,6 +22,10 @@ _ROUNDS, _ABOVE, _BELOW = 4, 2.5, 4.0
 _ONE_BELOW = 0.1587
 # A cell with a smaller share of usable samples takes its values from its neighbours.
 _ENOUGH = 0.2
+# No sky comes without noise. So a block with so many pixels on a side that all hold the same
+# value was not read, or was filled in. Chance makes no such block even if the noise is only
+# 0.3 of the step between two values, where it would make many of half this side.
+_BLANK = 16
 
 
 @dataclass(frozen=True, eq=False)
@@ -34,6 +39,8 @@ class Background:
         amplifiers: first and last-plus-one column of each amplifier.
         levels: one ``(GY, GX)`` grid per amplifier, in the unit of the data.
         noises: the same for the standard deviation of the noise.
+        measured: whether each amplifier shows a sky. If not, its level is given as zero and
+            its noise as one.
         cell: side of a cell in pixels.
     """
 
@@ -41,6 +48,7 @@ class Background:
     amplifiers: Amplifiers
     levels: tuple[Tensor, ...]
     noises: tuple[Tensor, ...]
+    measured: tuple[bool, ...]
     cell: int = _CELL
 
     def level(self) -> Tensor:
@@ -52,8 +60,9 @@ class Background:
         return self._map(self.noises, smooth=False)
 
     def typical_noise(self) -> float:
-        """Median noise of the cells, averaged over the amplifiers."""
-        return sum(float(grid.median()) for grid in self.noises) / len(self.noises)
+        """Median noise of the cells, averaged over the amplifiers that show a sky."""
+        grids = list(compress(self.noises, self.measured)) or self.noises
+        return sum(float(grid.median()) for grid in grids) / len(grids)
 
     def _map(self, grids: tuple[Tensor, ...], smooth: bool) -> Tensor:
         parts = []
@@ -67,6 +76,92 @@ class Background:
                 full = F.interpolate(grid[None, None], size=size, mode="nearest")
             parts.append(full[0, 0, : self.shape[0], : last - first])
         return torch.cat(parts, 1) if len(parts) > 1 else parts[0].contiguous()
+
+
+def check_image(image: Tensor, mask: Tensor | None) -> None:
+    """Raise an error for an image without a sky to measure, or for a mask of another one."""
+    if image.ndim != 2 or min(image.shape) < _CELL:
+        raise ValueError(f"image must be (H, W) with at least {_CELL} of each")
+    if mask is not None:
+        if mask.shape != image.shape:
+            raise ValueError("mask must have the shape of image")
+        if mask.dtype != torch.bool:
+            raise TypeError("mask must be Boolean, True for the values to use")
+
+
+def usable_pixels(
+    data: Tensor, mask: Tensor | None, full: float
+) -> tuple[Tensor, Tensor]:
+    """The values of an image that can be used, and those of them that are full wells.
+
+    Args:
+        data: ``(H, W)`` values.
+        mask: ``(H, W)`` Boolean, ``True`` for the values to use.
+        full: value from which a well counts as full.
+
+    Returns:
+        Two ``(H, W)`` Boolean maps.
+    """
+    good, wells = torch.isfinite(data), data >= full
+    if mask is not None:
+        good = good & mask
+    return good & (wells | ~blank_pixels(data)), good & wells
+
+
+def blank_pixels(data: Tensor) -> Tensor:
+    """Pixels in square blocks that hold one value, as after a part of a detector has died
+    or was filled with zeros, ``(H, W)`` Boolean."""
+    # Each block holds four by four pixels of a coarse grid, and these seldom agree elsewhere.
+    step = _BLANK // 4
+    if not _alike(data[::step, ::step], 4).any():
+        return torch.zeros_like(data, dtype=torch.bool)
+    return _alike(data, _BLANK)
+
+
+def _alike(data: Tensor, side: int) -> Tensor:
+    """The pixels of all squares with this side that hold one value."""
+    here = data[:-1, :-1]
+    differ = here != data[1:, 1:]
+    differ |= here != data[1:, :-1]
+    differ |= here != data[:-1, 1:]
+    first = ~_any(differ, side - 1)
+    return _any(F.pad(first, (side - 1,) * 4), side)
+
+
+def _any(marked: Tensor, side: int) -> Tensor:
+    """Whether a pixel is marked in each of the squares with this side."""
+    for axis in (0, 1):
+        reach = 1
+        while reach < side:  # it doubles, so that a large square takes few steps
+            step = min(reach, side - reach)
+            count = marked.shape[axis] - step
+            marked = marked.narrow(axis, 0, count) | marked.narrow(axis, step, count)
+            reach += step
+    return marked
+
+
+def measure_sky(
+    data: Tensor, good: Tensor, wells: Tensor, amplifiers: Amplifiers
+) -> tuple[Background, Tensor]:
+    """The sky of an image, and which of its values can be compared with it.
+
+    Args:
+        data: ``(H, W)`` values.
+        good: ``(H, W)`` Boolean, ``True`` for the values to use.
+        wells: ``(H, W)`` Boolean, the full wells. They are no sky, and those of a very bright
+            star fill several cells.
+        amplifiers: columns of each amplifier.
+
+    Returns:
+        The sky, and ``good`` without the amplifiers that show none, but with their full wells.
+    """
+    background = measure_background(data, good & ~wells, amplifiers)
+    if not all(background.measured):
+        good = good.clone()
+        for (first, last), measured in zip(amplifiers, background.measured):
+            if not measured:
+                good[:, first:last] &= wells[:, first:last]
+    return background, good
 
 
 def measure_background(
@@ -84,12 +179,14 @@ def measure_background(
     """
     grids = [_measure(data[:, a:b], good[:, a:b]) for a, b in amplifiers]
     shape = (data.shape[0], data.shape[1])
-    levels, noises = zip(*grids, strict=True)
-    return Background(shape, amplifiers, levels, noises)
+    levels, noises, known = zip(*grids, strict=True)
+    measured = tuple(torch.stack(known).tolist())
+    return Background(shape, amplifiers, levels, noises, measured)
 
 
-def _measure(data: Tensor, good: Tensor) -> tuple[Tensor, Tensor]:
-    """Level and noise of the cells of one amplifier. One sort per cell serves all rounds."""
+def _measure(data: Tensor, good: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    """Level and noise of the cells of one amplifier, and whether any of them shows a sky. One
+    sort per cell serves all rounds."""
     side = _CELL // _STRIDE
     sample = slice(_STRIDE // 2, None, _STRIDE)
     values = torch.where(good[sample, sample], data[sample, sample], torch.inf)
@@ -120,7 +217,7 @@ def _measure(data: Tensor, good: Tensor) -> tuple[Tensor, Tensor]:
     known = enough & (spread > 0)
     level = torch.where(known, middle, torch.nan).view(gy, gx)
     noise = torch.where(known, spread, torch.nan).view(gy, gx)
-    return _filled(level, 0.0), _filled(noise, 1.0)
+    return _filled(level, 0.0), _filled(noise, 1.0), known.any()
 
 
 def _filled(grid: Tensor, nothing: float) -> Tensor:

@@ -122,6 +122,7 @@ nav = [
       "reference/experimental-exposure-fit.md",
       "reference/experimental-learned.md",
       "reference/experimental-matched.md",
+      "reference/experimental-orbits.md",
       "reference/experimental-psf.md",
       "reference/experimental-record.md",
       "reference/experimental-render.md",

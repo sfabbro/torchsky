@@ -7,7 +7,7 @@
     objects may change between minor releases; pin a version if you depend
     on them in production.
 
-What is wrong with the pixels of a single exposure: cosmic rays, trails of satellites and aircraft, bad columns, dead pixels and full wells, as quality bits, log odds, and the light that trails add with its variance. The image is never changed.
+What is wrong with the pixels of a single exposure: cosmic rays, trails of satellites and aircraft, bad columns, dead pixels, full wells and crosstalk, as quality bits, log odds, and the light that trails and crosstalk add with its variance. The image is never changed.
 
 **Guides:** [find-defects](../models/find-defects.md), [records](../models/records.md)
 
@@ -31,6 +31,20 @@ This page is generated from the module source. Import these names from
     options:
       members:
         - Background
+      heading_level: 3
+      show_root_heading: false
+      show_root_toc_entry: false
+      filters: []
+
+## Crosstalk
+
+::: torchsky.experimental.defects
+    options:
+      members:
+        - Crosstalk
+        - CrosstalkLight
+        - crosstalk_light
+        - measure_crosstalk
       heading_level: 3
       show_root_heading: false
       show_root_toc_entry: false

@@ -25,6 +25,7 @@ namespace `torchsky.experimental` unless the group text says otherwise.
 | `torchsky.experimental.exposure_fit` | experimental | [reference](experimental-exposure-fit.md) |
 | `torchsky.experimental.learned` | experimental | [reference](experimental-learned.md) |
 | `torchsky.experimental.matched` | experimental | [reference](experimental-matched.md) |
+| `torchsky.experimental.orbits` | experimental | [reference](experimental-orbits.md) |
 | `torchsky.experimental.psf` | experimental | [reference](experimental-psf.md) |
 | `torchsky.experimental.record` | experimental | [reference](experimental-record.md) |
 | `torchsky.experimental.render` | experimental | [reference](experimental-render.md) |

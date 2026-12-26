@@ -20,6 +20,8 @@ Modules (imported on first access):
   exposures have taught to three small networks. One line turns any record into a sky.
 * :mod:`torchsky.experimental.matched`: PSF-matched values ``(psi, phi)`` on native pixels
   with masks and spatially varying blurs, and reading other exposures at sky places.
+* :mod:`torchsky.experimental.orbits`: differentiable two-body orbits for any energy,
+  light travel time, and ground/space observer positions and velocities.
 * :mod:`torchsky.experimental.psf`: the blur of an instrument measured from the stars on
   its exposures, finer than the pixels and changing over the detector.
 * :mod:`torchsky.experimental.record`: everything that a set of exposures says about
@@ -45,6 +47,7 @@ _MODULES = (
     "exposure_fit",
     "learned",
     "matched",
+    "orbits",
     "psf",
     "record",
     "render",
@@ -73,6 +76,7 @@ if TYPE_CHECKING:
         exposure_fit as exposure_fit,
         learned as learned,
         matched as matched,
+        orbits as orbits,
         psf as psf,
         record as record,
         render as render,

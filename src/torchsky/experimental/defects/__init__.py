@@ -1,4 +1,4 @@
-"""Cosmic rays, trails, bad columns and full wells, found on a single exposure.
+"""Cosmic rays, trails, bad columns, full wells and crosstalk, found on a single exposure.
 
 Experimental: names, signatures and behaviour may change or disappear without a
 deprecation period. Nothing here is re-exported from a stable namespace.
@@ -6,12 +6,15 @@ deprecation period. Nothing here is re-exported from a stable namespace.
 **Use.** :func:`find_defects` takes the image of one detector and gives :class:`Defects`:
 quality bits, the log odds of each pixel to be bad, and the light that trails add to the
 pixels under them. :func:`link_trails` follows the trails across the detectors of a camera.
+:func:`measure_crosstalk` finds the amplifiers that show copies of the bright stars of others,
+and :func:`crosstalk_light` tells :func:`find_defects` what that adds to each detector.
 
 **The image is never changed.** A pixel that is flagged for nothing is lost, and one that is
 filled in pretends to be a measurement. So a fit gets three choices: leave the flagged
-pixels out, count them by how likely they are to be good, or keep those under a trail and
-fit its light along with the sky. :meth:`Defects.restored` is for tools that take no mask:
-it guesses the hidden pixels from those around them, and says how good each guess is.
+pixels out, count them by how likely they are to be good, or keep those under a trail or a
+copy of a star and fit that light along with the sky. :meth:`Defects.restored` is for tools
+that take no mask: it guesses the hidden pixels from those around them, and says how good each
+guess is.
 
 **How it works.** What can be told by arithmetic is told by arithmetic: a full well and its
 bleed, a column or a row that stands off its neighbours, a straight line of light. A small
@@ -19,7 +22,8 @@ network finds what needs a learned shape, cosmic rays and single bad pixels, and
 hits must be sharper than the stars on the same image. A trail is found from the sums of
 bounded votes along all lines, by a fast Radon transform. It must carry light over at least
 half of the chord that it cuts from the detector, and all limits rise with the level that
-random chords reach on the same image.
+random chords reach on the same image. Crosstalk is found by votes as well: each place where
+one amplifier is bright has one, of bounded size, on whether another one shows it.
 
 **Conventions.** Positions are 0-indexed pixel centres, ``x`` along columns and ``y`` along
 rows. A mask is ``True`` for values to use. Brightness of a line is in units of the noise of
@@ -27,12 +31,18 @@ the sky in one pixel, and the maps of :class:`Defects` are in the unit of the da
 is done in single precision on the device of the image. :meth:`DefectNetwork.forward`,
 :func:`trail_light` and :meth:`Defects.restored` keep gradients.
 
-**Promotion needs**: labels for a second camera, with the network trained on its dark
-frames; a comparison with other finders of cosmic rays and trails in ``torchsky-harness``;
-and a measured speed on a GPU.
+**Promotion needs**: a comparison with other finders of cosmic rays and trails in
+``torchsky-harness``; a measured speed on a GPU; and a camera with thick detectors, with the
+network trained on its dark frames.
 """
 
 from ._background import Amplifiers, Background
+from ._crosstalk import (
+    Crosstalk,
+    CrosstalkLight,
+    crosstalk_light,
+    measure_crosstalk,
+)
 from ._defects import Defects, Detector, find_defects
 from ._detector import Column
 from ._fit import Line, LineKind, Path
@@ -45,6 +55,8 @@ __all__ = [
     "Background",
     "Column",
     "CompiledNetwork",
+    "Crosstalk",
+    "CrosstalkLight",
     "DefectNetwork",
     "Defects",
     "Detector",
@@ -52,7 +64,9 @@ __all__ = [
     "Line",
     "LineKind",
     "Path",
+    "crosstalk_light",
     "find_defects",
     "link_trails",
+    "measure_crosstalk",
     "trail_light",
 ]

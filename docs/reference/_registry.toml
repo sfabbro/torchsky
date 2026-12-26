@@ -417,7 +417,7 @@ name = "torchsky.experimental.defects"
 slug = "experimental-defects"
 tier = "experimental"
 related = ["models/find-defects.md", "models/records.md"]
-intro = "What is wrong with the pixels of a single exposure: cosmic rays, trails of satellites and aircraft, bad columns, dead pixels and full wells, as quality bits, log odds, and the light that trails add with its variance. The image is never changed."
+intro = "What is wrong with the pixels of a single exposure: cosmic rays, trails of satellites and aircraft, bad columns, dead pixels, full wells and crosstalk, as quality bits, log odds, and the light that trails and crosstalk add with its variance. The image is never changed."
 
 [[module]]
 name = "torchsky.experimental.exposure_fit"
@@ -439,6 +439,13 @@ slug = "experimental-matched"
 tier = "experimental"
 related = ["models/records.md"]
 intro = "The flux of a point source at any place of a detector, and its error, from sums over the native pixels with masks and a blur that varies over the detector. Other exposures are read at the same places of the sky, without resampling."
+
+[[module]]
+name = "torchsky.experimental.orbits"
+slug = "experimental-orbits"
+tier = "experimental"
+related = ["coordinates/observed-place.md"]
+intro = "Two-body orbits of any energy, bound or not, with gradients: the state of a body at another time, where an observer on the ground or in space sees it and how fast it moves on the sky, light travel time included, and the orbit in the tangent-plane numbers of Bernstein and Khushalani."
 
 [[module]]
 name = "torchsky.experimental.psf"
