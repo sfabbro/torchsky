@@ -106,11 +106,20 @@ __all__ = [
 # Values placed on the grid at a time; bounds the memory of large exposures.
 _CHUNK = 1 << 20
 # Positions at which a processor reads splines at a time: what they need fits its cache.
-_AT_ONCE = 1 << 14
+_AT_ONCE = 1 << 16
 # Pitch, in detector pixels, of the lattice that finds the part of an exposure on a target.
 _LATTICE = 64
 # Nodes per axis of the splines that read a sky between cells.
 _NODES = 6
+# Their weights at a position ``t`` past a node, times 120: one row for each power of ``t``.
+_QUINTIC = (
+    (1, 26, 66, 26, 1, 0),
+    (-5, -50, 0, 50, 5, 0),
+    (10, 20, -60, 20, 10, 0),
+    (-10, 20, 0, -20, 10, 0),
+    (5, -20, 30, -20, 5, 0),
+    (-1, 5, -10, 10, -5, 1),
+)
 # Cells of margin for the filter behind them; the reach of a cell falls by 0.43 per cell.
 _ROOM = 16
 # Share of the largest value below which the result of a blur is only rounding.
@@ -168,18 +177,14 @@ _MIDDLE = 1, 1, 0.5, 0.173, 0.272, 0.206, 0.241, 0.216, 0.233, 0.22, 0.23, 0.225
 def _splines(t: Tensor, order: int = 0) -> list[Tensor]:
     """Weights ``(..., _NODES)`` of the quintic B-splines around a position with fraction
     ``t``, and their derivatives up to ``order``."""
-    w, lower = [torch.ones_like(t)], []
-    for d in range(1, _NODES):
-        lower.append(torch.stack(w, -1) if d >= _NODES - order else None)
-        left = [torch.zeros_like(t), *w]
-        right = [*w, torch.zeros_like(t)]
-        w = [((t + d - j) * left[j] + (j + 1 - t) * right[j]) / d for j in range(d + 1)]
-    out = [torch.stack(w, -1)]
-    for k in range(1, order + 1):
-        slope = lower[-k]
-        for _ in range(k):
-            slope = F.pad(slope, (1, 0)) - F.pad(slope, (0, 1))
-        out.append(slope)
+    powers = [torch.ones_like(t), t]
+    while len(powers) < _NODES:
+        powers.append(powers[-1] * t)
+    power, rows = torch.stack(powers, -1), t.new_tensor(_QUINTIC) / 120
+    out = [power @ rows]
+    for _ in range(order):
+        rows = rows[1:] * torch.arange(1, len(rows), device=t.device)[:, None]
+        out.append(power[..., : len(rows)] @ rows)
     return out
 
 
@@ -247,12 +252,23 @@ class _Taps(NamedTuple):
     wy: Tensor  # (N, nodes)
     width: int
 
-    def nodes(self) -> Iterator[tuple[Tensor, Tensor]]:
-        """Flat index and weight of every node in turn."""
-        for i in range(self.wy.shape[1]):
-            for j in range(self.wx.shape[1]):
-                index = self.start + (i * self.width + j)
-                yield index, self.wy[:, i] * self.wx[:, j]
+    def parts(self) -> Iterator[_Taps]:
+        """Some of the positions in turn, on a processor as many as its cache holds."""
+        some = _at_once(self.start.device, len(self.start))
+        ways = (m.split(some) for m in (self.start, self.wx, self.wy))
+        for start, wx, wy in zip(*ways, strict=True):
+            yield _Taps(start, wx, wy, self.width)
+
+    def rows(self) -> Iterator[tuple[Tensor, Tensor]]:
+        """Flat index ``(nodes, N)`` of every row of nodes in turn, and its weight."""
+        side = torch.arange(self.wx.shape[1], device=self.start.device)[:, None]
+        for i, weight in enumerate(self.wy.mT):
+            yield self.start + side + i * self.width, weight
+
+
+def _at_once(device: torch.device, count: int) -> int:
+    """How many of ``count`` positions this device reads at a time."""
+    return _AT_ONCE if device.type == "cpu" else max(count, 1)
 
 
 def _inside(x: Tensor, y: Tensor, shape: tuple[int, int]) -> Tensor:
@@ -303,11 +319,12 @@ def _box(taps: _Taps) -> tuple[tuple[slice, slice], _Taps]:
 
 def _read(maps: Tensor, taps: _Taps) -> Tensor:
     """Weighted sums ``(M, N)`` of ``maps`` ``(M, H, W)`` over the nodes."""
-    flat = maps.reshape(maps.shape[0], -1)
-    out = flat.new_zeros(flat.shape[0], taps.start.numel())
-    for index, weight in taps.nodes():
-        out = out + flat[:, index] * weight
-    return out
+    flat, out = maps.reshape(maps.shape[0], -1), []
+    for part in taps.parts():
+        across = part.wx.mT
+        rows = [(flat[:, at] * across).sum(1) * w for at, w in part.rows()]
+        out.append(sum(rows[1:], rows[0]))
+    return torch.cat(out, 1)
 
 
 def _read_slopes(
@@ -317,33 +334,26 @@ def _read_slopes(
     of the first ``count`` of them along ``x`` and along ``y``. With ``order`` two, also
     their second derivatives: along ``x``, along both, and along ``y``.
 
-    Every node is read once for all of these, and on a processor for as many positions at a
-    time as its cache holds."""
+    Every node is read once for all of these."""
     flat, width = maps.reshape(maps.shape[0], -1), int(maps.shape[2])
-    some = _AT_ONCE if maps.device.type == "cpu" else max(len(x), 1)
+    some = _at_once(maps.device, len(x))
+    side = torch.arange(_NODES, device=maps.device)[:, None]
     orders = [(n - k, k) for n in range(order + 1) for k in range(n + 1)]
     parts = []
     for u, v in zip(x.split(some), y.split(some), strict=True):
         low = [torch.floor(at.detach()) for at in (u, v)]
         wx, wy = (
-            [_to(w, maps.device, maps.dtype) for w in _splines(at - a, order)]
+            [_to(w.mT, maps.device, maps.dtype) for w in _splines(at - a, order)]
             for at, a in zip((u, v), low, strict=True)
         )
         x0, y0 = (a.long() - (_NODES // 2 - 1) for a in low)
-        start = _to(y0 * width + x0, maps.device)
+        row = _to(y0 * width + x0, maps.device) + side
         out = [flat.new_zeros(count if sum(k) else len(flat), len(u)) for k in orders]
         for i in range(_NODES):
-            rows = [
-                torch.zeros_like(out[0]),
-                *map(torch.zeros_like, out[1 : order + 1]),
-            ]
-            for j in range(_NODES):
-                node = flat[:, start + (i * width + j)]
-                rows[0] = rows[0] + node * wx[0][:, j]
-                for k in range(1, order + 1):
-                    rows[k] = rows[k] + node[:count] * wx[k][:, j]
+            node = flat[:, row + i * width]
+            rows = [(node[: count if k else None] * w).sum(1) for k, w in enumerate(wx)]
             for n, (k, m) in enumerate(orders):
-                out[n] = out[n] + rows[k][: len(out[n])] * wy[m][:, i]
+                out[n] = out[n] + rows[k][: len(out[n])] * wy[m][i]
         parts.append(out)
     return [torch.cat(m, 1) for m in zip(*parts, strict=True)]
 
@@ -371,9 +381,14 @@ def _sample_slopes(knots: Tensor, x: Tensor, y: Tensor, order: int = 1) -> Tenso
 
 def _add(out: Sequence[Tensor], values: Sequence[Tensor], taps: _Taps) -> None:
     """Add ``values`` to the flat grids ``out``: the transpose of :func:`_read`."""
-    for index, weight in taps.nodes():
-        for o, v in zip(out, values, strict=True):
-            o.index_add_(0, index, weight * v)
+    some = _at_once(taps.start.device, len(taps.start))
+    parts = zip(taps.parts(), *(v.split(some) for v in values), strict=True)
+    for part, *mine in parts:
+        for row, weight in part.rows():
+            for index, across in zip(row, part.wx.mT, strict=True):
+                share = weight * across
+                for o, v in zip(out, mine, strict=True):
+                    o.index_add_(0, index, share * v)
 
 
 class _Blur:
