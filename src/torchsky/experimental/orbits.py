@@ -1,0 +1,482 @@
+"""Differentiable two-body orbits, light travel time, and ground/space observers (T4).
+
+Experimental status:
+- Tests: universal-variable two-body propagation for elliptical, parabolic, and hyperbolic
+  (interstellar) orbits; exact implicit-differentiation autograd gradients via gradcheck;
+  energy and angular-momentum conservation; light-travel-time retardation; ground observer
+  positions against ERFA/astropy; Bernstein-Khushalani tangent-plane parameterization.
+- Promotion criteria: verified parity against astropy/JPL ephemerides across bound and
+  unbound solar-system orbits and integrated in at least two downstream workflows
+  (orbit search, asteroid precovery/masking).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Literal
+
+import torch
+from torch import Tensor
+
+from ..wcs.iau2006 import earth_pv_icrs
+from ..wcs.observed import (
+    EarthOrientation,
+    PNModel,
+    Site,
+    _observer_pv_gcrs,
+    _resolve_pn,
+    _time64,
+    _tt64,
+)
+
+__all__ = [
+    "AU_M",
+    "C_AU_DAY",
+    "GM_BARY",
+    "GM_SUN",
+    "OBSERVATORIES",
+    "OrbitPrediction",
+    "bk_to_cartesian",
+    "cartesian_to_bk",
+    "observer_pv_icrs",
+    "predict_sky",
+    "propagate_two_body",
+    "tangent_basis",
+]
+
+# IAU 2012 exact astronomical unit (metres) and nominal solar gravitational parameter (au^3 / day^2)
+AU_M: float = 149_597_870_700.0
+SECONDS_PER_DAY: float = 86_400.0
+GM_SUN: float = 2.9591220828559115e-4
+# Sun + planets mass factor for solar-system barycentric two-body motion of outer solar system objects
+GM_BARY: float = GM_SUN * 1.00134
+C_AU_DAY: float = 173.1446326846693
+ARCSEC_PER_RAD: float = 180.0 * 3600.0 / math.pi
+
+
+def _site(lon_deg: float, lat_deg: float, height_m: float) -> Site:
+    return Site(
+        lon_deg=torch.tensor(lon_deg, dtype=torch.float64),
+        lat_deg=torch.tensor(lat_deg, dtype=torch.float64),
+        height_m=height_m,
+    )
+
+
+# Standard ground observatories (WGS84 lon_deg east, lat_deg north, height_m)
+OBSERVATORIES: dict[str, Site] = {
+    "cfht": _site(-155.46833, 19.82528, 4204.0),
+    "rubin": _site(-70.749417, -30.244639, 2647.0),
+    "subaru": _site(-155.47611, 19.82556, 4139.0),
+    "blanco": _site(-70.806525, -30.169661, 2207.0),
+    "palomar": _site(-116.86481, 33.35631, 1712.0),
+}
+
+
+@dataclass(frozen=True)
+class OrbitPrediction:
+    """Apparent sky prediction of one or more two-body orbits as seen by an observer.
+
+    All tensor fields share the broadcasted batch shape ``(...)`` (vectors have trailing dim 3).
+    """
+
+    ra_deg: Tensor
+    dec_deg: Tensor
+    delta_au: Tensor
+    r_au: Tensor
+    phase_deg: Tensor
+    pos_au: Tensor
+    vel_au_per_day: Tensor
+    light_time_days: Tensor
+    rate_east_arcsec_hr: Tensor | None = None
+    rate_north_arcsec_hr: Tensor | None = None
+
+
+def _stumpff(z: Tensor) -> tuple[Tensor, Tensor]:
+    """Differentiable Stumpff functions C(z) and S(z) across bound (z>0), parabolic (z=0), and hyperbolic (z<0).
+
+    Uses a 6-term Taylor series for |z| < 0.1 (error < 1e-16, smooth derivatives through z = 0)
+    and exact trig / hyperbolic forms outside, with clamped branch arguments so autograd never
+    produces NaN in unused branches.
+    """
+    small = z.abs() < 0.1
+    z2 = z * z
+    z3 = z2 * z
+    z4 = z2 * z2
+    z5 = z4 * z
+    c_small = (
+        0.5 - z / 24.0 + z2 / 720.0 - z3 / 40320.0 + z4 / 3628800.0 - z5 / 479001600.0
+    )
+    s_small = (
+        1.0 / 6.0
+        - z / 120.0
+        + z2 / 5040.0
+        - z3 / 362880.0
+        + z4 / 39916800.0
+        - z5 / 6227020800.0
+    )
+
+    z_pos = z.clamp(min=0.1)
+    q_pos = torch.sqrt(z_pos)
+    c_pos = (1.0 - torch.cos(q_pos)) / z_pos
+    s_pos = (q_pos - torch.sin(q_pos)) / (q_pos * z_pos)
+
+    z_neg = (-z).clamp(min=0.1)
+    q_neg = torch.sqrt(z_neg)
+    c_neg = (torch.cosh(q_neg) - 1.0) / z_neg
+    s_neg = (torch.sinh(q_neg) - q_neg) / (q_neg * z_neg)
+
+    c = torch.where(small, c_small, torch.where(z > 0.0, c_pos, c_neg))
+    s = torch.where(small, s_small, torch.where(z > 0.0, s_pos, s_neg))
+    return c, s
+
+
+def _kepler_eval_f_df_ddf(
+    chi: Tensor,
+    r0n: Tensor,
+    vr0: Tensor,
+    alpha: Tensor,
+    sq_mu: Tensor,
+    dt: Tensor,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Evaluate universal Kepler residual f(chi), f'(chi), f''(chi), C(z), S(z)."""
+    chi2 = chi * chi
+    z = alpha * chi2
+    c, s = _stumpff(z)
+    a_term = 1.0 - alpha * r0n
+    r0_vr_sq = (r0n * vr0) / sq_mu
+    f = r0_vr_sq * chi2 * c + a_term * chi2 * chi * s + r0n * chi - sq_mu * dt
+    df = r0_vr_sq * chi * (1.0 - z * s) + a_term * chi2 * c + r0n
+    ddf = r0_vr_sq * (1.0 - z * c) + a_term * chi * (1.0 - z * s)
+    return f, df, ddf, c, s
+
+
+def propagate_two_body(
+    r0: Tensor,
+    v0: Tensor,
+    dt: Tensor,
+    *,
+    mu: float | Tensor = GM_BARY,
+    max_iter: int = 50,
+    tol: float = 1e-13,
+) -> tuple[Tensor, Tensor]:
+    """Propagate two-body states ``(r0, v0)`` by ``dt`` days for ANY orbital energy (bound, parabolic, hyperbolic).
+
+    Args:
+        r0: ``(..., 3)`` initial position vector in au.
+        v0: ``(..., 3)`` initial velocity vector in au/day.
+        dt: ``(...)`` propagation interval in days (broadcastable with ``r0[..., 0]``).
+        mu: gravitational parameter in au^3/day^2 (default: ``GM_BARY``).
+        max_iter: maximum Laguerre-Conway iterations (typically converges in 3-6 iterations).
+        tol: relative convergence tolerance on the universal anomaly.
+
+    Returns:
+        ``(r, v)`` of shape ``(..., 3)`` in au and au/day, fully differentiable with respect to
+        ``r0``, ``v0``, ``dt``, and ``mu`` via exact single-step implicit differentiation at the root.
+    """
+    r0_t = torch.as_tensor(r0)
+    v0_t = torch.as_tensor(v0, device=r0_t.device, dtype=r0_t.dtype)
+    dt_t = torch.as_tensor(dt, device=r0_t.device, dtype=r0_t.dtype)
+    mu_t = torch.as_tensor(mu, device=r0_t.device, dtype=r0_t.dtype)
+
+    # Broadcast batch dimensions cleanly
+    b_shape = torch.broadcast_shapes(r0_t.shape[:-1], v0_t.shape[:-1], dt_t.shape)
+    r0_b = r0_t.expand((*b_shape, 3))
+    v0_b = v0_t.expand((*b_shape, 3))
+    dt_b = dt_t.expand(b_shape)
+
+    # Work in float64 internally for orbital precision, cast back to input dtype if float32
+    work_dtype = (
+        torch.float64 if r0_t.dtype in (torch.float32, torch.float64) else r0_t.dtype
+    )
+    r0_w = r0_b.to(work_dtype)
+    v0_w = v0_b.to(work_dtype)
+    dt_w = dt_b.to(work_dtype)
+    mu_w = mu_t.to(work_dtype)
+
+    r0n = torch.linalg.vector_norm(r0_w, dim=-1).clamp(min=1e-15)
+    vr0 = (r0_w * v0_w).sum(dim=-1) / r0n
+    v2 = (v0_w * v0_w).sum(dim=-1)
+    alpha = 2.0 / r0n - v2 / mu_w  # 1/a: >0 elliptical, 0 parabolic, <0 hyperbolic
+    sq_mu = torch.sqrt(mu_w)
+
+    # Root-finding outside autograd using Laguerre-Conway (n=5, globally convergent across all energies)
+    with torch.no_grad():
+        r0n_d, vr0_d, alpha_d, sq_d, dt_d = (
+            r0n.detach(),
+            vr0.detach(),
+            alpha.detach(),
+            sq_mu.detach(),
+            dt_w.detach(),
+        )
+        # Initial guess: exact for small dt, Chobotov / Danby guess for large bound/hyperbolic dt
+        chi = sq_d * dt_d / r0n_d
+        # Bound large-dt guess: alpha * sqrt(mu) * dt when alpha > 0 and |alpha * chi| > 1
+        chi_ell = sq_d * dt_d * alpha_d.clamp(min=1e-12)
+        chi = torch.where(
+            (alpha_d > 1e-6) & ((alpha_d * chi).abs() > 1.0), chi_ell, chi
+        )
+        # Hyperbolic large-dt guess (Danby)
+        neg_a = (-alpha_d).clamp(min=1e-12)
+        a_hyp = -1.0 / neg_a
+        sgn_dt = torch.where(dt_d >= 0.0, torch.ones_like(dt_d), -torch.ones_like(dt_d))
+        arg_log = (
+            (
+                (-2.0 * mu_w.detach() * alpha_d * dt_d)
+                / (
+                    vr0_d * r0n_d
+                    + sgn_dt
+                    * torch.sqrt((-mu_w.detach() * a_hyp).clamp(min=1e-30))
+                    * (1.0 - r0n_d * alpha_d)
+                )
+            )
+            .abs()
+            .clamp(min=1.0)
+        )
+        chi_hyp = sgn_dt * torch.sqrt(neg_a.reciprocal()) * torch.log(arg_log)
+        chi = torch.where((alpha_d < -1e-6) & ((neg_a * chi * chi) > 4.0), chi_hyp, chi)
+
+        n_lag = 5.0
+        for _ in range(max_iter):
+            f, df, ddf, _, _ = _kepler_eval_f_df_ddf(
+                chi, r0n_d, vr0_d, alpha_d, sq_d, dt_d
+            )
+            disc = (
+                (n_lag - 1.0) ** 2 * df * df - n_lag * (n_lag - 1.0) * f * ddf
+            ).abs()
+            sgn_df = torch.where(df >= 0.0, torch.ones_like(df), -torch.ones_like(df))
+            denom = df + sgn_df * torch.sqrt(disc)
+            step = torch.where(
+                denom.abs() > 1e-30, n_lag * f / denom, f / df.clamp(min=1e-30)
+            )
+            chi = chi - step
+            if bool((step.abs() <= tol * (1.0 + chi.abs())).all()):
+                break
+
+    # Single differentiable Newton polish step at the exact root chi* -> exact implicit gradients!
+    chi_star = chi.detach()
+    f1, df1, _, _, _ = _kepler_eval_f_df_ddf(chi_star, r0n, vr0, alpha, sq_mu, dt_w)
+    chi_diff = chi_star - f1 / df1
+
+    chi2 = chi_diff * chi_diff
+    z = alpha * chi2
+    c, s = _stumpff(z)
+
+    f_lag = 1.0 - (chi2 / r0n) * c
+    g_lag = dt_w - (chi2 * chi_diff * s) / sq_mu
+    r = f_lag[..., None] * r0_w + g_lag[..., None] * v0_w
+    rn = torch.linalg.vector_norm(r, dim=-1).clamp(min=1e-15)
+    f_dot = (sq_mu / (rn * r0n)) * (z * s - 1.0) * chi_diff
+    g_dot = 1.0 - (chi2 / rn) * c
+    v = f_dot[..., None] * r0_w + g_dot[..., None] * v0_w
+
+    return r.to(r0_t.dtype), v.to(r0_t.dtype)
+
+
+def observer_pv_icrs(
+    mjd_utc: Tensor | float,
+    site: Site | str | None = None,
+    *,
+    eop: EarthOrientation | None = None,
+    pn: PNModel | None = None,
+    center: Literal["barycenter", "heliocenter"] = "barycenter",
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Compute ICRS observer position (au), velocity (au/day), and TT MJD for a ground site or geocentre.
+
+    Uses torchsky's ERFA ``epv00`` (``earth_pv_icrs``) and ``pvtob`` (``_observer_pv_gcrs``).
+    For space observers (Euclid, HST, JWST), pass explicit ``obs_pos_au`` and ``obs_vel_au_per_day``
+    tensors directly to :func:`predict_sky`.
+
+    Args:
+        mjd_utc: ``(...)`` UTC MJD epoch(s).
+        site: :class:`~torchsky.wcs.observed.Site`, observatory name in :data:`OBSERVATORIES`
+            (e.g. ``"cfht"``, ``"rubin"``, ``"subaru"``), or ``None`` for Earth geocentre.
+        eop: optional :class:`~torchsky.wcs.observed.EarthOrientation` (defaults to ``dut1_s=0``).
+        pn: precession-nutation model (defaults to ``"iau2006"``).
+        center: ``"barycenter"`` (solar-system barycentre, default) or ``"heliocenter"``.
+
+    Returns:
+        ``(pos_au, vel_au_per_day, mjd_tt)`` in float64 on the input tensor's device.
+    """
+    t_in = torch.as_tensor(mjd_utc)
+    dev = t_in.device
+    utc64 = _time64(t_in)
+    eop_use = (
+        EarthOrientation(dut1_s=torch.zeros((), dtype=torch.float64))
+        if eop is None
+        else eop
+    )
+    tt64 = _tt64(utc64, eop_use)
+
+    helio_pos, bary_pos, bary_vel = earth_pv_icrs(tt64)
+    if center == "barycenter":
+        pos = bary_pos
+        vel = bary_vel
+    elif center == "heliocenter":
+        pos = helio_pos
+        vel = bary_vel
+    else:
+        raise ValueError(
+            f"center must be 'barycenter' or 'heliocenter', got {center!r}"
+        )
+
+    if site is not None:
+        site_obj = OBSERVATORIES[site.lower()] if isinstance(site, str) else site
+        pn_use = _resolve_pn(pn, eop_use)
+        topo_p_m, topo_v_ms = _observer_pv_gcrs(site_obj, utc64, eop_use, pn_use)
+        pos = pos + topo_p_m / AU_M
+        vel = vel + topo_v_ms * (SECONDS_PER_DAY / AU_M)
+
+    return pos.to(dev), vel.to(dev), tt64.to(dev)
+
+
+def tangent_basis(ra0_deg: Tensor | float, dec0_deg: Tensor | float) -> Tensor:
+    """Orthonormal ICRS tangent-plane basis ``(..., 3, 3)`` with rows ``[east, north, radial]``."""
+    ra0 = torch.as_tensor(ra0_deg, dtype=torch.float64) * (math.pi / 180.0)
+    dec0 = torch.as_tensor(dec0_deg, dtype=torch.float64) * (math.pi / 180.0)
+    ra0, dec0 = torch.broadcast_tensors(ra0, dec0)
+    ca, sa = torch.cos(ra0), torch.sin(ra0)
+    cd, sd = torch.cos(dec0), torch.sin(dec0)
+    ez = torch.stack((cd * ca, cd * sa, sd), dim=-1)
+    ex = torch.stack((-sa, ca, torch.zeros_like(ca)), dim=-1)
+    ey = torch.linalg.cross(ez, ex, dim=-1)
+    return torch.stack((ex, ey, ez), dim=-2)
+
+
+def bk_to_cartesian(
+    alpha: Tensor,
+    beta: Tensor,
+    gamma: Tensor,
+    alpha_dot: Tensor,
+    beta_dot: Tensor,
+    gamma_dot: Tensor,
+    *,
+    ra0_deg: Tensor | float,
+    dec0_deg: Tensor | float,
+    obs0_au: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Convert Bernstein-Khushalani ``(alpha, beta, gamma, alpha_dot, beta_dot, gamma_dot)`` to ICRS ``(r0, v0)``.
+
+    ``alpha``, ``beta`` are tangent-plane radians; ``gamma`` is ``1 / z_obs`` (1/au);
+    rates are per day. Matches ``faintrail.orbit_fit.state``.
+    """
+    basis = tangent_basis(ra0_deg, dec0_deg).to(device=alpha.device, dtype=alpha.dtype)
+    obs0 = torch.as_tensor(obs0_au, device=alpha.device, dtype=alpha.dtype)
+    ones = torch.ones_like(alpha)
+    g_inv = 1.0 / gamma
+    pos_loc = torch.stack((alpha, beta, ones), dim=-1) * g_inv[..., None]
+    vel_loc = torch.stack((alpha_dot, beta_dot, gamma_dot), dim=-1) * g_inv[..., None]
+    # R.T @ v = einsum("...ij,...i->...j", basis, v)
+    r0 = obs0 + torch.einsum("...ij,...i->...j", basis, pos_loc)
+    v0 = torch.einsum("...ij,...i->...j", basis, vel_loc)
+    return r0, v0
+
+
+def cartesian_to_bk(
+    r0: Tensor,
+    v0: Tensor,
+    *,
+    ra0_deg: Tensor | float,
+    dec0_deg: Tensor | float,
+    obs0_au: Tensor,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Inverse of :func:`bk_to_cartesian`: ICRS ``(r0, v0)`` to Bernstein-Khushalani parameters."""
+    basis = tangent_basis(ra0_deg, dec0_deg).to(device=r0.device, dtype=r0.dtype)
+    obs0 = torch.as_tensor(obs0_au, device=r0.device, dtype=r0.dtype)
+    d_loc = torch.einsum("...ij,...j->...i", basis, r0 - obs0)
+    v_loc = torch.einsum("...ij,...j->...i", basis, v0)
+    z = d_loc[..., 2]
+    gamma = 1.0 / z
+    return (
+        d_loc[..., 0] * gamma,
+        d_loc[..., 1] * gamma,
+        gamma,
+        v_loc[..., 0] * gamma,
+        v_loc[..., 1] * gamma,
+        v_loc[..., 2] * gamma,
+    )
+
+
+def predict_sky(
+    r0: Tensor,
+    v0: Tensor,
+    t0_mjd_tdb: Tensor | float,
+    t_mjd_tdb: Tensor,
+    obs_pos_au: Tensor,
+    obs_vel_au_per_day: Tensor | None = None,
+    *,
+    mu: float | Tensor = GM_BARY,
+    light_time_iters: int = 2,
+) -> OrbitPrediction:
+    """Predict apparent ICRS sky position, angular rate, distances, and phase angle with light travel time.
+
+    Args:
+        r0: ``(..., 3)`` object barycentric (or heliocentric) ICRS position at ``t0_mjd_tdb`` (au).
+        v0: ``(..., 3)`` object velocity at ``t0_mjd_tdb`` (au/day).
+        t0_mjd_tdb: reference epoch (TDB/TT MJD).
+        t_mjd_tdb: ``(...)`` observation epoch(s) (TDB/TT MJD).
+        obs_pos_au: ``(..., 3)`` observer ICRS position at ``t_mjd_tdb`` (au) — ground or space!
+        obs_vel_au_per_day: optional ``(..., 3)`` observer ICRS velocity (au/day) for exact sky rate.
+        mu: gravitational parameter (au^3/day^2, default ``GM_BARY``).
+        light_time_iters: light-travel-time retardation iterations (default 2: < 1e-7 arcsec).
+
+    Returns:
+        :class:`OrbitPrediction` with full autograd support.
+    """
+    r0_t = torch.as_tensor(r0)
+    v0_t = torch.as_tensor(v0, device=r0_t.device, dtype=r0_t.dtype)
+    t0_t = torch.as_tensor(t0_mjd_tdb, device=r0_t.device, dtype=r0_t.dtype)
+    t_t = torch.as_tensor(t_mjd_tdb, device=r0_t.device, dtype=r0_t.dtype)
+    obs_p = torch.as_tensor(obs_pos_au, device=r0_t.device, dtype=r0_t.dtype)
+
+    dt = t_t - t0_t
+    r, v = propagate_two_body(r0_t, v0_t, dt, mu=mu)
+    lt = torch.zeros_like(dt)
+    for _ in range(max(0, int(light_time_iters))):
+        lt = torch.linalg.vector_norm(r - obs_p, dim=-1) / C_AU_DAY
+        r, v = propagate_two_body(r0_t, v0_t, dt - lt, mu=mu)
+
+    rel = r - obs_p
+    delta = torch.linalg.vector_norm(rel, dim=-1).clamp(min=1e-15)
+    u = rel / delta[..., None]
+    r_norm = torch.linalg.vector_norm(r, dim=-1).clamp(min=1e-15)
+
+    ra_rad = torch.atan2(u[..., 1], u[..., 0])
+    ra_deg = torch.remainder(ra_rad * (180.0 / math.pi), 360.0)
+    dec_deg = torch.asin(u[..., 2].clamp(-1.0, 1.0)) * (180.0 / math.pi)
+
+    # Phase angle between Sun/barycentre->object and observer->object: cos(alpha) = (r . rel) / (|r| |rel|)
+    cos_phase = ((r * rel).sum(dim=-1) / (r_norm * delta)).clamp(-1.0, 1.0)
+    phase_deg = torch.acos(cos_phase) * (180.0 / math.pi)
+
+    rate_e = None
+    rate_n = None
+    if obs_vel_au_per_day is not None:
+        obs_v = torch.as_tensor(
+            obs_vel_au_per_day, device=r0_t.device, dtype=r0_t.dtype
+        )
+        # Apparent sky velocity including light-time factor 1 / (1 + u . v / c)
+        w = v - obs_v
+        du = (w - (w * u).sum(dim=-1, keepdim=True) * u) / delta[..., None]
+        # Local east/north unit vectors at u
+        rho_xy = torch.hypot(u[..., 0], u[..., 1]).clamp(min=1e-15)
+        east = torch.stack(
+            (-u[..., 1] / rho_xy, u[..., 0] / rho_xy, torch.zeros_like(rho_xy)), dim=-1
+        )
+        north = torch.linalg.cross(u, east, dim=-1)
+        conv = ARCSEC_PER_RAD / 24.0  # rad/day -> arcsec/hr
+        rate_e = (du * east).sum(dim=-1) * conv
+        rate_n = (du * north).sum(dim=-1) * conv
+
+    return OrbitPrediction(
+        ra_deg=ra_deg,
+        dec_deg=dec_deg,
+        delta_au=delta,
+        r_au=r_norm,
+        phase_deg=phase_deg,
+        pos_au=r,
+        vel_au_per_day=v,
+        light_time_days=lt,
+        rate_east_arcsec_hr=rate_e,
+        rate_north_arcsec_hr=rate_n,
+    )

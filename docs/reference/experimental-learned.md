@@ -7,7 +7,7 @@
     objects may change between minor releases; pin a version if you depend
     on them in production.
 
-A prior on the sky that two small networks learned from public exposures: it turns a record of any telescope, pixel size and depth into the sky of every filter with its variance, and predicts filters that have no exposures.
+A prior on the sky that three small networks learned from public exposures: it turns a record of any telescope, pixel size and depth into the sky of every filter with its variance and the errors that cells share, and predicts filters that have no exposures.
 
 **Guides:** [learned-prior](../models/learned-prior.md), [records](../models/records.md)
 

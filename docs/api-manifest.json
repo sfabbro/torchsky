@@ -163,10 +163,13 @@
     "exposure_fit",
     "learned",
     "matched",
+    "orbits",
     "psf",
     "record",
     "render",
-    "scene_fit"
+    "scene_fit",
+    "telescopes",
+    "trailed"
   ],
   "torchsky.extinction": [
     "ExtinctionLaw",
