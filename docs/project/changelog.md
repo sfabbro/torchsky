@@ -70,9 +70,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gather` (experimental) sums an exposure in the modes of its own blur: 36 exposures of JWST
   at seven roll angles take 1.8 seconds instead of 19.5. `infer`, `Record.change` and
   `Record.detect` are two to six times faster with that many kernels.
-- `Learned` (experimental) has new weights for the networks that state its errors. On 45
-  public fields that no training has read, the stated variance is within a factor of two in
-  71% of all cases (68% before), and for Euclid in 73% (56% before).
+- `Learned` (experimental) states its errors by a new network, taught by how the sky answers
+  to a little more light and by exposures that it was not given. On 45 public fields that no
+  training has read, the stated variance of a cell is within a factor of two in 70% of all
+  cases (68% before), and for Euclid in 66% (56% before).
 - `Learned` and `Around` (experimental) solve until nothing is left that would move a point
   source by more than 3% of its error. Most skies take 20 to 140 steps instead of 160, and a
   gradient through one takes a third of the memory.
