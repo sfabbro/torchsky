@@ -2530,7 +2530,8 @@ def calibrate(
         motion_error: how far a star may have moved since the other exposures, as a
             standard deviation in arcsec along each axis. One bright star that moved would
             otherwise take the pointing with it. Every patch then has a shift of its own
-            too, and one that goes much further than the others does not pull at them.
+            too, and one that goes much further than the others does not pull at them. For
+            ``reject``, a shift counts if it is up to that many of these.
         reject: leave out wrong values, such as those that a cosmic ray hit: further than
             this many standard deviations from what the corrected sky and the other
             exposures of the call say about them. A source that all of these show stays,
@@ -2808,18 +2809,26 @@ def _calibrate(
             f"the calibration of an exposure of {e.band} did not settle in {turns} steps"
         )
 
-    def beside(f: _Fit, seen: _Seen) -> _Left:
+    def beside(f: _Fit, seen: _Seen, reject: float) -> _Left:
         """What the shifted sky leaves of all values, in the unit of the sky.
 
         A patch keeps no gain and level of its own here. The other exposures tell whether a
-        source has changed or is new, which these would only hide."""
-        here = f.own * f.own.new_tensor([1, 1, 0, 0])
+        source has changed or is new, which these would only hide. Its shift counts if a star
+        can have moved that far. Else false light has led the patch away, maybe off the sky,
+        where nothing tells that this light is false."""
+        away, alone = f.own[:, :2], f.alone[:, :2, :2]
+        led = (away.abs() > reject * patches.motion).any(-1)[:, None]
+        away = away.where(~led, 0)
+        usual = patches.motion**2 * torch.eye(2, dtype=dtype, device=device)
+        alone = alone.where(~led[..., None], usual)
+        t = f.p + F.pad(away, (0, 2))
+        seen = look(seen, t, torch.ones_like(led[:, 0]))
         seen = seen.judged(f.p[2], torch.ones_like(seen.weight))[0]
-        values = moved(seen, f.p + here)[1]
+        values = seen.at(t)
         a, sky = values.design, seen.unsure * f.p[2] ** 2
         # those in doubt may have had no part in the fit, so its error counts
         fitted = ((a @ f.covariance) * a).sum(-1)
-        shift = (f.alone[values.patch, :2, :2] @ a[:, :2, None])[..., 0]
+        shift = (alone[values.patch] @ a[:, :2, None])[..., 0]
         fitted = fitted + (shift * a[:, :2]).sum(-1)
         on = seen.share > 0
         at, maps = (_to(v[on], v.device), _to(u[on], v.device)), []
@@ -2840,7 +2849,7 @@ def _calibrate(
         raise ValueError(nothing)
     (f, seen), left = fit(p, own, seen, sure), None
     if reject is not None:
-        left = beside(f, seen)
+        left = beside(f, seen, reject)
         if e.doubt is not None:
             over = left.value / (left.own + left.shared).sqrt()
             hit = (over > reject) | (usable & torch.isinf(left.own))
@@ -2849,7 +2858,7 @@ def _calibrate(
                 # some came back, and the middles of stars tell the pointing best
                 among = _to((keep | back)[v, u], device)
                 f, seen = fit(f.p, f.own, seen, among)
-                left = beside(f, seen)
+                left = beside(f, seen, reject)
     p, covariance = f.p, f.covariance
     shift_x, shift_y, gain, level = p.tolist()
     fixed = replace(
