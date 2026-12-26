@@ -17,7 +17,7 @@ Modules (imported on first access):
 * :mod:`torchsky.experimental.exposure_fit`: experiments on the exposure fit of
   :mod:`torchsky.map.exposure_fit`.
 * :mod:`torchsky.experimental.learned`: a prior for the fits of a record that public
-  exposures have taught to two small networks. One line turns any record into a sky.
+  exposures have taught to three small networks. One line turns any record into a sky.
 * :mod:`torchsky.experimental.matched`: PSF-matched values ``(psi, phi)`` on native pixels
   with masks and spatially varying blurs, and reading other exposures at sky places.
 * :mod:`torchsky.experimental.orbits`: differentiable two-body orbits for any energy,
@@ -33,6 +33,8 @@ Modules (imported on first access):
 * :mod:`torchsky.experimental.scene_fit`: one sky of points and Gaussians fitted to
   many exposures, each with its own projection, PSF and noise, with catalogue-free
   births and removals by likelihood ratio.
+* :mod:`torchsky.experimental.telescopes`: the public exposures of JWST, Hubble, Euclid
+  and WISE, opened by one function with the public tables of their blur.
 * :mod:`torchsky.experimental.trailed`: trailed point-source rendering and native-pixel
   matched photometry through tabulated, spatially varying PSFs with exact flux and
   gradients.
@@ -53,6 +55,7 @@ _MODULES = (
     "record",
     "render",
     "scene_fit",
+    "telescopes",
     "trailed",
 )
 
@@ -82,5 +85,6 @@ if TYPE_CHECKING:
         record as record,
         render as render,
         scene_fit as scene_fit,
+        telescopes as telescopes,
         trailed as trailed,
     )

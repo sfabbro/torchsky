@@ -4,11 +4,11 @@ Science question: what does the sky look like behind a few exposures, in every f
 at once, and how wrong can each cell be? Three dithered exposures in each of F277W,
 F356W and F444W of the galaxy cluster SMACS J0723.3-7327 (Early Release Observations,
 programme 2736, NRCBLONG detector, 837 s each) are cut down to 256 x 256 px around the
-same place. ``gather`` sums them into one record, ``infer`` with the prior ``Learned``
-turns the record into a sky with an error in every cell, and ``calibrate`` finds what is
-left of the pointing, the background and the cosmic rays of each exposure. The second
-sky is made about the first one, because the brightest galaxies here have a
-signal-to-noise ratio far above fifty.
+same place. ``open_exposures`` opens them, ``gather`` sums them into one record, ``infer``
+with the prior ``Learned`` turns the record into a sky with an error in every cell, and
+``calibrate`` finds what is left of the pointing, the background and the cosmic rays of
+each exposure. The second sky is made about the first one, because the brightest galaxies
+here have a signal-to-noise ratio far above fifty.
 
 The fourth exposure of each filter tells how good the sky is, because no step has read
 it. ``predict`` says what it should show. The mean square of what is left, over the
@@ -17,8 +17,8 @@ images from the same record that know nothing of skies but that they are never n
 The learned sky must leave less than the best of them in every filter.
 
 The cutouts come from MAST by HTTP range reads (``examples/_mast_cutout.py``): about
-90 MB are transferred once and 9.5 MB are cached. The blur of each filter is a public
-table of STScI, 1 MB each. Runtime about 25 s on CPU once they are cached.
+125 MB are transferred once and 19 MB are cached. The blur of each filter is a public
+table of STScI, 1 MB each. Runtime about 30 s on CPU once they are cached.
 
 Data: JWST ERO programme 2736 (Pontoppidan et al. 2022, ApJL 936, L14), NIRCam
 products from MAST (STScI), public; acknowledge MAST and STScI. Blur tables: public
@@ -30,6 +30,7 @@ STDPSF library of STScI (J. Anderson).
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from pathlib import Path
 import tempfile
 
@@ -39,50 +40,27 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import torch
 
-from _mast_cutout import SMACS_CENTRE, fetch_cutout
-from _sample_data import fetch_sample, skip_if_unavailable
+from _mast_cutout import SMACS_CENTRE, fetch_blurs, fetch_cutout
+from _sample_data import skip_if_unavailable
 
-import torchfits
 from torchsky.experimental.learned import Learned
 from torchsky.experimental.record import (
     Exposure,
     Positive,
-    Response,
     Sky,
     calibrate,
     gather,
     infer,
     predict,
 )
-from torchsky.experimental.render import PSFModes
+from torchsky.experimental.telescopes import open_exposures
 from torchsky.map import Target
 
 FILTERS = ("F277W", "F356W", "F444W")
-GIVEN, KEPT = (1, 2, 3), 4  # exposures of each filter
+GIVEN, KEPT = (1, 2, 3), (4,)  # exposures of each filter
 CELL, SIZE = 0.03, 540  # arcsec; cells along a side
-MIDDLE = 12  # of the 5 x 5 blur tables, the one for the middle of the detector
 STEPS = (40, 160, 640)  # of three fits that know only that the sky is not negative
 RAY = 8.0  # noises: what is further from every sky is a cosmic ray
-
-
-def open_exposure(band: str, k: int, blur: Response) -> Exposure:
-    """One cutout: its values without the background, and the noise of a blank pixel."""
-    path = str(fetch_cutout(f"smacs0723_{band.lower()}_cal_{k}"))
-    data, error, read = (
-        torchfits.read(path, name).float() for name in ("SCI", "ERR", "VAR_RNOISE")
-    )
-    good = torch.isfinite(data) & torch.isfinite(error) & (read > 0)
-    level = data[good].quantile(0.2)
-    light = (error.square() - read)[good].median() / data[good].median()
-    return Exposure(
-        torch.where(good, data - level, 0.0),
-        read + light * level,
-        dict(torchfits.read_header(path, "SCI")),
-        blur,
-        band,
-        good,
-        photon=light,
-    )
 
 
 def leftover(skies: dict[str, Sky], exposure: Exposure) -> dict[str, float]:
@@ -93,7 +71,7 @@ def leftover(skies: dict[str, Sky], exposure: Exposure) -> dict[str, float]:
     shown = bright / (exposure.variance + exposure.photon * bright.clamp(min=0)).sqrt()
     squares = []
     for sky in skies.values():
-        [e], _ = calibrate([exposure], sky, gain_error=0.01)
+        [e], _ = calibrate([exposure], sky, gain_error=0.01, reference=True)
         model = predict(sky, e)
         squares.append(
             (e.data - model).square() / (e.variance + e.photon * model.clamp(min=0))
@@ -104,7 +82,9 @@ def leftover(skies: dict[str, Sky], exposure: Exposure) -> dict[str, float]:
     return dict(zip(skies, all_[:, some].mean(1).tolist(), strict=True))
 
 
-def colours(maps: list[torch.Tensor], scale: list[torch.Tensor]) -> torch.Tensor:
+def colours(
+    maps: Sequence[torch.Tensor], scale: Sequence[torch.Tensor]
+) -> torch.Tensor:
     """Three filters as blue, green and red: one stretch for the total light, colours kept."""
     white = torch.stack([m.quantile(0.995) for m in scale])[:, None, None]
     x = (torch.stack(maps).nan_to_num() / white).clamp(min=0)
@@ -119,19 +99,17 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()
 
-    given, kept = [], []
     with skip_if_unavailable():
-        for band in FILTERS:
-            table = torchfits.read(str(fetch_sample(f"jwst_blur_nrcbl_{band.lower()}")))
-            blur = Response(
-                PSFModes(
-                    table[MIDDLE : MIDDLE + 1].float(),
-                    oversample=4,
-                    pixel_integrated=True,
-                )
-            )
-            given += [open_exposure(band, k, blur) for k in GIVEN]
-            kept.append(open_exposure(band, KEPT, blur))
+        files = [
+            [
+                fetch_cutout(f"smacs0723_{b.lower()}_cal_{k}")
+                for k in some
+                for b in FILTERS
+            ]
+            for some in (GIVEN, KEPT)
+        ]
+        blurs = fetch_blurs(files[0])
+    given, kept = (open_exposures(f, blurs, device=args.device) for f in files)
 
     target = Target(
         {
@@ -166,9 +144,9 @@ def main() -> None:
 
     out = args.out or Path(tempfile.mkdtemp(prefix="torchsky-jwst-learned-"))
     out.mkdir(parents=True, exist_ok=True)
-    one = gather([given[i * len(GIVEN)] for i in range(len(FILTERS))], target)
-    first = [one.coadd(b, 0.06)[0] for b in FILTERS]
-    final, error = (list(m) for m in zip(*(sky.image(b) for b in FILTERS), strict=True))
+    one = gather(given[: len(FILTERS)], target)
+    first = [one.coadd(b, 0.06)[0].cpu() for b in FILTERS]
+    final, error = zip(*((m.cpu() for m in sky.image(b)) for b in FILTERS), strict=True)
     fig, axes = plt.subplots(1, 3, figsize=(12, 4.3), constrained_layout=True)
     titles = (
         "One exposure per filter",

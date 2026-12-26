@@ -4,7 +4,7 @@
 
 ## Rules that hold everywhere
 
-- torchsky reads no files. Read FITS with torchfits: `data, header = torchfits.read(path, return_header=True)`; tables with `torchfits.table.scan(path, columns=[...])`. A header is a plain dict. Never import `astropy.io.fits`.
+- torchsky takes tensors, not files. Read FITS with torchfits: `data, header = torchfits.read(path, return_header=True)`; tables with `torchfits.table.scan(path, columns=[...])`. A header is a plain dict. Never import `astropy.io.fits`. `ts.experimental.telescopes.open_exposures` does this for whole exposures of JWST NIRCam, Hubble ACS and WFC3, Euclid and WISE.
 - Units are in the argument names: `_deg`, `_arcsec`, `_pix`, `wavelength_angstrom`. An argument without a unit keeps the convention of the library it mirrors (HEALPix follows healpy: radians unless `lonlat=True`).
 - Tensors in, tensors out; results follow the input's device; sky positions are float64.
 - Pixel coordinates are zero-based pixel centres `(x, y)`, images are `[height, width]`; `origin=1` gives FITS 1-based pixels.

@@ -136,6 +136,10 @@ REAL_SCENARIOS: list[tuple[str, str, list[tuple[str, str]]]] = [
                 "jwst_learned_sky",
                 "SMACS 0723 in three filters: one sky from nine exposures, with its error",
             ),
+            (
+                "jwst_supernova",
+                "A supernova in GOODS-South: what three later dates have beyond the first",
+            ),
         ],
     ),
     (

@@ -1,5 +1,5 @@
-9 exposures on 540 x 540 cells of 0.03 arcsec: moved by 0.2 to 9.9 mas, 128 values left out
+9 exposures on 540 x 540 cells of 0.03 arcsec: moved by 0.3 to 9.9 mas, 124 values left out
 mean square of what is left in the exposure kept aside, over the noise:
-  F277W: learned sky 1.41, never negative, 640 steps 2.08
-  F356W: learned sky 1.36, never negative, 640 steps 1.84
-  F444W: learned sky 1.16, never negative, 640 steps 1.44
+  F277W: learned sky 1.40, never negative, 640 steps 2.03
+  F356W: learned sky 1.37, never negative, 640 steps 1.89
+  F444W: learned sky 1.16, never negative, 640 steps 1.48

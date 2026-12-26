@@ -46,13 +46,11 @@ from torch import Tensor
 
 from ..device import _to
 from ..map.operators.nested_kernel import _fast_len
-from .record import Response
+from .record import _NODES, Response, _spline_response, _splines
 from .render import PSFModes
 
 __all__ = ["MeasuredPSF", "StarField", "Stars", "measure_psf"]
 
-# Nodes per axis of the splines, those with which a record reads the tables.
-_NODES = 6
 # Cells across the full width at half maximum of the blur, at least; and per pixel, at least.
 _ACROSS, _FINEST = 3.5, 2
 # Correlation length of the prior over the width of the blur. A telescope passes nothing
@@ -220,25 +218,10 @@ class MeasuredPSF:
 
 
 # ------------------------------------------------------------------ splines
-def _spline(t: Tensor) -> tuple[Tensor, Tensor]:
-    """Weights ``(..., 6)`` of quintic B-splines at fraction ``t``, and their derivatives."""
-    w, before = [torch.ones_like(t)], []
-    for d in range(1, _NODES):
-        before = w
-        left = [torch.zeros_like(t), *w]
-        right = [*w, torch.zeros_like(t)]
-        w = [((t + d - j) * left[j] + (j + 1 - t) * right[j]) / d for j in range(d + 1)]
-    zero = torch.zeros_like(t)
-    slope = [a - b for a, b in zip([zero, *before], [*before, zero], strict=True)]
-    return torch.stack(w, -1), torch.stack(slope, -1)
-
-
 def _filter(size: int, device: torch.device) -> Tensor:
     """Response of the splines at the cells, for a square of ``size`` cells."""
-    c = torch.cos(
-        2 * math.pi * torch.fft.fftfreq(size, dtype=torch.float64, device=device)
-    )
-    one = (64 + 52 * c + 4 * c * c) / 120
+    turns = torch.fft.fftfreq(size, dtype=torch.float64, device=device)
+    one = _spline_response(turns)
     return one[:, None] * one
 
 
@@ -284,7 +267,7 @@ class _Grid:
         # a pixel is a whole number of cells, so all pixels lie at one fraction of a cell
         first = self.size // 2 - place * self.fine
         low = torch.floor(first)
-        weights, slopes = _spline(first - low)
+        weights, slopes = _splines(first - low, 1)
         nodes = torch.arange(1 - _NODES // 2, _NODES // 2 + 1, device=self.device)
         cells = low.long()[:, None, None] + self.fine * pixel.long()[:, None] + nodes
         inside = (pixel - place[:, None]).abs() <= self.radius + 1

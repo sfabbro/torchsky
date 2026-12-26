@@ -23,6 +23,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Guide: [Find Defects and Trails](../models/find-defects.md).
 - `QualityBit.CROSSTALK` (64), for pixels that show light of another amplifier. It is one of
   `DEFAULT_ZERO_WEIGHT_BITS`, so `build_weight_product` gives such pixels no weight.
+- `torchsky.experimental.telescopes` (experimental): `open_exposures` opens the calibrated
+  exposures of JWST NIRCam, Hubble ACS and WFC3, Euclid and WISE, all alike: light in MJy/sr,
+  noise, the pixels to use, pointing and blur. `blur_files` names the public blur tables that
+  they need. Guide: [Open Real Exposures](../models/records.md#open-real-exposures).
+- `Sky.sum` (experimental): the light in an aperture, or in any other weighted sum over a
+  sky, with an error that counts what neighbouring cells share. `Sky.draw` gives another sky
+  that is as likely. Guide:
+  [Measure an Aperture or a Shape](../models/learned-prior.md#measure-an-aperture-or-a-shape).
+- `Response(error=...)` (experimental): the share of a source's light that a blur gets wrong.
+  Fluxes, changes, detections, `calibrate` and `whiten` count it, so their errors hold for
+  bright sources too. `open_exposures` states what real exposures show. Guide:
+  [State the Error of a Blur](../models/records.md#state-the-error-of-a-blur).
+- `Record.motion` (experimental): how far a source lies from where a sky has it on one date,
+  and how much brighter it is, with the errors of both. Guide:
+  [Measure How Stars Move](../models/records.md#measure-how-stars-move).
+- `calibrate` (experimental): `pointing_error` says how well the pointing is known, of any
+  kind and not only of a FITS header. `motion_error` lets single stars move by themselves.
+  Values in `Exposure.doubt`, which an archive only suspects, come back where the sky or the
+  other exposures explain them.
+- Example `jwst_supernova.py`: a supernova in GOODS-South, found and measured in twelve
+  public JWST exposures of four dates.
+
+### Changed
+
+- `calibrate` (experimental) gives an exposure the pointing and gain that most patches of its
+  sky agree on, so a star that moved or changed does not set them, however bright it is. It
+  ends where the values cost least, and keeps the mean gain of the exposures of a band at
+  one. `reference=True` fits their gain to a sky that was made without them, as before.
+- `calibrate` with `reject` (experimental) asks the other exposures of the call whether a
+  value is wrong, not the sky alone, and judges the means over small squares too. It finds
+  cosmic rays that the sky has followed and the trails of satellites, and keeps a supernova
+  that the sky does not know. Use one call for each date.
+- `gather` (experimental) sums an exposure in the modes of its own blur: 36 exposures of JWST
+  at seven roll angles take 1.8 seconds instead of 19.5. `infer`, `Record.change` and
+  `Record.detect` are two to six times faster with that many kernels.
+- `Learned` (experimental) has new weights for the networks that state its errors. On 45
+  public fields that no training has read, the stated variance is within a factor of two in
+  71% of all cases (68% before), and for Euclid in 73% (56% before).
+- `Learned` and `Around` (experimental) solve until nothing is left that would move a point
+  source by more than 3% of its error. Most skies take 20 to 140 steps instead of 160, and a
+  gradient through one takes a third of the memory.
+
+### Removed
+
+- `calibrate` (experimental) has no `reach_arcsec`: it searches within three of the
+  `pointing_error`. The distance at which values count less, `clip` of `calibrate` and
+  `whiten`, is always four standard deviations, and the `wide` of `whiten` always 33 pixels.
+
+### Fixed
+
+- `Record.change` (experimental) solves for what the sky misses in both records. An error
+  of this sky passed for a change beside every source above about 1,000 times the noise.
+- `Record.detect` (experimental) counted a source twice when it lay in the middle between
+  two cells of equal value.
+- `whiten` (experimental) allows for the noise that a sky follows in its own exposures. The
+  variances it stated were 8 to 28% too small for two or three of them.
 
 ### Security
 

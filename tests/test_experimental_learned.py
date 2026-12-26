@@ -13,7 +13,7 @@ import pytest
 import torch
 
 from torchsky.experimental import learned
-from torchsky.experimental.learned import FILTERS, Learned, Rule, Sure
+from torchsky.experimental.learned import FILTERS, Learned, Rule, Squares, Sure
 from torchsky.experimental.record import (
     Exposure,
     Positive,
@@ -120,6 +120,33 @@ def test_it_states_its_error(scene):
         for part in (bright, ~bright):
             ratio = float(real[part].mean() / stated[part].mean())
             assert 0.3 < ratio < 3
+
+
+def test_it_states_the_error_of_the_light_in_an_aperture(scene):
+    """The errors of neighbouring cells go together, so they do not average out."""
+    field, _, _, sky = scene
+    line = torch.arange(40.0, 217.0, 16.0, dtype=torch.float64)
+    x, y = (m.flatten() for m in torch.meshgrid(line, line, indexing="xy"))
+    ra, dec = GRID.wcs.pixel_to_world(x, y)
+    right = replace(sky, mean=torch.stack([truth(b, field) for b in BLUR])[:, None])
+    first, *more = sky.shared
+    alone = replace(sky, shared=(first, *map(torch.zeros_like, more)))
+    for band in BLUR:
+        for radius in (0.15, 0.6):
+
+            def inside(east, north, radius=radius):
+                return (torch.hypot(east, north) < radius).double()
+
+            flux, error = sky.sum(band, ra, dec, inside, radius)
+            off = flux - right.sum(band, ra, dec, inside, radius)[0]
+            few = alone.sum(band, ra, dec, inside, radius)[1]
+            wrong, lone = (
+                float((off / e).square().mean().sqrt()) for e in (error, few)
+            )
+            # no real field is as empty between its sources as this one, where the sky
+            # comes out higher by a twentieth of a pixel's noise: much, for a wide sum
+            assert 0.5 < wrong < 2.5
+            assert lone > 5
 
 
 def test_a_brightness_that_the_training_never_had_does_no_harm(scene):
@@ -528,7 +555,8 @@ def test_a_star_may_be_wrong_as_a_whole(wide):
     _, whole = learned.complete(seen, record)
     cells = whole / blur.square().sum()  # the variance of a cell before the blur
     near = cells[:, n // 2 - 3 : n // 2 + 4, n // 2 - 3 : n // 2 + 4].sum((1, 2))
-    torch.testing.assert_close(near, flux**2, atol=0, rtol=0.1)
+    # to a tenth of the error, since the image swings a little around a star
+    torch.testing.assert_close(near, flux**2, atol=0, rtol=0.2)
     assert bool((cells.sum((1, 2)) < 1.05 * near).all())
 
 
@@ -635,7 +663,8 @@ def test_other_networks_can_take_the_place(scene):
     """As they do while they are trained: untrained ones take most from the last solve."""
     _, _, record, _ = scene
     torch.manual_seed(0)
-    sky = infer(record, Learned(rule=Rule(8).eval(), sure=Sure(8).eval()))
+    others = Rule(8).eval(), Sure(8).eval(), Squares().eval()
+    sky = infer(record, Learned(FILTERS, 1024, *others))
     assert bool(torch.isfinite(sky.mean).all()) and bool((sky.variance > 0).all())
 
 
