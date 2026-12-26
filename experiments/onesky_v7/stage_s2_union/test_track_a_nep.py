@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 _HERE = Path(__file__).resolve().parent
 for _d in ("", "../protocol_v2", "../test1_f6", "../test2_solver", "../test3_spectra"):
@@ -253,3 +254,70 @@ def test_select_units_fit_end_to_end(tmp_path, monkeypatch):
         c = cp["by_prior"][kind]
         assert c["all"]["n"] > 50 and abs(c["all"]["median_ratio"] - 1.0) < 0.1
         assert "galaxy" in c["template_delta"] and (out / f"prior_{kind}.npz").exists()
+    # another scene of the same sources (here: only the bands up to 1.6 um, like the NEP scene past Euclid H):
+    # cells of the calibration frames redone with a template prior on it, into their own folder, and every
+    # prior compared on one common selection; a scene of other sources is refused
+    keep = scene.lam_um <= 1.6
+    short = Scene(**{**scene.__dict__, "flux_ujy": scene.flux_ujy[:, keep], "sigma_ujy": scene.sigma_ujy[:, keep],
+                     "bands": [b for b, k in zip(scene.bands, keep) if k], "lam_um": scene.lam_um[keep],
+                     "band_source": [b for b, k in zip(scene.band_source, keep) if k]})  # fmt: skip
+    short_path = tmp_path / "scene_short.npz"
+    short.save(str(short_path))
+    other = Scene(**{**scene.__dict__, "ra": scene.ra[::-1].copy()})
+    other_path = tmp_path / "scene_other.npz"
+    other.save(str(other_path))
+    sbase = ["--scene", str(short_path), "--out", str(out), "--device", "cpu", "--prior-tag", "short",
+             "--same-sources-as", str(scene_path)]  # fmt: skip
+    with pytest.raises(SystemExit, match="same order"):
+        T.main(
+            [
+                "units",
+                "--scene",
+                str(other_path),
+                "--out",
+                str(out),
+                "--same-sources-as",
+                str(scene_path),
+            ]
+        )
+    T.main(
+        [
+            "units",
+            *sbase,
+            "--prior",
+            "learned",
+            "--units-dir",
+            "units_short",
+            "--units-cal-frames",
+            "6",
+        ]
+    )
+    redone = sorted((out / "units_short").glob("*.npz"))
+    train = sorted(T.frame_stem(n) for n, h in zip(names, held) if not h)
+    assert len(redone) == 6 and {f.stem for f in redone} <= set(train)
+    assert json.loads((out / "units_short_worker0of1.json").read_text())["done"] == 6
+    assert (out / "prior_learned_short.npz").exists() and not (
+        out / "units_worker0of6.json"
+    ).exists()
+    T.main(["calibrate", *sbase, "--units-dir", "units_short", "--cal-frames", "6", "--cal-snr", "20",
+            "--cal-name", "cal_short.json", "--priors", "interp", "frozen", "learned", "--cal-common"])  # fmt: skip
+    cs = json.loads((out / "cal_short.json").read_text())
+    assert cs["units_dir"] == "units_short" and cs["selection"].startswith("common")
+    ns = {k: v["all"]["n"] for k, v in cs["by_prior"].items()}
+    assert (
+        ns["interp"] > 20 and abs(ns["learned"] - ns["interp"]) <= 0.05 * ns["interp"]
+    )
+    assert set(cs["at_band"]) <= {b for b, k in zip(scene.bands, keep) if k}
+    # past the last band both are extrapolations: the interpolation is flat, and a latent that is faint at the
+    # seen bands is set at its bound by the template fit, so even the templates that made these sources miss
+    # 3-5 um here (template_prior's docstring); inside the bands they agree with SPHEREx
+    for k in ("interp", "frozen"):
+        inner = [
+            v
+            for b, v in cs["by_prior"][k]["by_lam_um"].items()
+            if float(b.split("-")[1]) < 1.7 and v["n"]
+        ]
+        assert inner and all(abs(v["median_ratio"] - 1) < 0.15 for v in inner)
+    assert (
+        cs["scene_colours"]["ref"] == "b1.6"
+    )  # no band near 2.15 um: colours against H instead

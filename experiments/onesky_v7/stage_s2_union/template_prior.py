@@ -15,6 +15,12 @@ per class (stars, galaxies), from leave-one-band-out cross-validation on the pho
 as `spherex_sources.interpolation_error_fraction`). The same delta, in quadrature with the band errors,
 weights the fits, so no band of a high-S/N source is trusted past the model's own accuracy.
 
+Past a source's reddest seen band the prediction is an extrapolation and its variance is too small: a latent
+that is faint at the seen bands is barely constrained there, NNLS puts it at its bound, and the covariance on
+the fit's support leaves it out; delta, from bands inside the photometry, does not see it either. From bands
+up to 1.6 um, the very templates that made synthetic sources miss their 3-5 um flux by factors of 1.6-3.7
+(test_track_a_nep). Where it matters, give the scene measured bands there (CatWISE W1/W2 at 3.4 and 4.6 um).
+
 The broadband passbands are Gaussians of the fractional FWHM in `BAND_FWHM_FRAC`, an approximation whose
 error delta absorbs. Any spectral model with `normalized_observed_spectra` serves: the frozen hand templates,
 or a run's learned densities through `density_model`. A fitted prior saves to and loads from one .npz, which
