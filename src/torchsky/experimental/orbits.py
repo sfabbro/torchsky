@@ -44,9 +44,12 @@ __all__ = [
     "GM_SUN",
     "OBSERVATORIES",
     "OrbitPrediction",
+    "SkyTrack",
     "bk_to_cartesian",
     "cartesian_to_bk",
     "observer_pv_icrs",
+    "predict_astrometric",
+    "predict_kinematic",
     "predict_sky",
     "propagate_two_body",
     "tangent_basis",
@@ -78,6 +81,20 @@ OBSERVATORIES: dict[str, Site] = {
     "blanco": _site(-70.806525, -30.169661, 2207.0),
     "palomar": _site(-116.86481, 33.35631, 1712.0),
 }
+
+
+@dataclass(frozen=True)
+class SkyTrack:
+    """Apparent sky coordinates and angular rates along any trajectory family.
+
+    Shares the ``ra_deg``, ``dec_deg``, ``rate_east_arcsec_hr``, and
+    ``rate_north_arcsec_hr`` attributes with :class:`OrbitPrediction`.
+    """
+
+    ra_deg: Tensor
+    dec_deg: Tensor
+    rate_east_arcsec_hr: Tensor | None = None
+    rate_north_arcsec_hr: Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -372,8 +389,10 @@ def observer_pv_icrs(
 
 def tangent_basis(ra0_deg: Tensor | float, dec0_deg: Tensor | float) -> Tensor:
     """Orthonormal ICRS tangent-plane basis ``(..., 3, 3)`` with rows ``[east, north, radial]``."""
-    ra0 = torch.as_tensor(ra0_deg, dtype=torch.float64) * (math.pi / 180.0)
-    dec0 = torch.as_tensor(dec0_deg, dtype=torch.float64) * (math.pi / 180.0)
+    ra0_in = torch.as_tensor(ra0_deg)
+    dev = ra0_in.device
+    ra0 = _to(ra0_in, dev, torch.float64) * (math.pi / 180.0)
+    dec0 = _as_tensor(dec0_deg, torch.float64, dev) * (math.pi / 180.0)
     ra0, dec0 = torch.broadcast_tensors(ra0, dec0)
     ca, sa = torch.cos(ra0), torch.sin(ra0)
     cd, sd = torch.cos(dec0), torch.sin(dec0)
@@ -381,6 +400,39 @@ def tangent_basis(ra0_deg: Tensor | float, dec0_deg: Tensor | float) -> Tensor:
     ex = torch.stack((-sa, ca, torch.zeros_like(ca)), dim=-1)
     ey = torch.linalg.cross(ez, ex, dim=-1)
     return torch.stack((ex, ey, ez), dim=-2)
+
+
+def _resolve_device_and_dtype(
+    *vals: Tensor | float | None,
+) -> tuple[torch.device, torch.dtype]:
+    tensors = [v for v in vals if isinstance(v, Tensor)]
+    dev = tensors[0].device if tensors else torch.device("cpu")
+    floats = [t.dtype for t in tensors if t.is_floating_point()]
+    if not floats:
+        return dev, torch.float64
+    out = floats[0]
+    for dt in floats[1:]:
+        out = torch.promote_types(out, dt)
+    return dev, out
+
+
+def _unit_to_sky_and_rates(
+    u: Tensor, du: Tensor | None, rate_conv: float
+) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None]:
+    """Convert unit direction ``u`` and optional derivative ``du`` into RA/Dec (deg) and east/north rates."""
+    ra_rad = torch.atan2(u[..., 1], u[..., 0])
+    ra_deg = torch.remainder(ra_rad * (180.0 / math.pi), 360.0)
+    dec_deg = torch.asin(u[..., 2].clamp(-1.0, 1.0)) * (180.0 / math.pi)
+    if du is None:
+        return ra_deg, dec_deg, None, None
+    rho_xy = torch.hypot(u[..., 0], u[..., 1]).clamp(min=1e-15)
+    east = torch.stack(
+        (-u[..., 1] / rho_xy, u[..., 0] / rho_xy, torch.zeros_like(rho_xy)), dim=-1
+    )
+    north = torch.linalg.cross(u, east, dim=-1)
+    rate_e = (du * east).sum(dim=-1) * rate_conv
+    rate_n = (du * north).sum(dim=-1) * rate_conv
+    return ra_deg, dec_deg, rate_e, rate_n
 
 
 def bk_to_cartesian(
@@ -524,4 +576,252 @@ def predict_sky(
         light_time_days=lt,
         rate_east_arcsec_hr=rate_e,
         rate_north_arcsec_hr=rate_n,
+    )
+
+
+def predict_astrometric(
+    ra0_deg: Tensor | float,
+    dec0_deg: Tensor | float,
+    pm_ra_cosdec_arcsec_yr: Tensor | float,
+    pm_dec_arcsec_yr: Tensor | float,
+    parallax_arcsec: Tensor | float,
+    t0_mjd_tdb: Tensor | float,
+    t_mjd_tdb: Tensor | float,
+    obs_pos_au: Tensor | None = None,
+    obs_vel_au_per_day: Tensor | None = None,
+) -> SkyTrack:
+    """Predict 5-parameter astrometric motion (zero-gravity proper motion + annual parallax).
+
+    Covers Galactic moving objects (brown dwarfs, white dwarfs, free-floating planets,
+    high-proper-motion stars) as well as ultra-distant solar-system objects (``d >> 300 au``)
+    smoothly down to ``parallax_arcsec = 0``.
+
+    Model in barycentric ICRS:
+        ``rho(t) = u0 + (pm_ra* e0 + pm_dec n0) * (t - t0) / 365.25 - parallax * obs_pos(t)``,
+        ``u(t) = rho(t) / |rho(t)|``.
+
+    Args:
+        ra0_deg: ``(...)`` reference barycentric ICRS right ascension at ``t0_mjd_tdb`` (deg).
+        dec0_deg: ``(...)`` reference barycentric ICRS declination at ``t0_mjd_tdb`` (deg).
+        pm_ra_cosdec_arcsec_yr: ``(...)`` proper motion east ``d(ra)/dt * cos(dec0)`` (arcsec/yr).
+        pm_dec_arcsec_yr: ``(...)`` proper motion north ``d(dec)/dt`` (arcsec/yr).
+        parallax_arcsec: ``(...)`` annual parallax in arcsec (``>= 0``; ``0`` for infinite distance).
+        t0_mjd_tdb: ``(...)`` reference epoch (MJD TDB/TT).
+        t_mjd_tdb: ``(...)`` target observation epoch(s) (MJD TDB/TT).
+        obs_pos_au: optional ``(..., 3)`` barycentric observer ICRS position in au. If ``None``,
+            parallax offset is omitted (barycentric sky position).
+        obs_vel_au_per_day: optional ``(..., 3)`` barycentric observer velocity in au/day.
+            When ``obs_pos_au`` is provided, angular sky rates are returned iff
+            ``obs_vel_au_per_day`` is also provided.
+
+    Returns:
+        :class:`SkyTrack` with full autograd support.
+    """
+    dev, out_dtype = _resolve_device_and_dtype(
+        ra0_deg,
+        dec0_deg,
+        pm_ra_cosdec_arcsec_yr,
+        pm_dec_arcsec_yr,
+        parallax_arcsec,
+        t0_mjd_tdb,
+        t_mjd_tdb,
+        obs_pos_au,
+        obs_vel_au_per_day,
+    )
+    work_dtype = (
+        torch.float64 if out_dtype in (torch.float32, torch.float64) else out_dtype
+    )
+
+    ra0_w = _as_tensor(ra0_deg, work_dtype, dev)
+    dec0_w = _as_tensor(dec0_deg, work_dtype, dev)
+    pm_ra_w = _as_tensor(pm_ra_cosdec_arcsec_yr, work_dtype, dev)
+    pm_dec_w = _as_tensor(pm_dec_arcsec_yr, work_dtype, dev)
+    plx_w = _as_tensor(parallax_arcsec, work_dtype, dev)
+    t0_w = _as_tensor(t0_mjd_tdb, work_dtype, dev)
+    t_w = _as_tensor(t_mjd_tdb, work_dtype, dev)
+
+    shapes = [
+        ra0_w.shape,
+        dec0_w.shape,
+        pm_ra_w.shape,
+        pm_dec_w.shape,
+        plx_w.shape,
+        t0_w.shape,
+        t_w.shape,
+    ]
+    obs_p_w: Tensor | None = None
+    obs_v_w: Tensor | None = None
+    if obs_pos_au is not None:
+        obs_p_w = _as_tensor(obs_pos_au, work_dtype, dev)
+        shapes.append(obs_p_w.shape[:-1])
+    if obs_vel_au_per_day is not None:
+        obs_v_w = _as_tensor(obs_vel_au_per_day, work_dtype, dev)
+        shapes.append(obs_v_w.shape[:-1])
+    b_shape = torch.broadcast_shapes(*shapes)
+
+    ra0_b = ra0_w.expand(b_shape)
+    dec0_b = dec0_w.expand(b_shape)
+    pm_ra_b = pm_ra_w.expand(b_shape)
+    pm_dec_b = pm_dec_w.expand(b_shape)
+    plx_b = plx_w.expand(b_shape)
+    dt_days = (t_w - t0_w).expand(b_shape)
+
+    basis = _to(tangent_basis(ra0_b, dec0_b), dev, work_dtype)
+    e0, n0, u0 = basis[..., 0, :], basis[..., 1, :], basis[..., 2, :]
+
+    mu_day = (pm_ra_b[..., None] * e0 + pm_dec_b[..., None] * n0) / (
+        ARCSEC_PER_RAD * _DJY
+    )
+    p_rad = plx_b / ARCSEC_PER_RAD
+
+    rho = u0 + mu_day * dt_days[..., None]
+    if obs_p_w is not None:
+        rho = rho - p_rad[..., None] * obs_p_w.expand((*b_shape, 3))
+
+    rho_n = torch.linalg.vector_norm(rho, dim=-1).clamp(min=1e-15)
+    u = rho / rho_n[..., None]
+
+    du: Tensor | None = None
+    if obs_p_w is None:
+        drho = mu_day
+        du = (drho - (drho * u).sum(dim=-1, keepdim=True) * u) / rho_n[..., None]
+    elif obs_v_w is not None:
+        drho = mu_day - p_rad[..., None] * obs_v_w.expand((*b_shape, 3))
+        du = (drho - (drho * u).sum(dim=-1, keepdim=True) * u) / rho_n[..., None]
+
+    ra_deg, dec_deg, rate_e, rate_n = _unit_to_sky_and_rates(
+        u, du, ARCSEC_PER_RAD / 24.0
+    )
+    return SkyTrack(
+        ra_deg=ra_deg.to(out_dtype),
+        dec_deg=dec_deg.to(out_dtype),
+        rate_east_arcsec_hr=None if rate_e is None else rate_e.to(out_dtype),
+        rate_north_arcsec_hr=None if rate_n is None else rate_n.to(out_dtype),
+    )
+
+
+def predict_kinematic(
+    ra0_deg: Tensor | float,
+    dec0_deg: Tensor | float,
+    rate_east_arcsec_hr: Tensor | float,
+    rate_north_arcsec_hr: Tensor | float,
+    dt_hours: Tensor | float,
+    *,
+    accel_east_arcsec_hr2: Tensor | float = 0.0,
+    accel_north_arcsec_hr2: Tensor | float = 0.0,
+    jerk_east_arcsec_hr3: Tensor | float = 0.0,
+    jerk_north_arcsec_hr3: Tensor | float = 0.0,
+) -> SkyTrack:
+    """Gravity-free spherical kinematics on the unit sphere ``S^2`` via exact exponential map.
+
+    Assumes zero orbital dynamics (only local smoothness in sky position up to jerk),
+    remaining exact and singularity-free across arbitrarily wide sky arcs and celestial poles.
+    Suitable for unpredicted kinematics, outgassing/non-gravitational ISOs, close NEOs,
+    satellites, or single-night shift-and-stack tracks.
+
+    Args:
+        ra0_deg: ``(...)`` anchor ICRS right ascension at ``dt_hours = 0`` (deg).
+        dec0_deg: ``(...)`` anchor ICRS declination at ``dt_hours = 0`` (deg).
+        rate_east_arcsec_hr: ``(...)`` east angular velocity at ``dt_hours = 0`` (arcsec/hr).
+        rate_north_arcsec_hr: ``(...)`` north angular velocity at ``dt_hours = 0`` (arcsec/hr).
+        dt_hours: ``(...)`` elapsed time ``t - t0`` in hours.
+        accel_east_arcsec_hr2: optional east angular acceleration (arcsec/hr^2).
+        accel_north_arcsec_hr2: optional north angular acceleration (arcsec/hr^2).
+        jerk_east_arcsec_hr3: optional east angular jerk (arcsec/hr^3).
+        jerk_north_arcsec_hr3: optional north angular jerk (arcsec/hr^3).
+
+    Returns:
+        :class:`SkyTrack` with exact sky coordinates and instantaneous angular rates.
+    """
+    dev, out_dtype = _resolve_device_and_dtype(
+        ra0_deg,
+        dec0_deg,
+        rate_east_arcsec_hr,
+        rate_north_arcsec_hr,
+        dt_hours,
+        accel_east_arcsec_hr2,
+        accel_north_arcsec_hr2,
+        jerk_east_arcsec_hr3,
+        jerk_north_arcsec_hr3,
+    )
+    work_dtype = (
+        torch.float64 if out_dtype in (torch.float32, torch.float64) else out_dtype
+    )
+
+    ra0_w = _as_tensor(ra0_deg, work_dtype, dev)
+    dec0_w = _as_tensor(dec0_deg, work_dtype, dev)
+    ve_w = _as_tensor(rate_east_arcsec_hr, work_dtype, dev)
+    vn_w = _as_tensor(rate_north_arcsec_hr, work_dtype, dev)
+    dt_w = _as_tensor(dt_hours, work_dtype, dev)
+    ae_w = _as_tensor(accel_east_arcsec_hr2, work_dtype, dev)
+    an_w = _as_tensor(accel_north_arcsec_hr2, work_dtype, dev)
+    je_w = _as_tensor(jerk_east_arcsec_hr3, work_dtype, dev)
+    jn_w = _as_tensor(jerk_north_arcsec_hr3, work_dtype, dev)
+
+    b_shape = torch.broadcast_shapes(
+        ra0_w.shape,
+        dec0_w.shape,
+        ve_w.shape,
+        vn_w.shape,
+        dt_w.shape,
+        ae_w.shape,
+        an_w.shape,
+        je_w.shape,
+        jn_w.shape,
+    )
+    ra0_b = ra0_w.expand(b_shape)
+    dec0_b = dec0_w.expand(b_shape)
+    ve_b, vn_b = ve_w.expand(b_shape), vn_w.expand(b_shape)
+    ae_b, an_b = ae_w.expand(b_shape), an_w.expand(b_shape)
+    je_b, jn_b = je_w.expand(b_shape), jn_w.expand(b_shape)
+    dt_b = dt_w.expand(b_shape)
+
+    inv_arcsec = 1.0 / ARCSEC_PER_RAD
+    dt2 = dt_b * dt_b
+    dt3 = dt2 * dt_b
+    xi = inv_arcsec * (ve_b * dt_b + 0.5 * ae_b * dt2 + (1.0 / 6.0) * je_b * dt3)
+    eta = inv_arcsec * (vn_b * dt_b + 0.5 * an_b * dt2 + (1.0 / 6.0) * jn_b * dt3)
+    dxi = inv_arcsec * (ve_b + ae_b * dt_b + 0.5 * je_b * dt2)
+    deta = inv_arcsec * (vn_b + an_b * dt_b + 0.5 * jn_b * dt2)
+
+    basis = _to(tangent_basis(ra0_b, dec0_b), dev, work_dtype)
+    e0, n0, u0 = basis[..., 0, :], basis[..., 1, :], basis[..., 2, :]
+
+    v_vec = xi[..., None] * e0 + eta[..., None] * n0
+    dv_vec = dxi[..., None] * e0 + deta[..., None] * n0
+
+    theta2 = xi * xi + eta * eta
+    small = theta2 < 1e-8
+    theta_safe = torch.sqrt(torch.where(small, torch.ones_like(theta2), theta2))
+    cos_t = torch.where(
+        small,
+        1.0 - 0.5 * theta2 + (1.0 / 24.0) * theta2 * theta2,
+        torch.cos(theta_safe),
+    )
+    sinc1 = torch.where(
+        small,
+        1.0 - theta2 / 6.0 + (theta2 * theta2) / 120.0,
+        torch.sin(theta_safe) / theta_safe,
+    )
+    dsinc1 = torch.where(
+        small,
+        -1.0 / 3.0 + theta2 / 30.0 - (theta2 * theta2) / 840.0,
+        (theta_safe * torch.cos(theta_safe) - torch.sin(theta_safe))
+        / (theta_safe * theta_safe * theta_safe),
+    )
+
+    u = cos_t[..., None] * u0 + sinc1[..., None] * v_vec
+    v_dot_dv = xi * dxi + eta * deta
+    du = (
+        (-sinc1 * v_dot_dv)[..., None] * u0
+        + (dsinc1 * v_dot_dv)[..., None] * v_vec
+        + sinc1[..., None] * dv_vec
+    )
+
+    ra_deg, dec_deg, rate_e, rate_n = _unit_to_sky_and_rates(u, du, ARCSEC_PER_RAD)
+    return SkyTrack(
+        ra_deg=ra_deg.to(out_dtype),
+        dec_deg=dec_deg.to(out_dtype),
+        rate_east_arcsec_hr=None if rate_e is None else rate_e.to(out_dtype),
+        rate_north_arcsec_hr=None if rate_n is None else rate_n.to(out_dtype),
     )

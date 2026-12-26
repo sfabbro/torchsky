@@ -15,6 +15,8 @@ from torchsky.experimental.orbits import (
     bk_to_cartesian,
     cartesian_to_bk,
     observer_pv_icrs,
+    predict_astrometric,
+    predict_kinematic,
     predict_sky,
     propagate_two_body,
 )
@@ -297,3 +299,155 @@ def test_predict_sky_relativistic_light_time_rate_and_edge_cases():
     assert r_out.shape == (2, 3)
     # Different mu must give distinct propagated trajectories
     assert float((r_out[0] - r_out[1]).norm().item()) > 1e-5
+
+
+def test_predict_astrometric_matches_annual_parallax_fd_and_gradcheck():
+    """Verify 5-parameter Galactic astrometry against apply_annual_parallax, FD rates, and gradcheck."""
+    from torchsky.wcs import apply_annual_parallax
+
+    mjds = torch.tensor([60000.0, 60091.3, 60182.6, 60365.25], dtype=torch.float64)
+    obs_p, obs_v, tt = observer_pv_icrs(mjds, site=None, center="barycenter")
+
+    # High-proper-motion nearby brown dwarf: mu = (-1.8, 2.4)"/yr, parallax = 0.35" (d ~ 2.86 pc)
+    ra0, dec0 = 215.4, -22.7
+    pm_ra, pm_dec, plx = -1.8, 2.4, 0.35
+    tr = predict_astrometric(ra0, dec0, pm_ra, pm_dec, plx, tt[0], tt, obs_p, obs_v)
+
+    # 1. At t == t0, must match torchsky.wcs.apply_annual_parallax identically!
+    epoch_jy = 2000.0 + (float(tt[0]) - 51544.5) / 365.25
+    ra_ref, dec_ref = apply_annual_parallax(
+        ra0, dec0, plx * 1000.0, epoch_jyear=epoch_jy
+    )
+    assert abs(float(tr.ra_deg[0]) - float(ra_ref)) < 1e-9
+    assert abs(float(tr.dec_deg[0]) - float(dec_ref)) < 1e-9
+
+    # 2. Instantaneous sky rates (proper motion + parallax reflex) match FD to < 1e-6"/hr
+    eps = 1e-4
+    obs_pm, _, tt_m = observer_pv_icrs(mjds[1:2] - eps, site=None, center="barycenter")
+    obs_pp, _, tt_p = observer_pv_icrs(mjds[1:2] + eps, site=None, center="barycenter")
+    tm = predict_astrometric(ra0, dec0, pm_ra, pm_dec, plx, tt[0], tt_m, obs_pm)
+    tp = predict_astrometric(ra0, dec0, pm_ra, pm_dec, plx, tt[0], tt_p, obs_pp)
+    dra_fd = (
+        ((tp.ra_deg - tm.ra_deg + 180.0) % 360.0 - 180.0)
+        * math.cos(math.radians(float(tr.dec_deg[1])))
+        * 3600.0
+        / (2.0 * eps * 24.0)
+    )
+    ddec_fd = (tp.dec_deg - tm.dec_deg) * 3600.0 / (2.0 * eps * 24.0)
+    assert tr.rate_east_arcsec_hr is not None and tr.rate_north_arcsec_hr is not None
+    assert abs(float(tr.rate_east_arcsec_hr[1] - dra_fd[0])) < 1e-6
+    assert abs(float(tr.rate_north_arcsec_hr[1] - ddec_fd[0])) < 1e-6
+
+    # 3. Zero-parallax limit works smoothly (e.g., distant halo star / extragalactic)
+    tr0 = predict_astrometric(ra0, dec0, 0.5, -0.3, 0.0, tt[0], tt)
+    assert tr0.rate_east_arcsec_hr is not None
+    assert abs(float(tr0.rate_east_arcsec_hr[0]) - 0.5 / (365.25 * 24.0)) < 1e-9
+
+    # 4. Autograd gradcheck w.r.t. all 5 astrometric parameters
+    p5 = torch.tensor(
+        [ra0, dec0, pm_ra, pm_dec, plx], dtype=torch.float64, requires_grad=True
+    )
+
+    def astrom_fn(v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        out = predict_astrometric(
+            v[0], v[1], v[2], v[3], v[4], tt[0], tt[2], obs_p[2], obs_v[2]
+        )
+        assert out.rate_east_arcsec_hr is not None
+        return out.ra_deg + out.dec_deg, out.rate_east_arcsec_hr
+
+    assert torch.autograd.gradcheck(astrom_fn, (p5,), eps=1e-6, atol=1e-5, rtol=1e-5)
+
+
+def test_predict_kinematic_spherical_exp_map_and_gradcheck():
+    """Verify gravity-free spherical exponential-map kinematics at small, wide-arc, and pole regimes."""
+    # Wide 60-degree arc with nonzero acceleration and jerk + tiny dt=0 singularity test
+    ra0 = torch.tensor(45.0, dtype=torch.float64)
+    dec0 = torch.tensor(88.5, dtype=torch.float64)  # right beside North Celestial Pole!
+    ve = torch.tensor(36000.0, dtype=torch.float64)  # 10 deg/hr!
+    vn = torch.tensor(18000.0, dtype=torch.float64)  # 5 deg/hr -> crosses near pole!
+    ae = torch.tensor(-1200.0, dtype=torch.float64)
+    an = torch.tensor(800.0, dtype=torch.float64)
+    je = torch.tensor(150.0, dtype=torch.float64)
+    jn = torch.tensor(-90.0, dtype=torch.float64)
+    dt = torch.tensor([0.0, 1e-5, 0.5, 4.5], dtype=torch.float64)
+
+    tr = predict_kinematic(
+        ra0,
+        dec0,
+        ve,
+        vn,
+        dt,
+        accel_east_arcsec_hr2=ae,
+        accel_north_arcsec_hr2=an,
+        jerk_east_arcsec_hr3=je,
+        jerk_north_arcsec_hr3=jn,
+    )
+    assert tr.rate_east_arcsec_hr is not None and tr.rate_north_arcsec_hr is not None
+    # At dt == 0, exact recovery of anchor position and rates
+    assert abs(float(tr.ra_deg[0]) - 45.0) < 1e-12
+    assert abs(float(tr.dec_deg[0]) - 88.5) < 1e-12
+    assert abs(float(tr.rate_east_arcsec_hr[0]) - 36000.0) < 1e-8
+    assert abs(float(tr.rate_north_arcsec_hr[0]) - 18000.0) < 1e-8
+
+    # Finite-difference check on instantaneous sky rates at wide arc (dt = 4.5 hr ~ 50 deg!)
+    eps = 1e-5
+    tm = predict_kinematic(
+        ra0,
+        dec0,
+        ve,
+        vn,
+        dt[3] - eps,
+        accel_east_arcsec_hr2=ae,
+        accel_north_arcsec_hr2=an,
+        jerk_east_arcsec_hr3=je,
+        jerk_north_arcsec_hr3=jn,
+    )
+    tp = predict_kinematic(
+        ra0,
+        dec0,
+        ve,
+        vn,
+        dt[3] + eps,
+        accel_east_arcsec_hr2=ae,
+        accel_north_arcsec_hr2=an,
+        jerk_east_arcsec_hr3=je,
+        jerk_north_arcsec_hr3=jn,
+    )
+    dra_fd = (
+        ((tp.ra_deg - tm.ra_deg + 180.0) % 360.0 - 180.0)
+        * math.cos(math.radians(float(tr.dec_deg[3])))
+        * 3600.0
+        / (2.0 * eps)
+    )
+    ddec_fd = (tp.dec_deg - tm.dec_deg) * 3600.0 / (2.0 * eps)
+    assert abs(float(tr.rate_east_arcsec_hr[3] - dra_fd)) < 1e-3
+    assert abs(float(tr.rate_north_arcsec_hr[3] - ddec_fd)) < 1e-3
+
+    # Autograd gradcheck across both dt=0 (small-angle Taylor branch) and wide arc
+    params = torch.tensor(
+        [120.0, -15.0, 2.5, -1.8, 0.3, -0.2, 0.05, -0.04],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    dt_g = torch.tensor([0.0, 2.0], dtype=torch.float64)
+
+    def kin_fn(p: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        out = predict_kinematic(
+            p[0],
+            p[1],
+            p[2],
+            p[3],
+            dt_g,
+            accel_east_arcsec_hr2=p[4],
+            accel_north_arcsec_hr2=p[5],
+            jerk_east_arcsec_hr3=p[6],
+            jerk_north_arcsec_hr3=p[7],
+        )
+        assert out.rate_east_arcsec_hr is not None
+        assert out.rate_north_arcsec_hr is not None
+        return (
+            out.ra_deg + out.dec_deg,
+            out.rate_east_arcsec_hr + out.rate_north_arcsec_hr,
+        )
+
+    assert torch.autograd.gradcheck(kin_fn, (params,), eps=1e-5, atol=1e-4, rtol=1e-4)
