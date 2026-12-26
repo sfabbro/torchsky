@@ -11,7 +11,6 @@ trail is one ridge as wide as a star, as bright at one end as at the other, and 
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator
 from dataclasses import replace
 
 import torch
@@ -20,7 +19,7 @@ from torch import Tensor
 
 from ..._robust import MAD_TO_SIGMA
 from ._detector import SAMPLED, bounded, narrower_than_stars
-from ._fit import NARROW, Line, fit_bright, fit_line
+from ._fit import NARROW, Line, Start, fit_bright, fit_lines
 from ._trails import (
     SHORTEST,
     VOTE,
@@ -96,19 +95,7 @@ def find_column_trails(
         The trails with their light, the brightest first.
     """
     lines = _search(residual, weight, stars, wells, columns=True)
-    return [
-        with_light(
-            residual,
-            weight,
-            replace(
-                line,
-                start=line.start[::-1],
-                end=line.end[::-1],
-                path=replace(line.path, steep=not line.path.steep),
-            ),
-        )
-        for line in lines
-    ]
+    return [with_light(residual, weight, line) for line in lines]
 
 
 def _search(
@@ -119,29 +106,34 @@ def _search(
     *,
     columns: bool,
 ) -> list[Line]:
-    """The trails along the rows, or along the columns of the image turned on its side."""
+    """The trails along the rows, or along the columns."""
     width = _WIDER * (stars or _STARS)
     box = max(round(width), 3) | 1
+    shape = (residual.shape[0], residual.shape[1])
+    length = shape[0] if columns else shape[1]
     level, most = _levels(residual, weight, box, columns), _CLIMB
     if columns:
         # What a column does all along does not count.
         level = level - level.nanmedian(1, keepdim=True).values
-        residual, weight = residual.T, weight.T
-        wells = None if wells is None else wells.T
-        most = max(most, int(_SHARE * residual.shape[1]))
-    shape = (residual.shape[0], residual.shape[1])
+        most = max(most, int(_SHARE * length))
+    ridges = _ridges(level, box, most)
+    starts = []
+    for middle, climb, _, _ in ridges:
+        before, after, last = middle - climb / 2, middle + climb / 2, length - 1.0
+        if columns:
+            starts.append(Start(0, (before, 0.0), (after, last), width))
+        else:
+            starts.append(Start(0, (0.0, before), (last, after), width))
+    lines = fit_lines(
+        residual[None],
+        weight[None],
+        starts,
+        reach=SCALES[0].reach,
+        segment=min(32, length // 12),
+        steps=(0.5, 0.25),
+    )
     found: list[Line] = []
-    for row, climb, ratio, steady in _ridges(level, box, most):
-        line = fit_line(
-            residual,
-            weight,
-            (0.0, row - climb / 2),
-            (shape[1] - 1.0, row + climb / 2),
-            fwhm=width,
-            reach=SCALES[0].reach,
-            segment=min(32, shape[1] // 12),
-            steps=(0.5, 0.25),
-        )
+    for (_, _, ratio, steady), line in zip(ridges, lines, strict=True):
         if line is not None:
             line = fit_bright(residual, weight, line) or line
         if line is None or not _is_trail(line, shape, wells):
@@ -180,35 +172,37 @@ def _levels(residual: Tensor, weight: Tensor, box: int, columns: bool) -> Tensor
     return level - around.T
 
 
-def _ridges(
-    level: Tensor, box: int, most: int
-) -> Iterator[tuple[int, int, float, float]]:
+def _ridges(level: Tensor, box: int, most: int) -> list[tuple[int, int, float, float]]:
     """The lines on which most parts stand out, the best first: the row at the middle of the
     detector, the climb, the ratio of signal to noise, and how even the light is."""
-    rows, device = level.shape[0], level.device
+    rows, part = level.shape[0], torch.arange(_PARTS)
     noise = MAD_TO_SIGMA * level.abs().nanmedian(0).values
     score = torch.nan_to_num(level / noise.clamp_min(1e-3))
-    part = (torch.arange(_PARTS, device=device) + 0.5) / _PARTS - 0.5
-    row = torch.arange(rows, device=device)
     most -= most % _STEP
-    climbs = torch.arange(-most, most + 1, _STEP, device=device)
-    ratios = []
-    for climb in climbs:
-        place = (row[:, None] + (climb * part).round().long()).clamp(0, rows - 1)
-        ratios.append(score.gather(0, place).median(1).values)
-    best, which = torch.stack(ratios).max(0)
-    best = best * (math.sqrt(_PARTS) / MEDIAN)
-    for _ in range(_FITTED):
-        middle = int(best.argmax())
-        ratio, climb = float(best[middle]), int(climbs[which[middle]])
-        if ratio < _LEAST:
-            return
-        best[max(middle - 3 * box, 0) : middle + 3 * box + 1] = 0
-        place = (middle + (climb * part).round().long()).clamp(0, rows - 1)
-        light = torch.nan_to_num(level[place, torch.arange(_PARTS, device=device)])
-        ranked = light.sort().values / light.median()
+    climbs = torch.arange(-most, most + 1, _STEP)
+    # By how many rows each part lies above the middle, for every climb.
+    above = (climbs[:, None] * ((part + 0.5) / _PARTS - 0.5)).round().long()
+    # The median part stands out if more than half of them do, which is quick to count.
+    room, scale = int(above.max()), math.sqrt(_PARTS) / MEDIAN
+    high = F.pad(score.T, (room, room), mode="replicate") >= _LEAST / scale
+    there = part.to(level.device), (above + room).to(level.device)
+    count = high.unfold(1, rows, 1)[there].sum(1, dtype=torch.uint8)
+    middle, climb = torch.nonzero(count.T > _PARTS // 2).cpu().T
+    place = (middle[:, None] + above[climb]).clamp(0, rows - 1).to(level.device)
+    parts, light = torch.stack((score, level))[:, place, there[0]].cpu()
+    ratio = parts.median(1).values * scale
+    found = []
+    for _ in range(min(_FITTED, len(ratio))):
+        best = int(ratio.argmax())
+        if ratio[best] < _LEAST:
+            break
+        ranked = torch.nan_to_num(light[best]).sort().values
+        ranked = ranked / ranked[(_PARTS - 1) // 2]
         if ranked[2] > _EVEN[0] and ranked[-3] < _EVEN[1]:
-            yield middle, climb, ratio, float(ranked[2])
+            row, steady = int(middle[best]), float(ranked[2])
+            found.append((row, int(climbs[climb[best]]), float(ratio[best]), steady))
+        ratio[(middle - middle[best]).abs() <= 3 * box] = 0
+    return found
 
 
 def _is_row(residual: Tensor, weight: Tensor, line: Line, stars: float) -> bool:

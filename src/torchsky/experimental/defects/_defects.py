@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from itertools import compress
@@ -39,6 +39,7 @@ from ._fit import NARROW, Line
 from ._network import STEPS, CompiledNetwork, DefectNetwork, packed
 from ._trails import (
     VOTE,
+    Search,
     fills_wells,
     find_full_trails,
     find_lines,
@@ -59,6 +60,8 @@ _COLUMN_ERROR = 0.3
 # fifth of that light, then a fifth of the rest. The same is done for trails that lie closer
 # to each other than so many pixels, and each is measured without the light of the others.
 _AGAIN, _BESIDE = 2, 100.0
+# Images that are searched side by side on a GPU.
+_TOGETHER = 8
 
 
 @dataclass(frozen=True)
@@ -295,7 +298,8 @@ class Defects:
             New defects. These are not changed.
         """
         bits = self.bits & (255 - int(QualityBit.STREAK))
-        changed = replace(self, lines=tuple(lines), bits=bits)
+        lines = tuple(line._on(bits.device) for line in lines)
+        changed = replace(self, lines=lines, bits=bits)
         if not changed.trails:
             return changed
         noise = self.background.noise()
@@ -357,6 +361,108 @@ def find_defects(
             larger image, or if an argument is out of range.
         TypeError: if the mask is not Boolean.
     """
+    steps = _steps(image, detector, mask, crosstalk, network, fwhm, threshold, trails)
+    return _finished([steps])[0]
+
+
+@torch.no_grad()
+def find_defects_many(
+    images: Sequence[Tensor],
+    detectors: Sequence[Detector],
+    *,
+    masks: Sequence[Tensor | None] | None = None,
+    crosstalk: Sequence[CrosstalkLight | None] | None = None,
+    network: DefectNetwork | CompiledNetwork | None = None,
+    fwhm: float | None = None,
+    threshold: float = 0.5,
+    trails: bool = True,
+    together: int | None = None,
+) -> list[Defects]:
+    """Find the defects of several images, such as those of all detectors of an exposure.
+
+    It finds what :func:`find_defects` finds on each of them. On a GPU it is faster: the
+    search for trails consists of many small steps, which take longer to hand to a GPU than
+    to do, and images that are searched side by side share them.
+
+    Args:
+        images: ``(H, W)`` each, see :func:`find_defects`. They may differ in shape.
+        detectors: the detector of each.
+        masks: the mask of each, ``None`` for one without.
+        crosstalk: the light of other amplifiers on each, as :func:`crosstalk_light` gives it.
+        network: the network to use for all of them.
+        fwhm: width of the stars in pixels, if it is known and the same on all of them. If
+            not given it is measured on each.
+        threshold: probability from which a pixel is flagged as a cosmic ray or a bad one.
+        trails: whether to look for trails.
+        together: number of images that are searched side by side. If not given, one on a CPU,
+            where more of them gain nothing, and eight on a GPU. Each takes 0.4 GB of memory
+            at 4612 x 2048 pixels.
+
+    Returns:
+        The defects of each image, on its device.
+
+    Raises:
+        ValueError: if the lists differ in length, if ``together`` is not positive, or as for
+            :func:`find_defects`.
+        TypeError: if a mask is not Boolean.
+    """
+    count = len(images)
+    masks = [None] * count if masks is None else masks
+    crosstalk = [None] * count if crosstalk is None else crosstalk
+    if not count == len(detectors) == len(masks) == len(crosstalk):
+        raise ValueError(
+            "images, detectors, masks and crosstalk must have the same length"
+        )
+    if together is None:
+        together = _TOGETHER if any(i.device.type != "cpu" for i in images) else 1
+    if together < 1:
+        raise ValueError("together must be positive")
+    jobs = list(zip(images, detectors, masks, crosstalk, strict=True))
+    for image, detector, mask, light in jobs:
+        _check(image, mask, light, fwhm, threshold)
+        detector.spans(image.shape[1])
+    steps = [_steps(*job, network, fwhm, threshold, trails) for job in jobs]
+    return _finished(steps, together)
+
+
+def _finished(
+    steps: Sequence[Generator[Search, list[Line], Defects]], together: int = 1
+) -> list[Defects]:
+    """Take the steps for some images, and search them for trails side by side. The steps for
+    an image begin when there is room for it, so few images are in memory at a time."""
+    numbers: dict[Search, int] = {}
+    found: dict[int, Defects] = {}
+
+    def searches() -> Iterator[Search]:
+        for number, image in enumerate(steps):
+            try:
+                numbers[search := next(image)] = number
+            except StopIteration as end:
+                found[number] = end.value
+            else:
+                yield search
+
+    for search in find_lines(searches(), together):
+        number = numbers.pop(search)
+        try:
+            steps[number].send(search.lines)
+        except StopIteration as end:
+            found[number] = end.value
+    return [found[number] for number in range(len(steps))]
+
+
+def _steps(
+    image: Tensor,
+    detector: Detector,
+    mask: Tensor | None,
+    crosstalk: CrosstalkLight | None,
+    network: DefectNetwork | CompiledNetwork | None,
+    fwhm: float | None,
+    threshold: float,
+    trails: bool,
+) -> Generator[Search, list[Line], Defects]:
+    """The steps of :func:`find_defects`. The search for trails is left to the caller, who
+    may have several images for it, and sends the lines back."""
     _check(image, mask, crosstalk, fwhm, threshold)
     values = data = image.to(torch.float32)
     amplifiers = detector.spans(data.shape[1])
@@ -427,9 +533,7 @@ def find_defects(
             return residual
 
         residual = levelled(residual)
-        lines = find_lines(
-            residual, weight, amplifiers, stars=fwhm, wells=wells, known=lines
-        )
+        lines = yield Search(residual, weight, amplifiers, fwhm, wells, lines)
         # A flare may fill the wells on a short part of the chord.
         flares = [line.kind == "trail" and fills_wells(wells, line) for line in lines]
         if any(flares):

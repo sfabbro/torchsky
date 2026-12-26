@@ -58,6 +58,7 @@ This page is generated from the module source. Import these names from
         - Defects
         - Detector
         - find_defects
+        - find_defects_many
       heading_level: 3
       show_root_heading: false
       show_root_toc_entry: false

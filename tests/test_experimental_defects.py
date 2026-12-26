@@ -22,10 +22,12 @@ from torchsky.experimental.defects import (
     Line,
     crosstalk_light,
     find_defects,
+    find_defects_many,
     link_trails,
     measure_crosstalk,
     trail_light,
 )
+from torchsky.experimental.defects import _trails
 from torchsky.experimental.defects._background import (
     blank_pixels,
     measure_background,
@@ -45,9 +47,14 @@ from torchsky.experimental.defects._detector import (
     sharper_than_stars,
     star_width,
 )
-from torchsky.experimental.defects._fit import Path, fit_line
+from torchsky.experimental.defects._fit import Path, Start, fit_lines
 from torchsky.experimental.defects._radon import radon_levels
-from torchsky.experimental.defects._trails import _chosen, _shape_kind, find_lines
+from torchsky.experimental.defects._trails import (
+    Search,
+    _chosen,
+    _shape_kind,
+    find_lines,
+)
 from torchsky.experimental.defects._votes import SCALES, Candidate, chord
 from torchsky.quality import QualityBit, build_weight_product
 
@@ -430,8 +437,8 @@ def test_light_along_the_border_is_no_trail(seed, first, last, fwhm, peak, bend,
     light = peak * torch.exp(-0.5 * (away * 2.35482 / fwhm) ** 2)
     image = torch.randn(shape, generator=draw(seed))
     image += (light * (u >= lit[0]) * (u <= lit[1])).float()
-    lines = find_lines(image, torch.ones(shape), ((0, shape[1]),), stars=4.0)
-    assert all(line.length > 0 and line.kind != "trail" for line in lines)
+    (search,) = find_lines([Search(image, torch.ones(shape), ((0, shape[1]),), 4.0)])
+    assert all(line.length > 0 and line.kind != "trail" for line in search.lines)
 
 
 @pytest.mark.parametrize("amplifiers", [((0, 1024),), ((0, 512), (512, 1024))])
@@ -439,9 +446,9 @@ def test_light_along_the_step_between_amplifiers_is_no_trail(amplifiers):
     shape = (2048, 1024)
     light = trail(0.6, (484.0, 0.0), (540.0, 2047.0), 40.0, shape) / NOISE
     image = torch.randn(shape, generator=draw(45)) + light.float()
-    lines = find_lines(image, torch.ones(shape), amplifiers, stars=4.0)
+    (search,) = find_lines([Search(image, torch.ones(shape), amplifiers, 4.0)])
     expected = "trail" if len(amplifiers) == 1 else "axis"
-    assert [line.kind for line in lines] == [expected]
+    assert [line.kind for line in search.lines] == [expected]
 
 
 def test_what_runs_along_the_columns_and_is_no_trail():
@@ -762,18 +769,10 @@ def test_the_noise_beside_a_bright_streak_does_not_pull_it_aside():
     y, x = grid(*shape)
     along = (x - start[0]) * dx + (y - start[1]) * dy
     light = trail(40.0, start, end, 6.0, shape) / NOISE * ((along > 0) & (along < 350))
-    for seed in range(4):
-        noise = torch.randn(shape, generator=draw(seed))
-        line = fit_line(
-            light.float() + noise,
-            torch.ones(shape),
-            begin,
-            stop,
-            fwhm=6.0,
-            reach=40,
-            segment=32,
-            steps=(1.0, 0.5),
-        )
+    noise = torch.stack([torch.randn(shape, generator=draw(n)) for n in range(4)])
+    starts = [Start(n, begin, stop, 6.0) for n in range(4)]
+    how = dict(reach=40, segment=32, steps=(1.0, 0.5))
+    for line in fit_lines(light.float() + noise, torch.ones(4, *shape), starts, **how):
         assert line is not None and off_line(line, start, end) < 0.3
 
 
@@ -791,6 +790,110 @@ def test_a_bright_streak_does_not_wait_behind_faint_lines():
     chosen = _chosen(faint + streaks, [])
     assert chosen == [*faint[:2:-1], *streaks[:0:-1]]
     assert _chosen(faint + streaks, chosen) == [*faint[2::-1], streaks[0]]
+
+
+@pytest.fixture(scope="module")
+def several():
+    """Images of two shapes, with one amplifier or two, with a mask or without, and with up
+    to three trails."""
+    tall = (1024, 512)
+    lights = [
+        trail(9.0, (-20.0, 40.0), (660.0, 700.0)) + trail(3.0, (0.0, 600.0), (640, 90)),
+        torch.zeros(ROWS, COLUMNS, dtype=torch.float64),
+        trail(2.0, (130.0, 0.0), (330.0, 1023.0), 30.0, tall),
+        trail(2.0, (0.0, 90.0), (639.0, 390.0)),
+        trail(6.0, (60.0, 0.0), (460.0, 1023.0), 5.0, tall)
+        + trail(8.0, (500.0, 0.0), (90.0, 1023.0), 5.0, tall)
+        + trail(9.0, (0.0, 380.0), (511.0, 740.0), 5.0, tall),
+        trail(4.0, (0.0, 700.0), (639.0, 60.0)),
+    ]
+    images, detectors, masks = [], [], []
+    for n, light in enumerate(lights):
+        sky = stars(50, 60 + n, 4.0, *light.shape)
+        images.append(expose(light + sky, 60 + n))
+        amplifiers = AMPLIFIERS if n in (0, 1, 3) else None
+        detectors.append(Detector(GAIN, FULL, amplifiers))
+        masks.append(None)
+    masks[3] = torch.ones(ROWS, COLUMNS, dtype=torch.bool)
+    masks[3][200:260, 100:420] = False
+    alone = [
+        find_defects(image, detector, mask=mask)
+        for image, detector, mask in zip(images, detectors, masks, strict=True)
+    ]
+    return images, detectors, masks, alone
+
+
+@pytest.mark.parametrize(
+    "together, at_once", [(1, {"cpu": 1}), (3, {"cpu": 1}), (4, {}), (9, {})]
+)
+def test_images_that_are_searched_together_stay_apart(
+    several, monkeypatch, together, at_once
+):
+    """Without a number for the CPU all proposals are fitted at once, as on a GPU."""
+    monkeypatch.setattr(_trails, "_AT_ONCE", at_once)
+    *given, alone = several
+    images, detectors, masks = given
+    assert [len(found.trails) for found in alone] == [2, 0, 1, 1, 3, 1]
+    many = find_defects_many(images, detectors, masks=masks, together=together)
+    for one, other in zip(alone, many, strict=True):
+        assert (one.bits != other.bits).sum() <= 2
+        assert torch.equal(one.packed_log_odds, other.packed_log_odds)
+        assert [q.kind for q in one.lines] == [q.kind for q in other.lines]
+        for line, same in zip(one.trails, other.trails, strict=True):
+            assert math.dist(line.start, same.start) < 1e-3
+            assert math.dist(line.end, same.end) < 1e-3
+            assert same.peak == pytest.approx(line.peak, rel=1e-4)
+
+
+def test_lines_that_are_fitted_together_do_not_change_each_other():
+    """Steep ones are longer than shallow ones, one is off the detector for the most part,
+    one is very bright, and many pixels are missing. The air moved all of them."""
+    shape = (1024, 512)
+    ends = [
+        ((100.0, 0.0), (300.0, 1023.0)),
+        ((0.0, 300.0), (511.0, 480.0)),
+        ((400.0, 0.0), (900.0, 1023.0)),
+        ((511.0, 620.0), (0.0, 900.0)),
+    ]
+    y, x = grid(*shape)
+    image = torch.randn(2, *shape, generator=draw(7))
+    starts = []
+    for n, (((xa, ya), (xb, yb)), peak) in enumerate(zip(ends, (5, 5, 5, 80))):
+        dx, dy = ((b - a) / math.dist(*ends[n]) for a, b in ((xa, xb), (ya, yb)))
+        along = (x - xa) * dx + (y - ya) * dy
+        away = (x - xa) * dy - (y - ya) * dx + 0.7 * torch.sin(along / 40)
+        image[n % 2] += peak * torch.exp(-0.5 * (away * 2.35482 / 5) ** 2).float()
+        starts.append(Start(n % 2, *ends[n], 6.0, max(peak / 10, 1.0)))
+    weight = (torch.rand(2, *shape, generator=draw(5)) > 0.3).float()
+    weight[..., 330:420] *= torch.rand(2, shape[0], 90, generator=draw(6)) > 0.8
+    how = dict(reach=40, segment=32, steps=(1.0, 0.5))
+    together = fit_lines(image, weight, starts, **how)
+    for start, line, q in zip(starts, together, ends, strict=True):
+        (alone,) = fit_lines(image, weight, [start], **how)
+        assert line is not None and alone is not None and off_line(line, *q) < 2
+        for name in ("start", "end", "fwhm", "peak", "snr", "length"):
+            assert getattr(line, name) == pytest.approx(getattr(alone, name), rel=1e-5)
+        assert line.path.wander.abs().max() > 0.3
+        for one, other in (
+            (line.path.wander, alone.path.wander),
+            (line.brightness, alone.brightness),
+            (line.error, alone.error),
+            (line.places, alone.places),
+        ):
+            torch.testing.assert_close(one, other, rtol=1e-4, atol=1e-5)
+
+
+def test_wrong_lists_of_images_are_refused(several):
+    images, detectors, masks, _ = several
+    with pytest.raises(ValueError, match="same length"):
+        find_defects_many(images, detectors[1:])
+    with pytest.raises(ValueError, match="same length"):
+        find_defects_many(images, detectors, masks=masks[1:])
+    with pytest.raises(ValueError, match="together"):
+        find_defects_many(images, detectors, together=0)
+    with pytest.raises(ValueError, match="at least 128"):
+        find_defects_many([images[0], images[1][:100]], detectors[:2])
+    assert find_defects_many([], []) == []
 
 
 def test_the_halo_of_a_star_does_not_pull_a_trail_aside():
@@ -1361,11 +1464,15 @@ def test_wrong_input_is_refused():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_cuda_gives_the_same_bits(scene):
-    there = find_defects(scene["image"].cuda(), DETECTOR)
-    assert there.bits.device.type == "cuda"
-    same = there.bits.cpu() == scene["found"].bits
-    assert same.float().mean() > 0.9995
-    assert len(there.trails) == 1
+    image = scene["image"].cuda()
+    alone = find_defects(image, DETECTOR)
+    for there in (alone, *find_defects_many([image] * 3, [DETECTOR] * 3)):
+        assert there.bits.device.type == "cuda"
+        same = there.bits.cpu() == scene["found"].bits
+        assert same.float().mean() > 0.9995
+        (line,) = there.trails
+        for small in (line.brightness, line.error, line.places, line.path.wander):
+            assert small.device.type == "cuda"
 
 
 # ------------------------------------------------------------------ crosstalk

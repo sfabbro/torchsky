@@ -62,7 +62,8 @@ class Background:
     def typical_noise(self) -> float:
         """Median noise of the cells, averaged over the amplifiers that show a sky."""
         grids = list(compress(self.noises, self.measured)) or self.noises
-        return sum(float(grid.median()) for grid in grids) / len(grids)
+        medians = torch.stack([grid.median() for grid in grids]).tolist()
+        return sum(medians) / len(medians)
 
     def _map(self, grids: tuple[Tensor, ...], smooth: bool) -> Tensor:
         parts = []
@@ -177,16 +178,25 @@ def measure_background(
     Returns:
         The grids of both.
     """
-    grids = [_measure(data[:, a:b], good[:, a:b]) for a, b in amplifiers]
+    cells = [_cells(data[:, a:b], good[:, a:b]) for a, b in amplifiers]
+    values = torch.cat([some.flatten(0, 1) for some in cells])
+    # The sort is the only large step. What follows are many small ones on few numbers, and a
+    # GPU would take longer for them.
+    found = _clipped(values.sort(1).values.cpu())
+    levels, noises, measured = [], [], []
+    sizes = [(some.shape[0], some.shape[1]) for some in cells]
+    for size, own in zip(sizes, found.split([y * x for y, x in sizes], 1), strict=True):
+        level, noise = own.view(2, *size)
+        measured.append(bool(level.isfinite().any()))
+        levels.append(_filled(level, 0.0).to(data.device))
+        noises.append(_filled(noise, 1.0).to(data.device))
     shape = (data.shape[0], data.shape[1])
-    levels, noises, known = zip(*grids, strict=True)
-    measured = tuple(torch.stack(known).tolist())
-    return Background(shape, amplifiers, levels, noises, measured)
+    return Background(shape, amplifiers, tuple(levels), tuple(noises), tuple(measured))
 
 
-def _measure(data: Tensor, good: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-    """Level and noise of the cells of one amplifier, and whether any of them shows a sky. One
-    sort per cell serves all rounds."""
+def _cells(data: Tensor, good: Tensor) -> Tensor:
+    """Samples of every cell of one amplifier, ``(GY, GX, M)``, infinite where there is no
+    value to use."""
     side = _CELL // _STRIDE
     sample = slice(_STRIDE // 2, None, _STRIDE)
     values = torch.where(good[sample, sample], data[sample, sample], torch.inf)
@@ -194,11 +204,15 @@ def _measure(data: Tensor, good: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     gy, gx = (math.ceil(size / _CELL) for size in data.shape)
     room = (0, gx * side - values.shape[1], 0, gy * side - values.shape[0])
     values = F.pad(values, room, value=torch.inf)
-    cells = values.view(gy, side, gx, side).permute(0, 2, 1, 3)
-    ranked = cells.reshape(gy * gx, side * side).sort(1).values
+    return values.view(gy, side, gx, side).permute(0, 2, 1, 3).flatten(2)
+
+
+def _clipped(ranked: Tensor) -> Tensor:
+    """Level and noise of cells whose samples are sorted, ``(2, N)``, NaN for a cell that
+    shows no sky. One sort serves all rounds."""
     high = torch.isfinite(ranked).sum(1)
     low = torch.zeros_like(high)
-    enough = high > int(side * side * _ENOUGH)
+    enough = high > int(ranked.shape[1] * _ENOUGH)
 
     def quantile(share: float) -> Tensor:
         place = low + (high - low - 1).clamp_min(0) * share
@@ -215,9 +229,7 @@ def _measure(data: Tensor, good: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     middle = quantile(0.5)
     spread = middle - quantile(_ONE_BELOW)
     known = enough & (spread > 0)
-    level = torch.where(known, middle, torch.nan).view(gy, gx)
-    noise = torch.where(known, spread, torch.nan).view(gy, gx)
-    return _filled(level, 0.0), _filled(noise, 1.0), known.any()
+    return torch.where(known, torch.stack((middle, spread)), torch.nan)
 
 
 def _filled(grid: Tensor, nothing: float) -> Tensor:
