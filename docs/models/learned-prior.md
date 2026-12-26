@@ -178,23 +178,23 @@ nothing is negative leaves 1.48 to 2.03 times.
 
 The table compares it with classical skies on 45 public fields that no training has read:
 blank sky, galaxies, clusters, nebulae and stars, from 0.27 to 22 micron. The network that
-finds the light has never read an exposure of Euclid. The two that state its errors have,
-at 68 other places. An entry is the squared error of the sky over that of the best classical
+finds the light has never read an exposure of Euclid. The two that weigh the last step and
+state the errors have, at 68 other places. An entry is the squared error of the sky over that of the best classical
 one, in the median of the filters of all fields, by the signal-to-noise ratio that the given
 exposures show over one blur. Below 1 the learned prior is better.
 
 | Telescope | Fields | Exposures | Below 1 | 1 to 3 | 3 to 10 | 10 to 50 | 50 to 200 | Above 200 |
 |---|---|---|---|---|---|---|---|---|
-| JWST | 18 | 1 | 0.49 | 0.37 | 0.50 | 0.53 | 0.65 | 0.77 |
-| JWST | 18 | 3 | 0.57 | 0.56 | 0.51 | 0.54 | 0.73 | 0.54 |
-| Hubble, beside JWST | 6 | 1 | 0.88 | 0.75 | 0.63 | 0.74 | 0.84 | 1.01 |
-| Hubble, beside JWST | 2 | 3 | 1.44 | 1.23 | 0.98 | 0.80 | 1.01 | 2.10 |
-| CFHT MegaCam | 6 | 1 | 0.14 | 0.68 | 0.62 | 0.78 | 0.66 | 0.88 |
+| JWST | 18 | 1 | 0.49 | 0.37 | 0.50 | 0.53 | 0.63 | 0.89 |
+| JWST | 18 | 3 | 0.57 | 0.56 | 0.51 | 0.54 | 0.73 | 0.48 |
+| Hubble, beside JWST | 6 | 1 | 0.88 | 0.75 | 0.63 | 0.74 | 0.89 | 1.10 |
+| Hubble, beside JWST | 2 | 3 | 1.44 | 1.23 | 0.98 | 0.80 | 1.01 | 2.08 |
+| CFHT MegaCam | 6 | 1 | 0.14 | 0.68 | 0.62 | 0.78 | 0.66 | 0.84 |
 | CFHT MegaCam | 4 | 3 |  |  |  | 0.67 | 0.63 | 0.81 |
-| WISE | 10 | 1 | 0.59 | 0.42 | 0.59 | 1.03 | 1.28 | 1.03 |
-| WISE | 10 | 3 | 0.75 | 0.60 | 0.63 | 0.94 | 1.08 | 0.98 |
+| WISE | 10 | 1 | 0.59 | 0.42 | 0.59 | 1.03 | 1.27 | 1.03 |
+| WISE | 10 | 3 | 0.75 | 0.60 | 0.63 | 0.94 | 1.07 | 0.98 |
 | Euclid | 11 | 1 | 0.35 | 0.29 | 0.41 | 0.68 | 0.66 |  |
-| Euclid | 11 | 2 or 3 | 0.42 | 0.36 | 0.43 | 0.72 | 0.88 |  |
+| Euclid | 11 | 2 or 3 | 0.42 | 0.36 | 0.43 | 0.72 | 0.92 |  |
 
 - **How the error is measured.** Two halves of the other exposures check each sky. The
   product of what it leaves in the one and in the other holds no noise on average.
@@ -205,16 +205,16 @@ exposures show over one blur. Below 1 the learned prior is better.
   the same settings.
 - **Where a classical fit does as well.** Bright stars in WISE's images gain nothing, and
   neither do Hubble's filters from three exposures, though only three filters tell. In the
-  Galactic centre, where the stars crowd, the median ratio of all entries is 1.07. In F090W
+  Galactic centre, where the stars crowd, the median ratio of all entries is 1.04. In F090W
   the pixels of JWST are wide for the blur. There, from one exposure of a star field,
   `Positive` with 1,280 steps on cells half as wide had 0.6 to 0.7 times the squared error of
   the learned prior above a signal-to-noise ratio of 10.
-- **Its stated error.** Up to a signal-to-noise ratio of 50, the stated variance is in the
-  median 0.8 to 1.2 times the squared error of a filter at one brightness for JWST and
-  Hubble, 0.6 to 1.2 times for MegaCam, 0.8 to 1.4 times for WISE and 0.7 to 1.6 times for
+- **Its stated error.** From a signal-to-noise ratio of 1 to 50, the stated variance is in the
+  median 0.9 to 1.2 times the squared error of a filter at one brightness for JWST and
+  Hubble, 0.9 to 1.3 times for MegaCam, 0.7 to 0.9 times for WISE and 0.8 to 1.6 times for
   Euclid. Brighter cells err more than stated, because a few places are much worse than the
-  usual one: for JWST, Hubble and WISE the ratio falls to 0.4 to 0.7 at 50 to 200, and to
-  0.2 to 0.5 above. In 71% of all cases it is within a factor of two.
+  usual one: the ratio is 0.3 to 0.9 at 50 to 200 for all but MegaCam, and 0.4 to 0.7 above.
+  In 70% of all cases it is within a factor of two.
 - **Its cost.** A target of 1,068 by 1,068 cells in five filters takes 32 seconds on four
   CPU cores, after its record is gathered. One core needs 14 seconds for a million cells of
   one filter.
