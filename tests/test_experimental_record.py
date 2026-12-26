@@ -2076,14 +2076,14 @@ def test_a_few_values_that_are_far_too_bright_do_not_stop_a_fit_and_do_not_stay(
     """At the edge of a star two values are left, far brighter than the sky has them. A gain of
     their own explains that, and then a small shift changes them a lot. The fit went on to
     refuse all steps that it tried. With a shift of their own they left the sky, and nobody
-    judged them."""
+    judged them. With a gain far above, the fit lost what its patches tell to rounding."""
     kernel = gauss(3.3, 3.3)[None]
     there = blurred(kernel, [111.0], [115.0], [1000.0])
     there = replace(there, variance=torch.full_like(there.mean[:, 0], 1e-4))
     pair = observe(there, kernel, n=2, size=48)
     pair = [replace(e, response=Response(kernel, error=0.01)) for e in pair]
     known = {"pointing_error": 0.02, "gain_error": 0.0, "reject": 5}
-    for times, motion in ((100, 0.0), (1e4, 0.01)):
+    for times, motion in ((100, 0.0), (1e4, 0.01), (1e5, 0.01)):
         data, mask = pair[0].data.clone(), pair[0].mask.clone()
         mask[:16, :15] = False
         mask[3, 2:4] = True

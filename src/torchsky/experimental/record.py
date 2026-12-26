@@ -3032,6 +3032,23 @@ class _Fit(NamedTuple):
         return (self.covariance + self.alone).diagonal(0, -2, -1).sqrt()
 
 
+class _Alone(NamedTuple):
+    """The patches once their own numbers are free, and how to find these."""
+
+    curve: Tensor  # (count, 4, 4) how their cost bends with the numbers of the exposure
+    about: Tensor  # (count, 4, R) this times the numbers of the least cost
+    steps: list[tuple[Tensor, Tensor, Tensor]]
+
+    def own(self, p: Tensor) -> Tensor:
+        """Their own numbers ``(count, 4, R)`` if those of the exposure are ``p`` ``(4, R)``."""
+        at, out = p.expand_as(self.about), []
+        for j, (row, value, share) in reversed([*enumerate(self.steps)]):
+            out.append(share[:, None] * (value - (row[:, None] @ at)[:, 0]))
+            one = torch.arange(4, device=p.device)[:, None] == j
+            at = at + one * out[-1][:, None]
+        return torch.stack(out[::-1], 1)
+
+
 class _Patches(NamedTuple):
     """Patches of the sky, as wide as the kernel of the blur, that vote on an exposure.
 
@@ -3078,15 +3095,22 @@ class _Patches(NamedTuple):
         level = own[:, 3] ** 2 / stray.clamp(min=least)
         return 2.5 * shift.log1p() + 2 * gain.log1p() + 2 * level.log1p()
 
-    def alone(self, curve: Tensor, spread: Tensor) -> tuple[Tensor, Tensor]:
-        """Covariance of the own numbers if those of the exposure are known, and what every
-        patch tells of these, ``(count, 4, 4)`` each."""
-        if not bool(spread.any()):
-            return torch.zeros_like(curve), curve
-        s = spread.sqrt()[:, :, None]
-        one = torch.eye(4, dtype=curve.dtype, device=curve.device)
-        c = s * torch.linalg.inv(s * curve * s.mT + one) * s.mT
-        return c, curve - curve @ c @ curve
+    def alone(self, curve: Tensor, about: Tensor, spread: Tensor) -> _Alone:
+        """What every patch tells of the numbers of the exposure, wherever its own go. Its
+        cost bends by ``curve`` ``(count, 4, 4)`` about where ``curve`` times the numbers is
+        ``about`` ``(count, 4, R)``.
+
+        The own numbers leave one after the other. An inverse of all four at once would lose
+        what a patch still tells once it goes far, as a small difference of large numbers."""
+        steps = []
+        for j in range(4):
+            row, value = curve[:, j], about[:, j]
+            share = spread[:, j] / (1 + spread[:, j] * row[:, j])
+            steps.append((row, value, share))
+            step = (row * share[:, None])[..., None]
+            curve = curve - step * row[:, None]
+            about = about - step * value[:, None]
+        return _Alone(curve, about, steps)
 
     def agree(
         self,
@@ -3109,24 +3133,26 @@ class _Patches(NamedTuple):
 
         def known(tells: Tensor) -> Tensor:
             """Covariance of the numbers of the exposure."""
-            total = (tells.sum(0) + torch.diag(prior))[some][:, some]
-            out = torch.zeros_like(tells[0])
+            total = (tells + torch.diag(prior))[some][:, some]
+            out = torch.zeros_like(tells)
             out[some[:, None], some] = torch.linalg.inv_ex(total).inverse
             return out
 
         for k in range(_VOTES):
-            c, tells = self.alone(curve, self.spread(own, stray, True))
+            say = self.alone(curve, about[..., None], self.spread(own, stray, True))
+            tells = say.curve.sum(0)
             covariance = known(tells)
             error = covariance.diagonal().sqrt()
             if not bool((error[some] > 0).all()):  # nor for NaN
                 return None
-            right = (about - _dot(curve, _dot(c, about))).sum(0)
-            last, p = p, start + covariance @ (right - tells.sum(0) @ start)
-            own = _dot(c, about - _dot(curve, p.expand_as(about)))
+            right = say.about.sum(0)[:, 0]
+            last, p = p, start + covariance @ (right - tells @ start)
+            own = say.own(p[:, None])[..., 0]
             if not own.any() or (k and not _moves((p - last) * 100, error)):
                 break
-        c, tells = self.alone(normal, self.spread(own, stray, False))
-        return _Fit(p, own, known(tells), c)
+        one = torch.eye(4, dtype=p.dtype, device=p.device)
+        say = self.alone(normal, one.expand_as(normal), self.spread(own, stray, False))
+        return _Fit(p, own, known(say.curve.sum(0)), say.own(torch.zeros_like(one)))
 
 
 class _Groups:
