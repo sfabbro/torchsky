@@ -2072,6 +2072,22 @@ def test_the_shifts_settle_in_hard_scenes(seed):
         assert float(((table[name] - true) / table[f"{name}_error"]).abs()) < 4
 
 
+def test_two_values_that_are_far_too_bright_do_not_stop_a_fit():
+    """At the edge of a star two values are left, a hundred times as bright as the sky has
+    them. A gain of their own explains that, and then a small shift changes them a lot. The
+    fit went on to refuse all steps that it tried."""
+    kernel = gauss(3.3, 3.3)[None]
+    there = blurred(kernel, [111.0], [115.0], [1000.0])
+    there = replace(there, variance=torch.full_like(there.mean[:, 0], 1e-4))
+    (e,) = observe(there, kernel, n=1, size=48)
+    data, mask = e.data.clone(), e.mask.clone()
+    mask[:16, :15] = False
+    mask[3, 2:4], data[3, 2:4] = True, 100 * predict(there, e)[3, 2:4]
+    e = replace(e, data=data, mask=mask, response=Response(kernel, error=0.01))
+    _, table = calibrate([e], there, pointing_error=0.02, gain_error=0.0)
+    assert float(table["dx_arcsec"].abs().maximum(table["dy_arcsec"].abs())) < 0.1
+
+
 def test_calibrate_moves_a_distorted_wcs_and_any_other_pointing():
     x, y, f = sources(80, seed=6)
     truth = blurred(ROUND, x, y, f)

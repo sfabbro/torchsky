@@ -141,13 +141,10 @@ _COMMON = 1000
 _FINE = (18 / 35) ** 2
 # Step of the search for the least shared noise. It sets the speed, not the result.
 _PRICE = 1e-3
-# Steps in which a fit settles. That of an exposure gets three times as many at most.
+# Steps in which a fit settles. That of an exposure gets ten times as many at most.
 _TURNS = 40
 # The least gain in cost that is worth a step: that of a tenth of a standard deviation.
 _WORTH = 0.1**2 / 2
-# What a parabola of the light may miss of a value, in standard deviations, before the patch
-# around it reads the sky again.
-_MISSED = 0.02
 # Rounds in which its patches have to agree on it. What is left then changes in the next step.
 _VOTES = 200
 # Rounds in which robust weights follow a step before the values are asked.
@@ -2676,11 +2673,12 @@ def _calibrate(
         )
 
     def moved(seen: _Seen, t: Tensor) -> tuple[_Seen, _Values]:
-        """All values with the numbers ``t`` of the patches. Those read the sky again for which
-        a parabola of its light no longer holds."""
+        """All values with the numbers ``t`` of the patches. A parabola of the light no longer
+        holds for some. They read the sky again if their cost could be off by a quarter of
+        what makes a step count. With more, a fit could go round in circles, as if every step
+        of these saved something."""
         values = seen.at(t)
-        far = torch.zeros(len(t), dtype=torch.bool, device=device)
-        far[values.patch[values.missed > _MISSED]] = True
+        far = values.missed() > _WORTH / 4
         if bool(far.any()):
             seen = look(seen, t, far)
             values = seen.at(t)
@@ -2718,11 +2716,11 @@ def _calibrate(
         go on alone."""
         t, stiff, still = p + own, torch.ones_like(stray), torch.zeros_like(own)
         about, some = (p, torch.zeros_like(free)) if alone else (start, free)
-        values, turns = seen.at(t), _TURNS if alone else 3 * _TURNS
+        values, turns = seen.at(t), _TURNS if alone else 10 * _TURNS
 
         def aim() -> tuple[_Fit, Tensor]:
             """The numbers of the least cost if the light is straight from here on, and how the
-            cost of every patch bends."""
+            cost of a patch bends more when it gets stiff."""
             last, step = (p, own), still
 
             def cost(f: _Fit) -> float:
@@ -2736,7 +2734,9 @@ def _calibrate(
             for k in range(_ROUNDS):
                 soft = values.soft(step) if k or not bold else 1
                 normal, right = values.told(values.weight * soft)
-                curve = normal * stiff[:, None, None]
+                # Few values say nothing about some ways to go. These can get stiff as well.
+                hold = normal + 0.01 * torch.diag_embed(normal.diagonal(dim1=1, dim2=2))
+                curve = normal + (stiff - 1)[:, None, None] * hold
                 right = right + _dot(curve, t)
                 f = patches.agree(normal, curve, right, own, stray, about, prior, some)
                 if f is None:
@@ -2753,18 +2753,20 @@ def _calibrate(
                         break
                     f, least = far, now
                 last, step = (f.p, f.own), f.p + f.own - t
-            return f, normal
+            return f, hold
 
         for _ in range(turns):
-            f, normal = aim()
+            f, hold = aim()
+            moves = _moves(f.p + f.own - t, f.error)
+            if alone:  # the others have settled
+                f = f._replace(own=torch.where(moves[:, None], f.own, own))
             ahead = f.p + f.own
             step = ahead - t
-            moves = _moves(step, f.error)
             there, new = moved(seen, ahead) if bool(moves.any()) else (seen, values)
             # a value that leaves the sky on the way counts for neither place
             both = torch.minimum(values.weight, new.weight)
             was, now = values.cost(None, both), new.cost(None, both)
-            bent = (_dot(normal, step) * step).sum(1) / 2
+            bent = (_dot(hold, step) * step).sum(1) / 2
             hope = values.cost(step, both) + (stiff - 1) * bent
             more = patches.price(f.own, stray)
             least = was + patches.price(own, stray)
@@ -2784,8 +2786,9 @@ def _calibrate(
             change = torch.where(held, stays, now + more) - least
             fell = bool(change.sum() + pulled < -_WORTH)
             if fell or not bold:
-                bend = 1 + (now - hope) / (stiff * bent).clamp(min=_tiny(bent))
-                stiff = (stiff * torch.where(moves, bend.clamp(max=8), 1)).clamp(min=1)
+                need = stiff + (now - hope) / bent.clamp(min=_tiny(bent))
+                need = torch.minimum(need.maximum(1 + (stiff - 1) / 4), 8 * stiff)
+                stiff = torch.where(moves, need, stiff)
             bold = bold and fell
             if not fell:
                 continue
@@ -2811,7 +2814,7 @@ def _calibrate(
         A patch keeps no gain and level of its own here. The other exposures tell whether a
         source has changed or is new, which these would only hide."""
         here = f.own * f.own.new_tensor([1, 1, 0, 0])
-        seen = seen.judged(f.p[2], seen.weight)[0]
+        seen = seen.judged(f.p[2], torch.ones_like(seen.weight))[0]
         values = moved(seen, f.p + here)[1]
         a, sky = values.design, seen.unsure * f.p[2] ** 2
         # those in doubt may have had no part in the fit, so its error counts
@@ -2880,7 +2883,7 @@ class _Values(NamedTuple):
     left: Tensor  # (N,) what the light leaves of it
     design: Tensor  # (N, 4) what the four numbers do to it
     variance: Tensor
-    missed: Tensor  # the most that a parabola misses, in standard deviations
+    bent: Tensor  # the most that a parabola misses of the light, in standard deviations
     weight: Tensor  # in a fit
     count: int  # of the patches
 
@@ -2895,6 +2898,11 @@ class _Values(NamedTuple):
         """The weight of each beside one that is not far off (Huber), after a ``step``."""
         far = self.after(step).abs() / self.variance.sqrt()
         return _CLIP / far.clamp(min=_CLIP)
+
+    def missed(self) -> Tensor:
+        """The most ``(count,)`` by which this makes the costs of the patches wrong."""
+        far = self.left.abs() / self.variance.sqrt() + self.bent
+        return self.total(far.clamp(max=_CLIP) * self.bent * self.weight)
 
     def total(self, values: Tensor) -> Tensor:
         """The sums of some ``values`` ``(N, ...)`` over the patches."""
