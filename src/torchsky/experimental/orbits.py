@@ -20,7 +20,13 @@ import torch
 from torch import Tensor
 
 from ..device import _as_tensor, _to
-from ..wcs.iau2006 import earth_pv_icrs
+from ..wcs.iau2006 import (
+    _DJY,
+    _EPV00_AM,
+    MJD_J2000,
+    _epv00_tables,
+    earth_pv_icrs,
+)
 from ..wcs.observed import (
     EarthOrientation,
     PNModel,
@@ -181,10 +187,13 @@ def propagate_two_body(
     mu_t = _as_tensor(mu, r0_t.dtype, r0_t.device)
 
     # Broadcast batch dimensions cleanly
-    b_shape = torch.broadcast_shapes(r0_t.shape[:-1], v0_t.shape[:-1], dt_t.shape)
+    b_shape = torch.broadcast_shapes(
+        r0_t.shape[:-1], v0_t.shape[:-1], dt_t.shape, mu_t.shape
+    )
     r0_b = r0_t.expand((*b_shape, 3))
     v0_b = v0_t.expand((*b_shape, 3))
     dt_b = dt_t.expand(b_shape)
+    mu_b = mu_t.expand(b_shape)
 
     # Work in float64 internally for orbital precision, cast back to input dtype if float32
     work_dtype = (
@@ -193,7 +202,7 @@ def propagate_two_body(
     r0_w = r0_b.to(work_dtype)
     v0_w = v0_b.to(work_dtype)
     dt_w = dt_b.to(work_dtype)
-    mu_w = mu_t.to(work_dtype)
+    mu_w = mu_b.to(work_dtype)
 
     r0n = torch.linalg.vector_norm(r0_w, dim=-1).clamp(min=1e-15)
     vr0 = (r0_w * v0_w).sum(dim=-1) / r0n
@@ -217,22 +226,20 @@ def propagate_two_body(
         chi = torch.where(
             (alpha_d > 1e-6) & ((alpha_d * chi).abs() > 1.0), chi_ell, chi
         )
-        # Hyperbolic large-dt guess (Danby)
+        # Hyperbolic large-dt guess (Danby), guarding near-zero denominator for incoming orbits
         neg_a = (-alpha_d).clamp(min=1e-12)
         a_hyp = -1.0 / neg_a
         sgn_dt = torch.where(dt_d >= 0.0, torch.ones_like(dt_d), -torch.ones_like(dt_d))
+        denom_hyp = vr0_d * r0n_d + sgn_dt * torch.sqrt(
+            (-mu_w.detach() * a_hyp).clamp(min=1e-30)
+        ) * (1.0 - r0n_d * alpha_d)
+        denom_hyp_safe = torch.where(
+            denom_hyp.abs() > 1e-12, denom_hyp, torch.full_like(denom_hyp, 1e-12)
+        )
         arg_log = (
-            (
-                (-2.0 * mu_w.detach() * alpha_d * dt_d)
-                / (
-                    vr0_d * r0n_d
-                    + sgn_dt
-                    * torch.sqrt((-mu_w.detach() * a_hyp).clamp(min=1e-30))
-                    * (1.0 - r0n_d * alpha_d)
-                )
-            )
+            ((-2.0 * mu_w.detach() * alpha_d * dt_d) / denom_hyp_safe)
             .abs()
-            .clamp(min=1.0)
+            .clamp(min=1.0, max=1e12)
         )
         chi_hyp = sgn_dt * torch.sqrt(neg_a.reciprocal()) * torch.log(arg_log)
         chi = torch.where((alpha_d < -1e-6) & ((neg_a * chi * chi) > 4.0), chi_hyp, chi)
@@ -272,6 +279,30 @@ def propagate_two_body(
     v = f_dot[..., None] * r0_w + g_dot[..., None] * v0_w
 
     return r.to(r0_t.dtype), v.to(r0_t.dtype)
+
+
+def _earth_helio_vel_icrs(tt_mjd: Tensor) -> Tensor:
+    """ERFA ``epv00`` Earth heliocentric ICRS velocity (au/day), matching ``earth_pv_icrs``."""
+    t_in = torch.as_tensor(tt_mjd)
+    dev = t_in.device
+    t_all = ((t_in.detach().cpu().to(torch.float64) - MJD_J2000) / _DJY).reshape(-1)
+    shape = t_in.shape + (3,)
+    if t_all.numel() == 0:
+        return torch.zeros(shape, dtype=torch.float64, device=dev)
+    amp, phase, freq, power, weights = _epv00_tables()
+    am = torch.tensor(_EPV00_AM, dtype=torch.float64)
+    chunks = []
+    block = 2048
+    for start in range(0, t_all.numel(), block):
+        t = t_all[start : start + block, None]
+        arg = phase + freq * t
+        cp, sp = torch.cos(arg), torch.sin(arg)
+        tk = t.pow(power)
+        tkm1 = torch.where(power > 0.0, t.pow((power - 1.0).clamp_min(0.0)), 0.0 * t)
+        vel_term = amp * (power * tkm1 * cp - freq * tk * sp)
+        vel = vel_term @ weights
+        chunks.append(vel[:, :3] @ am.T / _DJY)
+    return torch.cat(chunks).reshape(shape).to(dev)
 
 
 def observer_pv_icrs(
@@ -315,14 +346,22 @@ def observer_pv_icrs(
         vel = bary_vel
     elif center == "heliocenter":
         pos = helio_pos
-        vel = bary_vel
+        vel = _earth_helio_vel_icrs(tt64)
     else:
         raise ValueError(
             f"center must be 'barycenter' or 'heliocenter', got {center!r}"
         )
 
     if site is not None:
-        site_obj = OBSERVATORIES[site.lower()] if isinstance(site, str) else site
+        if isinstance(site, str):
+            key = site.lower()
+            if key not in OBSERVATORIES:
+                raise ValueError(
+                    f"Unknown observatory {site!r}; available: {sorted(OBSERVATORIES)}"
+                )
+            site_obj = OBSERVATORIES[key]
+        else:
+            site_obj = site
         pn_use = _resolve_pn(pn, eop_use)
         topo_p_m, topo_v_ms = _observer_pv_gcrs(site_obj, utc64, eop_use, pn_use)
         pos = pos + topo_p_m / AU_M
@@ -454,8 +493,15 @@ def predict_sky(
     rate_n = None
     if obs_vel_au_per_day is not None:
         obs_v = _as_tensor(obs_vel_au_per_day, r0_t.dtype, r0_t.device)
-        # Apparent sky velocity including light-time factor 1 / (1 + u . v / c)
-        w = v - obs_v
+        # Exact apparent sky velocity: d/dt [r(t - tau) - r_obs(t)] where
+        # 1 - d(tau)/dt = (1 + u.v_obs/c) / (1 + u.v/c) when light-time retardation is active.
+        if int(light_time_iters) > 0:
+            uv_c = (u * v).sum(dim=-1, keepdim=True) / C_AU_DAY
+            uobs_c = (u * obs_v).sum(dim=-1, keepdim=True) / C_AU_DAY
+            lt_factor = (1.0 + uobs_c) / (1.0 + uv_c).clamp(min=1e-6)
+            w = v * lt_factor - obs_v
+        else:
+            w = v - obs_v
         du = (w - (w * u).sum(dim=-1, keepdim=True) * u) / delta[..., None]
         # Local east/north unit vectors at u
         rho_xy = torch.hypot(u[..., 0], u[..., 1]).clamp(min=1e-15)

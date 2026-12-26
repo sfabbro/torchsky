@@ -222,3 +222,78 @@ def test_predict_sky_light_time_and_bk_roundtrip():
         float((p_euclid.dec_deg[0] - p_ground.dec_deg[0]) * 3600.0),
     )
     assert 30.0 < sep_arcsec < 60.0
+
+
+def test_observer_heliocentric_velocity_and_unknown_site():
+    """Verify center='heliocenter' velocity matches d(helio_pos)/dt and unknown site raises ValueError."""
+    mjds = torch.tensor([60100.25, 60320.75], dtype=torch.float64)
+    p_h, v_h, _ = observer_pv_icrs(mjds, site="cfht", center="heliocenter")
+    p_b, v_b, _ = observer_pv_icrs(mjds, site="cfht", center="barycenter")
+    # Heliocentric and barycentric Earth velocities differ by Sun's reflex velocity (~7e-6 au/day)
+    assert float((v_h - v_b).norm(dim=-1).min().item()) > 1e-6
+
+    h = 1e-4
+    p_plus, _, _ = observer_pv_icrs(mjds + h, site="cfht", center="heliocenter")
+    p_minus, _, _ = observer_pv_icrs(mjds - h, site="cfht", center="heliocenter")
+    v_fd = (p_plus - p_minus) / (2.0 * h)
+    assert torch.allclose(v_h, v_fd, atol=1e-9, rtol=1e-7)
+
+    with pytest.raises(ValueError, match="Unknown observatory"):
+        observer_pv_icrs(60100.0, site="unknown_telescope")
+
+
+def test_predict_sky_relativistic_light_time_rate_and_edge_cases():
+    """Verify light-time rate factor on fast hyperbolic ISO, batched mu, and incoming hyperbolic guess."""
+    # High-speed hyperbolic ISO (~120 km/s = 0.069 au/day, strong radial + transverse motion)
+    r0 = torch.tensor([2.5, 1.2, -0.4], dtype=torch.float64)
+    v0 = torch.tensor([-0.055, 0.042, -0.015], dtype=torch.float64)
+    t0 = torch.tensor(60200.0, dtype=torch.float64)
+    obs_p = torch.tensor([0.7, -0.7, 0.0], dtype=torch.float64)
+    obs_v = torch.tensor([0.012, 0.012, 0.0], dtype=torch.float64)
+
+    for lt_iters in (0, 2):
+        pred = predict_sky(
+            r0, v0, t0, t0, obs_p, obs_v, mu=GM_SUN, light_time_iters=lt_iters
+        )
+        eps = 1e-4
+        pm = predict_sky(
+            r0,
+            v0,
+            t0,
+            t0 - eps,
+            obs_p - eps * obs_v,
+            mu=GM_SUN,
+            light_time_iters=lt_iters,
+        )
+        pp = predict_sky(
+            r0,
+            v0,
+            t0,
+            t0 + eps,
+            obs_p + eps * obs_v,
+            mu=GM_SUN,
+            light_time_iters=lt_iters,
+        )
+        dra_fd = (
+            ((pp.ra_deg - pm.ra_deg + 180.0) % 360.0 - 180.0)
+            * math.cos(math.radians(float(pred.dec_deg)))
+            * 3600.0
+            / (2.0 * eps * 24.0)
+        )
+        ddec_fd = (pp.dec_deg - pm.dec_deg) * 3600.0 / (2.0 * eps * 24.0)
+        assert pred.rate_east_arcsec_hr is not None
+        assert pred.rate_north_arcsec_hr is not None
+        # Without the (1 + u.v_obs/c)/(1 + u.v/c) factor, error here is > 0.5"/hr!
+        assert abs(float(pred.rate_east_arcsec_hr - dra_fd)) < 1e-4
+        assert abs(float(pred.rate_north_arcsec_hr - ddec_fd)) < 1e-4
+
+    # Incoming hyperbolic orbit where Danby denominator approaches cancellation + batched mu
+    r_in = torch.tensor([[5.0, 0.0, 0.0], [5.0, 0.0, 0.0]], dtype=torch.float64)
+    v_in = torch.tensor([[-0.03, 0.005, 0.0], [-0.03, 0.005, 0.0]], dtype=torch.float64)
+    mu_batch = torch.tensor([GM_SUN, GM_BARY], dtype=torch.float64)
+    dt_batch = torch.tensor([80.0, 80.0], dtype=torch.float64)
+    r_out, v_out = propagate_two_body(r_in, v_in, dt_batch, mu=mu_batch)
+    assert bool(torch.isfinite(r_out).all()) and bool(torch.isfinite(v_out).all())
+    assert r_out.shape == (2, 3)
+    # Different mu must give distinct propagated trajectories
+    assert float((r_out[0] - r_out[1]).norm().item()) > 1e-5

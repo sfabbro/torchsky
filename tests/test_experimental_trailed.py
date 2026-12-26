@@ -209,3 +209,80 @@ def test_trailed_matched_values_gradcheck_and_spatially_varying_psf() -> None:
     img_ep = tr.render_endpoints(c - 0.5 * d, c + 0.5 * d, flux, response=resp)
     assert torch.allclose(img_ep, img, atol=1e-12)
     assert math.isfinite(float(mv.snr[0]))
+
+    # Gradcheck through TrailedRenderer with spatially varying Response
+    c_r = c.clone().requires_grad_(True)
+    d_r = d.clone().requires_grad_(True)
+    f_r = flux.clone().requires_grad_(True)
+    probe = torch.linspace(-1.0, 1.0, shape[0] * shape[1], dtype=torch.float64).reshape(
+        shape
+    )
+
+    def render_resp_fn(ci: Tensor, di: Tensor, fi: Tensor) -> Tensor:
+        return (tr.render(ci, di, fi, response=resp) * probe).sum()
+
+    assert torch.autograd.gradcheck(
+        render_resp_fn, (c_r, d_r, f_r), eps=1e-6, atol=1e-4, rtol=1e-4
+    )
+
+
+def test_trailed_edge_cases_nan_oob_empty_and_float32() -> None:
+    """Verify NaN/OOB batch entries, empty batches, non-finite renderer guard, and float32."""
+    psf = PSFModes.gaussian(1.3, oversample=8, half_width=6, dtype=torch.float32)
+    shape = (48, 48)
+    tr = TrailedRenderer(psf, shape, dtype=torch.float32)
+
+    # Empty batch (N=0)
+    empty_xy = torch.empty((0, 2), dtype=torch.float32)
+    empty_a = torch.empty((0,), dtype=torch.float32)
+    img0 = tr.render(empty_xy, empty_xy, empty_a)
+    assert img0.shape == shape and float(img0.abs().max()) == 0.0
+    adj0 = tr.adjoint(empty_xy, empty_xy, img0)
+    assert adj0.shape == (0, 1)
+
+    # Non-finite input raises ValueError in TrailedRenderer
+    with pytest.raises(ValueError, match="finite"):
+        tr.render(
+            torch.tensor([[float("nan"), 10.0]], dtype=torch.float32),
+            torch.zeros((1, 2), dtype=torch.float32),
+            torch.ones((1,), dtype=torch.float32),
+        )
+
+    # Float32 trailed_matched_values with mixed valid + NaN + huge OOB trails
+    c = torch.tensor([[24.2, 22.8]], dtype=torch.float32)
+    d = torch.tensor([[5.4, -3.1]], dtype=torch.float32)
+    flux = torch.tensor([120.0], dtype=torch.float32)
+    img = tr.render(c, d, flux)
+    var = torch.full(shape, 2.0, dtype=torch.float32)
+    me = MatchedExposure(img, var, psf)
+
+    xs = torch.tensor(
+        [24.2, float("nan"), 1e7, -50.0], dtype=torch.float32, requires_grad=True
+    )
+    ys = torch.tensor([22.8, 10.0, 1e7, 10.0], dtype=torch.float32, requires_grad=True)
+    dxs = torch.tensor([5.4, float("inf"), 1e6, 0.0], dtype=torch.float32)
+    dys = torch.tensor([-3.1, 0.0, 1e6, 0.0], dtype=torch.float32)
+    mv = trailed_matched_values(me, xs, ys, dxs, dys)
+    assert mv.psi.dtype == torch.float32
+    assert mv.inside.tolist() == [True, False, False, False]
+    assert abs(float(mv.flux[0].detach()) - 120.0) / 120.0 < 1e-3
+    assert float(mv.psi[1:].detach().abs().max()) == 0.0
+    assert float(mv.phi[1:].detach().abs().max()) == 0.0
+    # Backward through mixed valid+NaN batch must yield finite grads on valid entry and 0 on invalid
+    mv.psi.sum().backward()
+    assert xs.grad is not None and bool(torch.isfinite(xs.grad).all())
+    assert float(xs.grad[1:].abs().max()) == 0.0
+
+    # All-invalid batch and empty batch
+    mv_none = trailed_matched_values(
+        me,
+        torch.tensor([-10.0, float("nan")]),
+        torch.tensor([5.0, 5.0]),
+        torch.zeros(2),
+        torch.zeros(2),
+    )
+    assert not bool(mv_none.inside.any())
+    mv_empty = trailed_matched_values(
+        me, torch.empty(0), torch.empty(0), torch.empty(0), torch.empty(0)
+    )
+    assert mv_empty.psi.shape == (0,)

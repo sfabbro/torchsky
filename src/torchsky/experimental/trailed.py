@@ -222,6 +222,8 @@ class TrailedRenderer:
         d = _to(displacements, self.device, self.dtype)
         if c.shape[0] == 0:
             return c, torch.empty(0, dtype=self.dtype, device=self.device), 0
+        if not (bool(torch.isfinite(c).all()) and bool(torch.isfinite(d).all())):
+            raise ValueError("centers and displacements must be finite")
         lengths = torch.linalg.vector_norm(d.detach(), dim=-1)
         max_len = float(lengths.max().item())
         u, w = trail_quadrature(
@@ -466,7 +468,8 @@ def trailed_matched_values(
     half = matched._half_nat
     d_side = 2 * half + 1
 
-    # Inside if any point along the trail lies within detector bounds [-0.5, W-0.5] x [-0.5, H-0.5]
+    # Inside if any point along the trail lies within detector bounds [0, W-1] x [0, H-1],
+    # matching MatchedExposure.at() identically when dx = dy = 0.
     x_min = xf - 0.5 * dxf.abs()
     x_max = xf + 0.5 * dxf.abs()
     y_min = yf - 0.5 * dyf.abs()
@@ -476,15 +479,21 @@ def trailed_matched_values(
         & torch.isfinite(yf)
         & torch.isfinite(dxf)
         & torch.isfinite(dyf)
-        & (x_max >= -0.5)
-        & (x_min <= w - 0.5)
-        & (y_max >= -0.5)
-        & (y_min <= h - 0.5)
+        & (x_max >= 0.0)
+        & (x_min <= float(w - 1))
+        & (y_max >= 0.0)
+        & (y_min <= float(h - 1))
     )
 
-    if n == 0:
-        empty = torch.empty(out_shape, dtype=out_dtype, device=dev)
-        return MatchedValues(empty, empty, inside.reshape(out_shape))
+    if n == 0 or not bool(inside.any()):
+        zeros = torch.zeros(out_shape, dtype=out_dtype, device=dev)
+        return MatchedValues(zeros, zeros, inside.reshape(out_shape))
+
+    xi = xf[inside]
+    yi = yf[inside]
+    dxi = dxf[inside]
+    dyi = dyf[inside]
+    n_in = int(xi.numel())
 
     offs = torch.arange(-half, half + 1, device=dev)
     oy, ox = torch.meshgrid(offs, offs, indexing="ij")  # (D, D)
@@ -497,12 +506,12 @@ def trailed_matched_values(
     psi_chunks: list[Tensor] = []
     phi_chunks: list[Tensor] = []
 
-    for i0 in range(0, n, max(1, int(chunk_size))):
-        i1 = min(n, i0 + max(1, int(chunk_size)))
-        xc = xf[i0:i1]
-        yc = yf[i0:i1]
-        dxc = dxf[i0:i1]
-        dyc = dyf[i0:i1]
+    for i0 in range(0, n_in, max(1, int(chunk_size))):
+        i1 = min(n_in, i0 + max(1, int(chunk_size)))
+        xc = xi[i0:i1]
+        yc = yi[i0:i1]
+        dxc = dxi[i0:i1]
+        dyc = dyi[i0:i1]
         m = i1 - i0
 
         lengths = torch.hypot(dxc.detach(), dyc.detach())
@@ -563,10 +572,10 @@ def trailed_matched_values(
         psi_chunks.append((canvas * r_box).sum(dim=(-2, -1)))
         phi_chunks.append((canvas * canvas * w_box).sum(dim=(-2, -1)).clamp(min=0.0))
 
-    psi = torch.cat(psi_chunks, dim=0)
-    phi = torch.cat(phi_chunks, dim=0)
-    psi = torch.where(inside, psi, torch.zeros_like(psi))
-    phi = torch.where(inside, phi, torch.zeros_like(phi))
+    psi = torch.zeros(n, dtype=torch.float64, device=dev)
+    phi = torch.zeros(n, dtype=torch.float64, device=dev)
+    psi[inside] = torch.cat(psi_chunks, dim=0)
+    phi[inside] = torch.cat(phi_chunks, dim=0)
     return MatchedValues(
         psi=psi.to(out_dtype).reshape(out_shape),
         phi=phi.to(out_dtype).reshape(out_shape),
