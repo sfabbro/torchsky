@@ -11,7 +11,9 @@ resumable stages, everything under --out:
           neighbour whose prior error would bias a fitted atom at full depth), until none is asked for.
           Writes kept.npz (atoms, the flux prior's delta, n_eff, kappa, the frame list and its held-out flags).
   units   every frame of the list (a worker's share with --worker I/N): its cells, one unit per fitted atom,
-          -> units/<frame>.npz. Frames already done are skipped, so a rerun resumes.
+          -> units/<frame>.npz. Frames already done are skipped, so a rerun resumes. With --units-dir,
+          --prior and --units-cal-frames N it redoes the cells of the frames `calibrate` reads with another
+          prior; --same-sources-as lets another scene of the same sources (e.g. plus CatWISE) stand in.
   fit     units -> per-exposure variance scales (moderated on the training exposures) -> the training
           exposures' spectral normal equations, summed shard by shard (`spectral_normal_eq.add_pairs`) ->
           arms frozen / learned / learned_anchored (`spectral_fit`) -> scoreboard.json: held-out SPHEREx chi2
@@ -139,12 +141,14 @@ def make_prior(
     delta: float,
     templates: str = "",
     device: str = "cpu",
+    tag: str = "",
 ):
     """The flux prior of `kind`: "interp", the scene's photometry interpolated in ln(lambda) (flat past the end
     bands; `catalog_scene.FluxPrior` with interpolation error `delta`), or a template prior
     (`template_prior.TemplatePrior`) from the hand templates ("frozen") or from the "learned" densities of a
     run's templates.npz (`templates`, default `out`/templates.npz). A template prior is fitted once and kept
-    in `out`/prior_<kind>.npz, which later stages and workers load."""
+    in `out`/prior_<kind>.npz (prior_<kind>_<tag>.npz with a `tag`, e.g. for another scene of the same
+    sources), which later stages and workers load."""
     free = scene.free_fluxes()
     if kind == "interp":
         return FluxPrior(free, delta)
@@ -153,7 +157,7 @@ def make_prior(
     import template_prior as tp
     from smacs_templates import make_smacs_four_latent_spectral_model
 
-    cache = out / f"prior_{kind}.npz"
+    cache = out / (f"prior_{kind}_{tag}.npz" if tag else f"prior_{kind}.npz")
     if cache.exists():
         return tp.TemplatePrior.load(cache, free, is_star=scene.is_star, device=device)
     hand = make_smacs_four_latent_spectral_model(dtype=torch.float64, device=device)
@@ -213,8 +217,10 @@ def run_select(a: argparse.Namespace) -> None:
     )
     interp, ie = flux_prior(scene)
     log(f"flux prior: interpolation error {ie}")
-    prior = (interp if a.prior == "interp" else
-             make_prior(a.prior, scene, out, delta=ie["delta"], templates=a.prior_templates, device=a.device))  # fmt: skip
+    kind = a.prior or "interp"
+    prior = (interp if kind == "interp" else
+             make_prior(kind, scene, out, delta=ie["delta"], templates=a.prior_templates, device=a.device,
+                        tag=a.prior_tag))  # fmt: skip
     fr0 = load_frame(frames[0], scene.ra0, scene.dec0)
     _, J = fr0.wcs.sky_to_pixel_and_jacobian(np.zeros((1, 2)))
     fac = float(abs(np.linalg.det(J[0])))
@@ -254,7 +260,7 @@ def run_select(a: argparse.Namespace) -> None:
         snr_min=a.snr_min,
         frames=np.array(frames),
         heldout=held,
-        prior=a.prior,
+        prior=kind,
     )
     (out / "select.json").write_text(json.dumps({
         "n_frames": len(frames), "n_train": n_train, "n_eff": n_eff, "kept": int(kept.size),
@@ -269,6 +275,26 @@ def _selection(out: Path) -> dict[str, Any]:
         return {k: z[k] for k in z.files}
 
 
+def same_sources(scene: Scene, ref_path: str) -> None:
+    """Fail closed unless `scene` holds the sources of the scene at `ref_path` in the same order (the
+    selection's atoms and the units' sources are row indices): another scene of the same primary rows, such as
+    one with an extra matched catalogue, may stand in for it."""
+    ref = Scene.load(ref_path)
+    if ref.n != scene.n or not (
+        np.array_equal(ref.ra, scene.ra) and np.array_equal(ref.dec, scene.dec)
+    ):
+        raise SystemExit(
+            f"--scene ({scene.n} sources) does not hold the sources of {ref_path} ({ref.n}) in the same order"
+        )
+
+
+def even_pick(n: int, sample: int) -> np.ndarray:
+    """Up to `sample` evenly spaced indices of range(n): the frames the calibration check reads."""
+    if n == 0 or sample <= 0:
+        return np.zeros(0, np.int64)
+    return np.unique(np.round(np.linspace(0, n - 1, min(sample, n))).astype(np.int64))
+
+
 def _sel_prior(sel: dict[str, Any]) -> str:
     """The prior the selection was made with (selections before priors were named used "interp")."""
     return str(sel["prior"]) if "prior" in sel else "interp"
@@ -276,16 +302,33 @@ def _sel_prior(sel: dict[str, Any]) -> str:
 
 # ====================================================================================== units
 def run_units(a: argparse.Namespace) -> None:
+    """Cells of the selection's frames -> --units-dir/<frame>.npz, with the selection's prior or --prior.
+    With --units-cal-frames N, only the training frames the calibration check reads from the units folder
+    (`even_pick` of those with units): cells redone with another prior for `calibrate --units-dir`."""
     out = Path(a.out)
     sel = _selection(out)
     scene = Scene.load(a.scene)
-    prior = make_prior(_sel_prior(sel), scene, out, delta=float(sel["delta"]),
-                       templates=a.prior_templates, device=a.device)  # fmt: skip
+    if a.same_sources_as:
+        same_sources(scene, a.same_sources_as)
+    kind = a.prior or _sel_prior(sel)
+    prior = make_prior(kind, scene, out, delta=float(sel["delta"]), templates=a.prior_templates,
+                       device=a.device, tag=a.prior_tag)  # fmt: skip
     kept = sel["kept"]
     frames = [str(f) for f in sel["frames"]]
+    if a.units_cal_frames > 0:
+        held_of = dict(zip(frames, sel["heldout"].tolist()))
+        have = [
+            f
+            for f in frames
+            if not held_of[f] and (out / "units" / f"{frame_stem(f)}.npz").exists()
+        ]
+        frames = [have[i] for i in even_pick(len(have), a.units_cal_frames)]
     wi, wn = (int(v) for v in a.worker.split("/"))
     mine = frames[wi::wn]
-    udir = out / "units"
+    udir = out / a.units_dir
+    log(
+        f"worker {a.worker}: {len(mine)} of {len(frames)} frames, prior {kind}, -> {udir}"
+    )
     udir.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(max(1, a.threads))
     t_all, done, failed = time.perf_counter(), 0, []
@@ -313,7 +356,7 @@ def run_units(a: argparse.Namespace) -> None:
             f"chi2_free/dof {st['chi2_free'] / dof:.3f} (cell median {np.median(s2) if s2 else float('nan'):.3f}), "
             f"var0 {fr.var0:.3g}, faint {st['n_faint']:.0f}, promote {st['promote'].size}, "
             f"{time.perf_counter() - t0:.1f} s")  # fmt: skip
-    (out / f"units_worker{wi}of{wn}.json").write_text(json.dumps(
+    (out / f"{a.units_dir}_worker{wi}of{wn}.json").write_text(json.dumps(
         {"done": done, "failed": failed, "seconds": time.perf_counter() - t_all}, indent=1))  # fmt: skip
     log(
         f"worker {a.worker}: {done} frames in {time.perf_counter() - t_all:.0f} s, {len(failed)} failed"
@@ -321,11 +364,11 @@ def run_units(a: argparse.Namespace) -> None:
 
 
 # ====================================================================================== fit
-def _unit_files(out: Path, frames: list[str]) -> list[Path]:
+def _unit_files(out: Path, frames: list[str], units_dir: str = "units") -> list[Path]:
     return [
-        out / "units" / f"{frame_stem(f)}.npz"
+        out / units_dir / f"{frame_stem(f)}.npz"
         for f in frames
-        if (out / "units" / f"{frame_stem(f)}.npz").exists()
+        if (out / units_dir / f"{frame_stem(f)}.npz").exists()
     ]
 
 
@@ -478,9 +521,7 @@ def calibration_check(
 def owner_rows(files, scales, sample: int = 200) -> dict[str, np.ndarray]:
     """Each cell owner's free flux and error (`calibration_check`) on up to `sample` evenly spaced frames:
     det, lam, src, f, sig."""
-    pick = np.unique(
-        np.round(np.linspace(0, len(files) - 1, min(sample, len(files)))).astype(int)
-    )
+    pick = even_pick(len(files), sample)
     rows = []
     for i in pick:
         _, us, _ = su.load_units(str(files[i]))
@@ -515,15 +556,28 @@ def owner_rows(files, scales, sample: int = 200) -> dict[str, np.ndarray]:
     }
 
 
+def owner_selection(rows: dict[str, np.ndarray], prior, snr_min: float) -> np.ndarray:
+    """The owner rows whose predicted S/N (prior mean / SPHEREx error) reaches `snr_min`."""
+    mu, _ = prior(rows["src"], rows["lam"])
+    return (rows["sig"] > 0) & (mu > snr_min * rows["sig"])
+
+
 def calibration_summary(
-    rows: dict[str, np.ndarray], prior, *, is_star=None, snr_min: float = 20.0
+    rows: dict[str, np.ndarray], prior, *, is_star=None, snr_min: float = 20.0, ok=None
 ) -> dict[str, Any]:
-    """`calibration_check`'s summary of the owner rows against one prior."""
+    """`calibration_check`'s summary of the owner rows against one prior. `ok`: the rows to compare
+    (default `owner_selection` by this prior). Selecting by each prior's own prediction favours the rows it
+    over-predicts, more so the larger its errors, so priors are compared on one common selection."""
     if rows["f"].size == 0:
         return {"n": 0}
     det, lam, src, f, sig = (rows[k] for k in ("det", "lam", "src", "f", "sig"))
     mu, _ = prior(src, lam)
-    ok = (sig > 0) & (mu > snr_min * sig)
+    common = ok is not None
+    ok = (
+        owner_selection(rows, prior, snr_min)
+        if ok is None
+        else np.asarray(ok, bool) & (mu > 0)
+    )
     star = (
         np.zeros(src.size, bool) if is_star is None else np.asarray(is_star, bool)[src]
     )
@@ -579,7 +633,7 @@ def calibration_summary(
                               **{c: summ(m & cm, Fb) for c, cm in classes}}  # fmt: skip
     return {
         "snr_min": snr_min,
-        "selection": "predicted S/N (prior mean / error)",
+        "selection": "common: the first prior's predicted S/N" if common else "predicted S/N (prior mean / error)",
         "n_cells": int(f.size),
         "all": summ(ok),
         "by_detector": {d: summ(ok & (det == d)) for d in sorted(set(det.tolist()))},
@@ -597,7 +651,8 @@ def scene_colours(
     """The catalogue's own colours, no SPHEREx: per band, the median flux ratio to the reference band (the
     band within 10% of `ref_um` measured on the most sources) for Gaia stars and for galaxies, both bands at
     S/N >= `snr_min`. Stars have near Rayleigh-Jeans colours past 2 um (AB: F(3.6)/F(Ks) ~ 0.44, F(4.5)/F(Ks)
-    ~ 0.27 for FGK stars), so a band's star ratio far from that is a band calibration or total-flux error."""
+    ~ 0.27 for FGK stars; against H (1.77 um), F(W1)/F(H) ~ 0.33 and F(W2)/F(H) ~ 0.18), so a band's star
+    ratio far from that is a band calibration or total-flux error."""
     f, s = scene.flux_ujy, scene.sigma_ujy
     good = np.isfinite(f) & np.isfinite(s) & (s > 0) & (f > snr_min * s)
     lam = np.asarray(scene.lam_um, np.float64)
@@ -656,17 +711,25 @@ def run_calibrate(a: argparse.Namespace) -> None:
     out = Path(a.out)
     sel = _selection(out)
     scene = Scene.load(a.scene)
+    if a.same_sources_as:
+        same_sources(scene, a.same_sources_as)
     frames = [str(f) for f in sel["frames"]]
     held_of = dict(zip(frames, sel["heldout"].tolist()))
-    tr_files = _unit_files(out, [f for f in frames if not held_of[f]])
+    tr_files = _unit_files(out, [f for f in frames if not held_of[f]], a.units_dir)
     sc_tr, prior_sc = unit_scales(_unit_stats(tr_files))
     rows = owner_rows(tr_files, sc_tr, a.cal_frames)
+    log(
+        f"calibrate: {len(tr_files)} training unit files in {a.units_dir}, {rows['f'].size} owner rows"
+    )
     by_prior: dict[str, Any] = {}
+    ok = None
     for kind in a.priors:
         p = make_prior(kind, scene, out, delta=float(sel["delta"]), templates=a.prior_templates,
-                       device=a.device)  # fmt: skip
+                       device=a.device, tag=a.prior_tag)  # fmt: skip
+        if a.cal_common and ok is None:
+            ok = owner_selection(rows, p, a.cal_snr)
         by_prior[kind] = calibration_summary(
-            rows, p, is_star=scene.is_star, snr_min=a.cal_snr
+            rows, p, is_star=scene.is_star, snr_min=a.cal_snr, ok=ok
         )
         if kind != "interp":
             by_prior[kind]["template_delta"] = p.delta
@@ -675,7 +738,8 @@ def run_calibrate(a: argparse.Namespace) -> None:
     if len(a.priors) > 1:
         cal["by_prior"] = by_prior
     cal["var_scale_prior"] = list(prior_sc)
-    cal["scene_colours"] = scene_colours(scene)
+    cal["units_dir"] = a.units_dir
+    cal["scene_colours"] = scene_colours(scene) or scene_colours(scene, ref_um=1.7)
     (out / a.cal_name).write_text(json.dumps(cal, indent=1))
     for kind, c in by_prior.items():
         log(
@@ -914,8 +978,22 @@ def main(argv: list[str] | None = None) -> int:
         default="calibration.json",
         help="the calibrate stage's output file in --out",
     )
-    ap.add_argument("--prior", choices=PRIOR_KINDS, default="interp",
-                    help="select: the neighbours' flux prior (units and fit use the selection's)")  # fmt: skip
+    ap.add_argument("--prior", choices=PRIOR_KINDS, default=None,
+                    help="select: the neighbours' flux prior (default interp); units: instead of the "
+                         "selection's (fit always uses the selection's)")  # fmt: skip
+    ap.add_argument("--prior-tag", default="",
+                    help="template priors kept as prior_<kind>_<tag>.npz (another scene of the same sources)")  # fmt: skip
+    ap.add_argument(
+        "--units-dir",
+        default="units",
+        help="units: where cells go; calibrate: which cells",
+    )
+    ap.add_argument("--units-cal-frames", type=int, default=0,
+                    help="units: only the N training frames calibrate --cal-frames N reads from units/")  # fmt: skip
+    ap.add_argument("--cal-common", action="store_true",
+                    help="calibrate: every prior on the rows the first prior selects")  # fmt: skip
+    ap.add_argument("--same-sources-as", default="",
+                    help="units, calibrate: fail unless --scene holds this scene's sources in the same order")  # fmt: skip
     ap.add_argument("--priors", nargs="+", choices=PRIOR_KINDS, default=["interp"],
                     help="calibrate: the priors to check (the first one's summary is the top level)")  # fmt: skip
     ap.add_argument("--prior-templates", default="",
