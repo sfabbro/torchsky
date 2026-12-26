@@ -56,7 +56,7 @@ reference pages carry the contracts.
 | `torchsky.transforms` | core | 20 | [reference](transforms.md) |
 | `torchsky.wcs` | core | 147 | [reference](wcs.md) |
 | `torchsky.encoders` | experimental | 8 | [reference](encoders.md) |
-| `torchsky.experimental` | experimental | 8 | [reference](experimental.md) |
+| `torchsky.experimental` | experimental | 9 | [reference](experimental.md) |
 | `torchsky.field` | experimental | 53 | [reference](field.md) |
 | `torchsky.filter_profiles` | experimental | 6 | [reference](filter-profiles.md) |
 | `torchsky.instrument` | experimental | 11 | [reference](instrument.md) |
@@ -98,6 +98,7 @@ reference pages carry the contracts.
 | `torchsky.experimental.defects` | experimental | [reference](experimental-defects.md) |
 | `torchsky.experimental.exposure_fit` | experimental | [reference](experimental-exposure-fit.md) |
 | `torchsky.experimental.learned` | experimental | [reference](experimental-learned.md) |
+| `torchsky.experimental.matched` | experimental | [reference](experimental-matched.md) |
 | `torchsky.experimental.psf` | experimental | [reference](experimental-psf.md) |
 | `torchsky.experimental.record` | experimental | [reference](experimental-record.md) |
 | `torchsky.experimental.render` | experimental | [reference](experimental-render.md) |
