@@ -162,6 +162,7 @@
     "defects",
     "exposure_fit",
     "learned",
+    "matched",
     "psf",
     "record",
     "render",

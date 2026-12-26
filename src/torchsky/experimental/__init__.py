@@ -18,6 +18,8 @@ Modules (imported on first access):
   :mod:`torchsky.map.exposure_fit`.
 * :mod:`torchsky.experimental.learned`: a prior for the fits of a record that public
   exposures have taught to two small networks. One line turns any record into a sky.
+* :mod:`torchsky.experimental.matched`: PSF-matched values ``(psi, phi)`` on native pixels
+  with masks and spatially varying blurs, and reading other exposures at sky places.
 * :mod:`torchsky.experimental.psf`: the blur of an instrument measured from the stars on
   its exposures, finer than the pixels and changing over the detector.
 * :mod:`torchsky.experimental.record`: everything that a set of exposures says about
@@ -40,6 +42,7 @@ _MODULES = (
     "defects",
     "exposure_fit",
     "learned",
+    "matched",
     "psf",
     "record",
     "render",
@@ -66,6 +69,7 @@ if TYPE_CHECKING:
         defects as defects,
         exposure_fit as exposure_fit,
         learned as learned,
+        matched as matched,
         psf as psf,
         record as record,
         render as render,
