@@ -35,6 +35,9 @@ Modules (imported on first access):
   births and removals by likelihood ratio.
 * :mod:`torchsky.experimental.telescopes`: the public exposures of JWST, Hubble, Euclid
   and WISE, opened by one function with the public tables of their blur.
+* :mod:`torchsky.experimental.trailed`: trailed point-source rendering and native-pixel
+  matched photometry through tabulated, spatially varying PSFs with exact flux and
+  gradients.
 """
 
 from __future__ import annotations
@@ -53,6 +56,7 @@ _MODULES = (
     "render",
     "scene_fit",
     "telescopes",
+    "trailed",
 )
 
 __all__ = list(_MODULES)
@@ -82,4 +86,5 @@ if TYPE_CHECKING:
         render as render,
         scene_fit as scene_fit,
         telescopes as telescopes,
+        trailed as trailed,
     )

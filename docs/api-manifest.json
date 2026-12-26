@@ -168,7 +168,8 @@
     "record",
     "render",
     "scene_fit",
-    "telescopes"
+    "telescopes",
+    "trailed"
   ],
   "torchsky.extinction": [
     "ExtinctionLaw",

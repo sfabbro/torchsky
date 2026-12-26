@@ -482,6 +482,13 @@ tier = "experimental"
 related = ["models/records.md", "models/learned-prior.md"]
 intro = "The calibrated exposures of JWST NIRCam, Hubble ACS and WFC3, Euclid and WISE, opened by one function: the same unit, noise, frame and flags whatever the archive, with the public tables of each telescope's blur."
 
+[[module]]
+name = "torchsky.experimental.trailed"
+slug = "experimental-trailed"
+tier = "experimental"
+related = ["models/records.md", "models/psf-conventions.md"]
+intro = "Point sources that move during an exposure: their light drawn along a line through a tabulated PSF that varies over the detector, with exact flux, an exact adjoint and gradients in place, length and direction, and the matched sums that measure them on the native pixels."
+
 [[namespace]]
 name = "torchsky.filter_profiles"
 slug = "filter-profiles"

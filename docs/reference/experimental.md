@@ -31,3 +31,4 @@ namespace `torchsky.experimental` unless the group text says otherwise.
 | `torchsky.experimental.render` | experimental | [reference](experimental-render.md) |
 | `torchsky.experimental.scene_fit` | experimental | [reference](experimental-scene-fit.md) |
 | `torchsky.experimental.telescopes` | experimental | [reference](experimental-telescopes.md) |
+| `torchsky.experimental.trailed` | experimental | [reference](experimental-trailed.md) |
