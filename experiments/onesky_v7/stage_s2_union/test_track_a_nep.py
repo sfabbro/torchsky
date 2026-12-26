@@ -211,6 +211,19 @@ def test_select_units_fit_end_to_end(tmp_path, monkeypatch):
         )  # the fits carry the held-out frames' light
         fit = np.load(out / f"fit_{arm}.npz")
         assert fit["z"].shape == (sel["kept"].size,)
+        # the held-out error source by source adds up to the arm's
+        assert np.isclose(fit["heldout_chi2"].sum(), s["chi2_total"], rtol=1e-9)
+        assert int(fit["heldout_rows"].sum()) == s["rows"]
+        by = rec["arms"][arm]["by_source"]
+        assert (
+            np.isclose(by["all"]["chi2_per_row"], s["chi2_per_row"])
+            and by["star"]["all"]["n"] == 0
+        )
+        assert np.isclose(
+            sum(v["share"] for k, v in by["galaxy"].items() if k != "all" and v["n"]),
+            1.0,
+        )
+        assert ("better_than_ref" in by["all"]) == (arm == "learned")
     cal = rec["calibration"]["all"]
     assert (
         cal["n"] > 50 and abs(cal["median_ratio"] - 1.0) < 0.05
@@ -321,3 +334,56 @@ def test_select_units_fit_end_to_end(tmp_path, monkeypatch):
     assert (
         cs["scene_colours"]["ref"] == "b1.6"
     )  # no band near 2.15 um: colours against H instead
+
+    # the learned arm repeated from another start, into its own folder: the run's own results stay as they were
+    before = {f.name: f.stat().st_mtime_ns for f in out.iterdir() if f.is_file()}
+    rep = tmp_path / "repeat"
+    T.main(["fit", *base, "--arms", "learned@1", "learned@2", "--rounds", "1", "--steps", "2",
+            "--results-dir", str(rep)])  # fmt: skip
+    assert {
+        f.name: f.stat().st_mtime_ns for f in out.iterdir() if f.is_file()
+    } == before
+    rr = json.loads((rep / "scoreboard.json").read_text())
+    assert set(rr["scoreboard"]) == {"learned@1", "learned@2"}
+    ta, tb = (np.load(rep / f"model_learned@{k}.npz")["latent_logits"] for k in (1, 2))
+    assert ta.shape == tb.shape and not np.allclose(ta, tb)
+
+
+def test_source_summary_gives_every_source_one_vote():
+    """One bright star with a poor fit sets the summed chi2 per row; the medians and the paired score do not see it."""
+    n = 200
+    rows = np.full(n, 10)
+    chi2, null = np.full(n, 10.0), np.full(n, 1000.0)
+    ab, star = np.full(n, 19.5), np.zeros(n, bool)
+    ab[0], star[0], chi2[0], null[0] = 11.0, True, 1e6, 1e8
+    s = T.source_summary(chi2, null, rows, ab, star, ref=1.25 * chi2)
+    assert s["all"]["chi2_per_row"] > 100 and s["all"]["median_chi2_per_row"] == 1.0
+    assert s["share_of_top_1pct_sources"] > 0.99 and s["star"]["0-14"]["share"] > 0.99
+    assert np.isclose(s["galaxy"]["19-20"]["median_resid_frac"], 0.1)
+    assert s["all"]["better_than_ref"] == 1.0 and np.isclose(
+        s["all"]["median_chi2_ratio"], 0.8
+    )
+
+
+def test_jittered_start_is_smooth_and_seeded():
+    from learned_rest_frame import LearnedRestFrameSpectra
+    from smacs_templates import make_smacs_four_latent_spectral_model
+
+    def logits(seed):
+        m = LearnedRestFrameSpectra.from_templates(
+            make_smacs_four_latent_spectral_model()
+        )
+        a = m.latent_logits.detach().clone()
+        T.jitter_templates(m, 0.2, seed)
+        return (m.latent_logits.detach() - a).numpy(), m
+
+    d1, m = logits(1)
+    assert np.array_equal(d1, logits(1)[0]) and not np.allclose(d1, logits(2)[0])
+    assert 0.12 < d1[:, : m.n_cont].std() < 0.28 and not d1[:, m.n_cont :].any()
+    assert (
+        np.abs(np.diff(d1[:, : m.n_cont], axis=1)).max() < 0.1
+    )  # smooth over neighbouring kernels
+    assert T.parse_arm("learned@3") == ("learned", 3) and T.parse_arm("frozen") == (
+        "frozen",
+        0,
+    )
