@@ -19,6 +19,7 @@ from typing import Literal
 import torch
 from torch import Tensor
 
+from ..device import _as_tensor, _to
 from ..wcs.iau2006 import earth_pv_icrs
 from ..wcs.observed import (
     EarthOrientation,
@@ -175,9 +176,9 @@ def propagate_two_body(
         ``r0``, ``v0``, ``dt``, and ``mu`` via exact single-step implicit differentiation at the root.
     """
     r0_t = torch.as_tensor(r0)
-    v0_t = torch.as_tensor(v0, device=r0_t.device, dtype=r0_t.dtype)
-    dt_t = torch.as_tensor(dt, device=r0_t.device, dtype=r0_t.dtype)
-    mu_t = torch.as_tensor(mu, device=r0_t.device, dtype=r0_t.dtype)
+    v0_t = _as_tensor(v0, r0_t.dtype, r0_t.device)
+    dt_t = _as_tensor(dt, r0_t.dtype, r0_t.device)
+    mu_t = _as_tensor(mu, r0_t.dtype, r0_t.device)
 
     # Broadcast batch dimensions cleanly
     b_shape = torch.broadcast_shapes(r0_t.shape[:-1], v0_t.shape[:-1], dt_t.shape)
@@ -360,8 +361,8 @@ def bk_to_cartesian(
     ``alpha``, ``beta`` are tangent-plane radians; ``gamma`` is ``1 / z_obs`` (1/au);
     rates are per day. Matches ``faintrail.orbit_fit.state``.
     """
-    basis = tangent_basis(ra0_deg, dec0_deg).to(device=alpha.device, dtype=alpha.dtype)
-    obs0 = torch.as_tensor(obs0_au, device=alpha.device, dtype=alpha.dtype)
+    basis = _to(tangent_basis(ra0_deg, dec0_deg), alpha.device, alpha.dtype)
+    obs0 = _as_tensor(obs0_au, alpha.dtype, alpha.device)
     ones = torch.ones_like(alpha)
     g_inv = 1.0 / gamma
     pos_loc = torch.stack((alpha, beta, ones), dim=-1) * g_inv[..., None]
@@ -381,8 +382,8 @@ def cartesian_to_bk(
     obs0_au: Tensor,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Inverse of :func:`bk_to_cartesian`: ICRS ``(r0, v0)`` to Bernstein-Khushalani parameters."""
-    basis = tangent_basis(ra0_deg, dec0_deg).to(device=r0.device, dtype=r0.dtype)
-    obs0 = torch.as_tensor(obs0_au, device=r0.device, dtype=r0.dtype)
+    basis = _to(tangent_basis(ra0_deg, dec0_deg), r0.device, r0.dtype)
+    obs0 = _as_tensor(obs0_au, r0.dtype, r0.device)
     d_loc = torch.einsum("...ij,...j->...i", basis, r0 - obs0)
     v_loc = torch.einsum("...ij,...j->...i", basis, v0)
     z = d_loc[..., 2]
@@ -424,10 +425,10 @@ def predict_sky(
         :class:`OrbitPrediction` with full autograd support.
     """
     r0_t = torch.as_tensor(r0)
-    v0_t = torch.as_tensor(v0, device=r0_t.device, dtype=r0_t.dtype)
-    t0_t = torch.as_tensor(t0_mjd_tdb, device=r0_t.device, dtype=r0_t.dtype)
-    t_t = torch.as_tensor(t_mjd_tdb, device=r0_t.device, dtype=r0_t.dtype)
-    obs_p = torch.as_tensor(obs_pos_au, device=r0_t.device, dtype=r0_t.dtype)
+    v0_t = _as_tensor(v0, r0_t.dtype, r0_t.device)
+    t0_t = _as_tensor(t0_mjd_tdb, r0_t.dtype, r0_t.device)
+    t_t = _as_tensor(t_mjd_tdb, r0_t.dtype, r0_t.device)
+    obs_p = _as_tensor(obs_pos_au, r0_t.dtype, r0_t.device)
 
     dt = t_t - t0_t
     r, v = propagate_two_body(r0_t, v0_t, dt, mu=mu)
@@ -452,9 +453,7 @@ def predict_sky(
     rate_e = None
     rate_n = None
     if obs_vel_au_per_day is not None:
-        obs_v = torch.as_tensor(
-            obs_vel_au_per_day, device=r0_t.device, dtype=r0_t.dtype
-        )
+        obs_v = _as_tensor(obs_vel_au_per_day, r0_t.dtype, r0_t.device)
         # Apparent sky velocity including light-time factor 1 / (1 + u . v / c)
         w = v - obs_v
         du = (w - (w * u).sum(dim=-1, keepdim=True) * u) / delta[..., None]
