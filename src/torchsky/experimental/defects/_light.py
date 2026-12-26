@@ -121,12 +121,20 @@ def _along(bright: Tensor, row: Tensor, size: int) -> Tensor:
 
 def _across(profile: Tensor, places: Tensor, distance: Tensor) -> Tensor:
     """The profile at any distance: linear between the centres of the rings."""
+    return _mixed(profile, *_between(places, distance))
+
+
+def _between(places: Tensor, distance: Tensor) -> tuple[Tensor, Tensor]:
+    """The ring before each distance, and the share of the ring behind it."""
     places = places.to(distance.dtype)
     inner = (torch.searchsorted(places, distance.detach()) - 1).clamp(
         0, len(places) - 2
     )
     width = (places[inner + 1] - places[inner]).clamp_min(1e-3)
-    share = ((distance - places[inner]) / width).clamp(0, 1)
+    return inner, ((distance - places[inner]) / width).clamp(0, 1)
+
+
+def _mixed(profile: Tensor, inner: Tensor, share: Tensor) -> Tensor:
     return profile[inner] * (1 - share) + profile[inner + 1] * share
 
 
@@ -151,99 +159,97 @@ def measure_light(residual: Tensor, weight: Tensor, line: Line) -> Light:
     segment = row // path.segment
     count = (path.last - path.first) // path.segment + 1
     distance = away.abs()
-    edges = _rings(line.fwhm, reach).to(device)
-    ring = torch.bucketize(distance, edges[1:-1], right=True)
 
     def summed(size: int, index: Tensor, x: Tensor) -> Tensor:
         return torch.zeros(size, device=device).index_add_(0, index, x)
 
     # At 45 degrees the pixels keep their distances, and may leave a ring out.
-    number = summed(len(edges) - 1, ring, torch.ones_like(distance))
+    edges = _rings(line.fwhm, reach)
+    ring = torch.bucketize(distance, edges[1:-1].to(device), right=True)
+    rings = len(edges) - 1
+    number = summed(rings, ring, torch.ones_like(distance))
+    number, centre = torch.stack((number, summed(rings, ring, distance))).cpu()
     full = number > 0
-    ring = (full.cumsum(0) - 1)[ring]
-    number, edges = number[full], torch.cat((edges[:-1][full], edges[-1:]))
-    rings = len(number)
+    ring = (full.cumsum(0) - 1).to(device)[ring]
+    edges = torch.cat((edges[:-1][full], edges[-1:]))
+    centre = centre[full] / number[full]
+    rings, within = len(centre), int((centre <= _CORE * line.fwhm).sum())
+    centre = centre.to(device)
+    beyond = torch.arange(rings, device=device) >= within
+    # Where the pixels are on the profile of the line, and on that of a line on either side.
+    aside, far = 0.68 * reach, distance > 0.75 * reach
+    middle = _between(centre, distance)
+    sides = []
+    for side in (-aside, aside):
+        beside = (away - side).abs()
+        sides.append((_between(centre, beside), beside < aside / 2))
 
-    def along_it(
-        shape: Tensor, use: Tensor, excess: Tensor, sides: Tensor | None
-    ) -> tuple[Tensor, Tensor, Tensor] | None:
+    def by_row(shape: Tensor, use: Tensor, excess: Tensor) -> Tensor:
+        """One over the variance of the light over the profile, and the product of both, for
+        every row."""
         core = (shape > 0.05 * shape.max()) * use
         size = count * path.segment
         weights = summed(size, row, core * shape * shape)
-        if not bool((weights > 0).any()):
-            return None
-        ratio = summed(size, row, core * excess * shape) / weights.clamp_min(1e-6)
-        seen = weights > 0.3 * weights[weights > 0].median()
-        by_segment = (count, path.segment)
-        return _brightness(
-            ratio.view(by_segment),
-            weights.view(by_segment),
-            seen.view(by_segment),
-            sides,
-        )
+        return torch.stack((weights, summed(size, row, core * excess * shape)))
 
-    centre = summed(rings, ring, distance) / number
-    far = distance > 0.75 * reach
-    aside = 0.68 * reach
-    within = int((centre <= _CORE * line.fwhm).sum())
     profile = torch.exp(-0.5 * (distance / (line.fwhm / FWHM)) ** 2)
     bright = torch.full((count,), max(line.peak, 1e-3), device=device)
     error = bright
     level = torch.zeros(count, device=device)
-    fair = torch.ones(count * path.segment, dtype=torch.bool, device=device)
+    fair = torch.ones(count * path.segment, device=device)
     for round_ in range(_ROUNDS):
-        light = bright[segment] * profile
+        here = bright[segment]
+        light = here * profile
         if round_:
             use = used * (
                 (value - level[segment] - light).abs() < 4 * (1 + 0.25 * light)
             )
         else:
-            wings = bright[segment] * _wings(distance, line.fwhm)
+            wings = here * _wings(distance, line.fwhm)
             use = used * (value.abs() < 7 + 3 * torch.maximum(light, wings))
         # The level on both sides of each segment.
-        beside = summed(count, segment, use * far)
-        level = summed(count, segment, use * far * value) / beside.clamp_min(1)
-        known = beside > _LEVEL
-        level = torch.where(known, level, level[known].median() if known.any() else 0.0)
+        outside = use * far
+        beside = summed(count, segment, outside)
+        level = summed(count, segment, outside * value) / beside.clamp_min(1)
+        level = torch.where(beside > _LEVEL, level, torch.nan)
+        level = torch.where(level.isnan(), level.nanmedian().nan_to_num(), level)
         excess = value - level[segment]
         # Across: the brightness of every ring, by least squares.
         told = use * fair[row]
-        across = summed(rings, ring, told * bright[segment] * excess)
-        weights = summed(rings, ring, told * bright[segment] ** 2).clamp_min(1e-6)
+        across = summed(rings, ring, told * here * excess)
+        weights = summed(rings, ring, told * here**2).clamp_min(1e-6)
         across, across_error = across / weights, weights.rsqrt()
-        lost = torch.nonzero((across < 1.5 * across_error)[within:])
-        cut = within + int(lost[0, 0]) if len(lost) else rings - 1
-        across = torch.where(torch.arange(rings, device=device) < cut, across, 0.0)
-        across = _falling(across, within)
-        profile = _across(across, centre, distance)
+        lost = beyond & (across < 1.5 * across_error)
+        kept = lost.cumsum(0) == 0
+        kept[-1] = False
+        across = _falling(torch.where(kept, across, 0.0), within)
+        profile = _mixed(across, *middle)
         # Along: the brightness of every row, then of every segment. Before that, the same on
         # both sides, where there is no light: faint stars are on all three.
-        sides = [
-            along_it(
-                _across(across, centre, (away - side).abs())
-                * ((away - side).abs() < aside / 2),
-                used * (excess.abs() < 4),
-                excess,
-                None,
-            )
-            for side in (-aside, aside)
+        quiet = used * (excess.abs() < 4)
+        tables = [
+            by_row(_mixed(across, *place) * near, quiet, excess)
+            for place, near in sides
         ]
-        empty = [torch.stack(side[:2]) for side in sides if side is not None]
-        found = along_it(
-            profile,
-            use if round_ else used,
-            excess,
-            torch.cat(empty, 1) if empty else torch.zeros(2, 1, device=device),
+        tables.append(by_row(profile, use if round_ else used, excess))
+        # What has a number for every row, or less, is quicker on the CPU.
+        *others, own = torch.stack(tables).cpu()
+        empty = [_segments(other, path.segment, None) for other in others]
+        empty = [torch.stack(side[:2]) for side in empty if side is not None]
+        found = _segments(
+            own, path.segment, torch.cat(empty, 1) if empty else torch.zeros(2, 1)
         )
         if found is None:
             break
-        bright, error, fair = found
+        bright, error, fair = (
+            torch.cat(found).to(device).split((count, count, len(fair)))
+        )
     here = _along(bright, row, path.segment)
     mean = here * profile
-    radius = float(edges[min(cut, rings)])
+    radius = float(edges[int(kept.sum())])
     variance = (
         (error[segment] * profile) ** 2
-        + (here * _across(across_error, centre, distance)) ** 2
+        + (here * _mixed(across_error, *middle)) ** 2
         + (_MODEL * mean) ** 2
     )
     lit = (distance <= radius + 1) & (mean > 0)
@@ -292,19 +298,25 @@ def _falling(across: Tensor, within: int) -> Tensor:
     return torch.cat((across[:within], wings))
 
 
-def _brightness(
-    ratio: Tensor, weight: Tensor, seen: Tensor, sides: Tensor | None
+def _segments(
+    table: Tensor, segment: int, sides: Tensor | None
 ) -> tuple[Tensor, Tensor, Tensor] | None:
-    """Brightness of the segments, its error, and the rows without a star on them.
+    """Brightness of the segments, its error, and one for the rows without a star on them,
+    zero for the others.
 
     Args:
-        ratio: ``(S, R)`` light over profile for the ``R`` rows of each segment.
-        weight: ``(S, R)`` one over its variance.
-        seen: ``(S, R)`` Boolean, ``True`` for rows with enough pixels.
-        sides: ``(2, N)`` brightness and error of segments beside the trail. Their median
+        table: ``(2, N)``, for every row one over the variance of the light over the
+            profile, and the product of both.
+        segment: rows per segment.
+        sides: ``(2, M)`` brightness and error of segments beside the trail. Their median
             is what stars alone give, and their scatter shows by how much the errors are
             too small. ``None`` for such segments themselves, which stay as they are.
     """
+    weight, light = table.view(2, -1, segment)
+    if not bool((weight > 0).any()):
+        return None
+    ratio = light / weight.clamp_min(1e-6)
+    seen = weight > 0.3 * weight[weight > 0].median()
     empty, worse = 0.0, 1.0
     if sides is not None:
         light, error = sides[:, torch.isfinite(sides).all(0) & (sides[1] > 0)]
@@ -336,7 +348,7 @@ def _brightness(
     weight = torch.where(fair, 1 / variance, 0.0)
     total = weight.sum(1)
     mean = (ratio * weight).sum(1) / total.clamp_min(1e-6)
-    fair = (fair | ~seen).view(-1)
+    fair = (fair | ~seen).view(-1).to(ratio.dtype)
     if sides is None:
         return mean, total.rsqrt(), fair
     total, prior = total / worse, 1 / change

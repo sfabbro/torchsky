@@ -5,9 +5,11 @@ deprecation period. Nothing here is re-exported from a stable namespace.
 
 **Use.** :func:`find_defects` takes the image of one detector and gives :class:`Defects`:
 quality bits, the log odds of each pixel to be bad, and the light that trails add to the
-pixels under them. :func:`link_trails` follows the trails across the detectors of a camera.
-:func:`measure_crosstalk` finds the amplifiers that show copies of the bright stars of others,
-and :func:`crosstalk_light` tells :func:`find_defects` what that adds to each detector.
+pixels under them. :func:`find_defects_many` takes several images, and searches them side by
+side if they are on a GPU. :func:`link_trails` follows the trails across the detectors of a
+camera. :func:`measure_crosstalk` finds the amplifiers that show copies of the bright stars
+of others, and :func:`crosstalk_light` tells :func:`find_defects` what that adds to each
+detector.
 
 **The image is never changed.** A pixel that is flagged for nothing is lost, and one that is
 filled in pretends to be a measurement. So a fit gets three choices: leave the flagged
@@ -27,13 +29,15 @@ one amplifier is bright has one, of bounded size, on whether another one shows i
 
 **Conventions.** Positions are 0-indexed pixel centres, ``x`` along columns and ``y`` along
 rows. A mask is ``True`` for values to use. Brightness of a line is in units of the noise of
-the sky in one pixel, and the maps of :class:`Defects` are in the unit of the data. All work
-is done in single precision on the device of the image. :meth:`DefectNetwork.forward`,
-:func:`trail_light` and :meth:`Defects.restored` keep gradients.
+the sky in one pixel, and the maps of :class:`Defects` are in the unit of the data. Whatever
+has a number for every pixel stays on the device of the image, in single precision. The small
+sums and fits along a line are done on the CPU, in double precision.
+:meth:`DefectNetwork.forward`, :func:`trail_light` and :meth:`Defects.restored` keep
+gradients.
 
 **Promotion needs**: a comparison with other finders of cosmic rays and trails in
-``torchsky-harness``; a measured speed on a GPU; and a camera with thick detectors, with the
-network trained on its dark frames.
+``torchsky-harness``, and a camera with thick detectors, with the network trained on its
+dark frames.
 """
 
 from ._background import Amplifiers, Background
@@ -43,7 +47,7 @@ from ._crosstalk import (
     crosstalk_light,
     measure_crosstalk,
 )
-from ._defects import Defects, Detector, find_defects
+from ._defects import Defects, Detector, find_defects, find_defects_many
 from ._detector import Column
 from ._fit import Line, LineKind, Path
 from ._light import Light, trail_light
@@ -66,6 +70,7 @@ __all__ = [
     "Path",
     "crosstalk_light",
     "find_defects",
+    "find_defects_many",
     "link_trails",
     "measure_crosstalk",
     "trail_light",

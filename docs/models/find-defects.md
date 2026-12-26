@@ -289,13 +289,14 @@ for line in found.lines:
 
 ```python
 # fragment: lists with one entry per detector of an exposure
-from torchsky.experimental.defects import find_defects, link_trails
+from torchsky.experimental.defects import find_defects_many, link_trails
 
-found = [find_defects(i, d) for i, d in zip(images, detectors)]
+found = find_defects_many(images, detectors)
 found = link_trails(images, found, headers)
 ```
 
-The headers need an astrometric solution good to a few pixels. Those of raw or roughly
+`find_defects_many` finds on each image what `find_defects` finds there, and is faster on a
+GPU. The headers need an astrometric solution good to a few pixels. Those of raw or roughly
 calibrated images may be off by 15 to 60 pixels, and then pieces are missed. A trail with
 fewer than three pieces is dropped when it leads to the spike of a bright star on a
 neighbour.
@@ -320,8 +321,23 @@ On Linux, start these processes with `MALLOC_MMAP_MAX_=0` and
 `MALLOC_TRIM_THRESHOLD_=8589934592` in their environment. They then keep the memory of one
 image for the next one instead of giving it back, which saves about 15% of the time.
 
-On a GPU, leave the network out: `find_defects` puts it where the image is, in half
-precision.
+On a GPU, leave the network out: it is put where the images are, in half precision. Give
+`find_defects_many` all detectors of an exposure at once. The search for trails consists of
+many small steps, and to hand such a step to a GPU takes longer than to do it. So eight
+images are searched side by side, and one that is done makes room for the next. If there is
+memory for more, set `together` to a larger number. This is what it takes for an exposure of
+40 detectors of 4612 × 2048 pixels, on three sevenths of an H100:
+
+| Images searched side by side | Time to find | Memory beside the images |
+|---|---|---|
+| 1 | 7.9 s | 1.9 GB |
+| 4 | 5.2 s | 3.4 GB |
+| 8, the default | 4.2 s | 5.6 GB |
+| 16 | 3.8 s | 9.3 GB |
+| 40 | 3.5 s | 18 GB |
+
+With reading and linking, a process with one CPU thread takes 5.3 s for the exposure. Two
+processes on the same GPU take 3.9 s for each exposure, and more of them gain little.
 
 ## Accuracy
 
