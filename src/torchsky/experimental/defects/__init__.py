@@ -36,8 +36,8 @@ sums and fits along a line are done on the CPU, in double precision.
 gradients.
 
 **Promotion needs**: a comparison with other finders of cosmic rays and trails in
-``torchsky-harness``; a measured speed of :func:`find_defects_many` on a GPU; and a camera
-with thick detectors, with the network trained on its dark frames.
+``torchsky-harness``, and a camera with thick detectors, with the network trained on its
+dark frames.
 """
 
 from ._background import Amplifiers, Background

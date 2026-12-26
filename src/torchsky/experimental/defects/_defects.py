@@ -395,8 +395,8 @@ def find_defects_many(
         threshold: probability from which a pixel is flagged as a cosmic ray or a bad one.
         trails: whether to look for trails.
         together: number of images that are searched side by side. If not given, one on a CPU,
-            where more of them gain nothing, and eight on a GPU. Each takes 0.4 GB of memory
-            at 4612 x 2048 pixels.
+            where more of them gain nothing, and eight on a GPU. Of 4612 x 2048 pixels, one
+            needs 2 GB of its memory and each further one half a GB.
 
     Returns:
         The defects of each image, on its device.

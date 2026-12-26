@@ -324,9 +324,20 @@ image for the next one instead of giving it back, which saves about 15% of the t
 On a GPU, leave the network out: it is put where the images are, in half precision. Give
 `find_defects_many` all detectors of an exposure at once. The search for trails consists of
 many small steps, and to hand such a step to a GPU takes longer than to do it. So eight
-images are searched side by side, and one that is done makes room for the next. Each of them
-takes 0.4 GB of memory at 4612 × 2048 pixels. If there is more, set `together` to a larger
-number.
+images are searched side by side, and one that is done makes room for the next. If there is
+memory for more, set `together` to a larger number. This is what it takes for an exposure of
+40 detectors of 4612 × 2048 pixels, on three sevenths of an H100:
+
+| Images searched side by side | Time to find | Memory beside the images |
+|---|---|---|
+| 1 | 7.9 s | 1.9 GB |
+| 4 | 5.2 s | 3.4 GB |
+| 8, the default | 4.2 s | 5.6 GB |
+| 16 | 3.8 s | 9.3 GB |
+| 40 | 3.5 s | 18 GB |
+
+With reading and linking, a process with one CPU thread takes 5.3 s for the exposure. Two
+processes on the same GPU take 3.9 s for each exposure, and more of them gain little.
 
 ## Accuracy
 
