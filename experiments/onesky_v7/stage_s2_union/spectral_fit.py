@@ -472,12 +472,15 @@ def fit_population(
     anchors: dict[int, float] | None = None,
     init: dict[str, torch.Tensor] | None = None,
     start_sne: SpectralNormalEq | None = None,
+    gauge_ref: Any = None,
     log=print,
 ) -> dict[str, Any]:
     """`learned_rest_frame.fit_population` on spectral normal equations: rounds of grid sweep + polish (the
     templates learn when `cfg.learn_templates` and the model is learnable), then a sweep + polish with the
     templates frozen. `cfg.start == 'deblended'` needs `start_sne` (`spectral_normal_eq.deblended_normal_eq`):
-    every atom starts at its optimum with every neighbour free."""
+    every atom starts at its optimum with every neighbour free. The shift gauge is registered on
+    `gauge_ref` (default: `model` as it starts), so a fit started from perturbed templates keeps the reference
+    of the unperturbed ones."""
     cfg = cfg or PopulationFitConfig()
     dev, dt = sne.v.device, sne.v.dtype
     N, K = sne.n_atoms, model.K
@@ -507,7 +510,11 @@ def fit_population(
     else:
         raise ValueError(f"start must be 'zero' or 'deblended', not {cfg.start!r}")
     learn = cfg.learn_templates and isinstance(model, LearnedRestFrameSpectra)
-    gauge = ShiftGauge.from_model(model) if (learn and cfg.gauge > 0) else None
+    gauge = (
+        ShiftGauge.from_model(model if gauge_ref is None else gauge_ref)
+        if (learn and cfg.gauge > 0)
+        else None
+    )
     rng = np.random.default_rng(cfg.seed)
     cols = sne.colours()
     hist: list[dict[str, Any]] = []

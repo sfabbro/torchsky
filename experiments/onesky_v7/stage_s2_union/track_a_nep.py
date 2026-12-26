@@ -409,10 +409,11 @@ def unit_scales(stats, prior=None) -> tuple[list[np.ndarray], tuple[float, float
 
 
 def _shards(
-    files: list[Path], scales: list[np.ndarray], n_atoms: int, size: int, device: str
-):
+    files: list[Path], scales: list[np.ndarray], n_atoms: int, size: int, device: str,
+    owners: list[int] | None = None,
+):  # fmt: skip
     """Pair systems of `size` frames at a time, each unit's rows divided by the square root of its cell's
-    variance scale."""
+    variance scale. `owners` collects each unit's owner atom, in the systems' unit order."""
     from pair_system import build_pair_system
 
     for i in range(0, len(files), size):
@@ -426,6 +427,8 @@ def _shards(
                 r = 1.0 / math.sqrt(float(s))
                 u["L"], u["y"] = u["L"] * r, u["y"] * r
             units += us
+            if owners is not None:
+                owners += [int(u["cell"]) for u in us]
             names.append(name)
             chi2.append(float(sum(u["chi2"] / s for u, s in zip(us, sc))))
             npix.append(st["n_pix"])
@@ -456,9 +459,10 @@ def build_equations(files, scales, n_atoms, ln_lam, d_ln, *, shard: int, device:
 
 
 def heldout_system(files, scales, n_atoms, device):
-    """All held-out units as one pair system (scaled), for scoring."""
-    systems = list(_shards(files, scales, n_atoms, len(files), device))
-    return systems[0] if systems else None
+    """All held-out units as one pair system (scaled), for scoring, and each unit's owner atom."""
+    owners: list[int] = []
+    systems = list(_shards(files, scales, n_atoms, len(files), device, owners))
+    return (systems[0], np.array(owners, np.int64)) if systems else (None, None)
 
 
 def specz_truth(a: argparse.Namespace, scene: Scene) -> dict[str, Any]:
@@ -757,14 +761,113 @@ def run_calibrate(a: argparse.Namespace) -> None:
     log(f"wrote {out / a.cal_name}")
 
 
+def parse_arm(arm: str) -> tuple[str, int]:
+    """ "learned@2" -> ("learned", 2): the arm repeated from another start; without @, start 0 (the run's own)."""
+    base, _, k = arm.partition("@")
+    return base, int(k) if k else 0
+
+
+def jitter_templates(model, amp: float, seed: int, corr_ln: float = 0.3) -> None:
+    """Multiply each latent's continuum by exp(g), g a smooth random function of ln(rest wavelength) with
+    standard deviation `amp` and correlation length `corr_ln`: another start for the learned templates."""
+    if getattr(model, "parameterization", "direct") != "direct":
+        raise SystemExit("a start @K needs --parameterization direct")
+    u = model.comb_centers[: model.n_cont].detach().cpu().numpy()
+    C = np.exp(-0.5 * ((u[:, None] - u[None]) / corr_ln) ** 2)
+    val, vec = np.linalg.eigh(C)
+    white = np.random.default_rng(seed).normal(size=(model.K, u.size))
+    g = amp * (white * np.sqrt(np.clip(val, 0.0, None))) @ vec.T
+    with torch.no_grad():
+        lg = model.latent_logits
+        lg[:, : model.n_cont] += torch.as_tensor(g, dtype=lg.dtype, device=lg.device)
+
+
+AB_BINS = ((0, 14), (14, 16), (16, 18), (18, 19), (19, 20), (20, 21), (21, 99))
+
+
+def ab_mag(flux: np.ndarray) -> np.ndarray:
+    """AB magnitude of a flux in the fit's unit (MJy/sr arcsec^2 = 23.5045 uJy)."""
+    f = np.asarray(flux, np.float64)
+    return np.where(
+        f > 0, -2.5 * np.log10(np.maximum(f, 1e-300) * 23.5045 / 3.631e9), np.inf
+    )
+
+
+def source_summary(chi2, null, rows, ab, star, ref=None) -> dict[str, Any]:
+    """Held-out error source by source: `chi2`, `null` (||y||^2) and `rows` summed over the cells each fitted
+    atom owns, by class and AB magnitude. chi2_per_row and share (of the total chi2) follow the sums, which a
+    few bright sources can set; median_chi2_per_row and median_resid_frac = sqrt(chi2 / null) (the residual as
+    a fraction of the light) give every source one vote. With `ref` (the frozen arm's chi2): the fraction of
+    sources this arm predicts better, and the median chi2 ratio."""
+    has = rows > 0
+    total = max(float(chi2[has].sum()), 1e-300)
+
+    def summ(m: np.ndarray) -> dict[str, Any]:
+        m = m & has
+        if not m.any():
+            return {"n": 0}
+        c, r = chi2[m], rows[m]
+        out = {"n": int(m.sum()), "chi2_per_row": float(c.sum() / r.sum()), "share": float(c.sum() / total),
+               "median_chi2_per_row": float(np.median(c / r)),
+               "median_resid_frac": float(np.median(np.sqrt(c / np.maximum(null[m], 1e-300))))}  # fmt: skip
+        if ref is not None:
+            out["better_than_ref"] = float(np.mean(c < ref[m]))
+            out["median_chi2_ratio"] = float(np.median(c / np.maximum(ref[m], 1e-300)))
+        return out
+
+    order = np.sort(chi2[has])[::-1]
+    top = max(1, int(math.ceil(0.01 * order.size)))
+    return {
+        "all": summ(has),
+        "share_of_top_1pct_sources": float(order[:top].sum() / total),
+        **{c: {"all": summ(cm), **{f"{lo:g}-{hi:g}": summ(cm & (ab >= lo) & (ab < hi)) for lo, hi in AB_BINS}}
+           for c, cm in (("star", star), ("galaxy", ~star))},
+    }  # fmt: skip
+
+
+def specz_by_ab(per_atom: list[dict[str, Any]], ab: np.ndarray) -> dict[str, Any]:
+    """Spec-z bias, NMAD and outlier fraction (|dz| > 0.15) of the matched galaxies (z > 0.05) by AB."""
+    p = [q for q in per_atom if q["z_spec"] > 0.05]
+    d = np.array([(q["z_hat"] - q["z_spec"]) / (1.0 + q["z_spec"]) for q in p])
+    m = np.array([ab[q["atom"]] for q in p])
+    out = {}
+    for lo, hi in AB_BINS:
+        e = d[(m >= lo) & (m < hi)] if d.size else d
+        if e.size:
+            med = float(np.median(e))
+            out[f"{lo:g}-{hi:g}"] = {"n": int(e.size), "bias": med, "nmad": float(1.4826 * np.median(np.abs(e - med))),
+                                     "outliers": float(np.mean(np.abs(e) > 0.15))}  # fmt: skip
+    return out
+
+
+def _source_lines(arm: str, s: dict[str, Any], zb: dict[str, Any]) -> list[str]:
+    lines = [
+        f"[sources] {arm}: top 1% of sources hold {s['share_of_top_1pct_sources']:.0%} of the held-out chi2"
+    ]
+    for c in ("star", "galaxy"):
+        for k, v in s[c].items():
+            if v["n"]:
+                vs = (f", better than frozen {v['better_than_ref']:.0%} (chi2 ratio {v['median_chi2_ratio']:.3f})"
+                      if "better_than_ref" in v else "")  # fmt: skip
+                lines.append(f"[sources] {arm} {c} AB {k}: n {v['n']}, chi2/row {v['chi2_per_row']:.2f} (median "
+                             f"{v['median_chi2_per_row']:.2f}), share {v['share']:.0%}, residual {v['median_resid_frac']:.1%}{vs}")  # fmt: skip
+    if zb:
+        lines.append(f"[sources] {arm} spec-z by AB: " + "; ".join(
+            f"{k} n {v['n']} nmad {v['nmad']:.3f} out {v['outliers']:.0%} bias {v['bias']:+.3f}" for k, v in zb.items()))  # fmt: skip
+    return lines
+
+
 def run_fit(a: argparse.Namespace) -> None:
     import spectral_fit as sf
     from learned_rest_frame import LearnedRestFrameSpectra, PopulationFitConfig
     from smacs_templates import make_smacs_four_latent_spectral_model
     from specz_xmatch import match_atoms_to_specz, redshift_scores
+    from pair_system import pair_responses
     from spherex_joint_operator import make_shared_ln_lambda_grid
 
     out = Path(a.out)
+    res = Path(a.results_dir) if a.results_dir else out
+    res.mkdir(parents=True, exist_ok=True)
     dev = a.device
     f64 = torch.float64
     sel = _selection(out)
@@ -804,7 +907,9 @@ def run_fit(a: argparse.Namespace) -> None:
     )
     log(f"normal equations: {sne.n_pairs} pairs, {sne.n_rows} rows, {int(sne.bi.numel()) - N} blend blocks, "
         f"band {tuple(sne.band.shape)} ({sne.band.numel() * 8 / 1e9:.2f} GB), {time.perf_counter() - t0:.0f} s")  # fmt: skip
-    ho = heldout_system(ho_files, sc_ho, N, dev)
+    ho, ho_owner = heldout_system(ho_files, sc_ho, N, dev)
+    ab = ab_mag(fit_prior(kept, np.full(N, 1.6))[0])
+    star = np.asarray(scene.is_star, bool)[kept]
     log(f"held-out: {ho.n_pairs if ho else 0} pairs in {ho.n_units if ho else 0} units")
     truth = specz_truth(a, scene)
     matches = match_atoms_to_specz(scene.xy_arcsec[kept], truth, ra0_deg=scene.ra0, dec0_deg=scene.dec0,
@@ -828,9 +933,19 @@ def run_fit(a: argparse.Namespace) -> None:
     def heldout_score(model, fit) -> dict[str, Any]:
         if ho is None:
             return {}
-        e = sf.pair_chi2(model, ho, fit["z"], fit["tau"], fit["w"], **kw).cpu().numpy()
+        with torch.no_grad():
+            s = sf.spectra(model, fit["z"], fit["tau"], **kw)
+            S = pair_responses(s, ln_lam, d_ln, ho.atom, ho.c, ho.sig)
+            r2 = ho.residual(ho.fluxes(S, fit["w"])) ** 2
+        e = torch.bincount(ho.row_exp, r2, minlength=ho.n_exp).cpu().numpy()
         y2 = float((ho.y * ho.y).sum())
         rows = torch.bincount(ho.row_exp, minlength=ho.n_exp).cpu().numpy()
+        own = torch.as_tensor(ho_owner, device=r2.device)[ho.row_unit]
+        per_source.update(
+            chi2=torch.bincount(own, r2, minlength=N).cpu().numpy(),
+            null=torch.bincount(own, ho.y * ho.y, minlength=N).cpu().numpy(),
+            rows=torch.bincount(own, minlength=N).cpu().numpy(),
+        )
         return {
             "chi2_per_row": float(e.sum() / max(rows.sum(), 1)),
             "null_per_row": y2 / max(rows.sum(), 1),
@@ -844,20 +959,29 @@ def run_fit(a: argparse.Namespace) -> None:
     record: dict[str, Any] = {"args": vars(a), "n_atoms": N, "n_train": len(tr_files), "n_heldout": len(ho_files),
                               "var_scale_prior": list(prior_sc), "var_scales": scale_info, "calibration": cal, "n_specz_matched": len(matches), "arms": {}}  # fmt: skip
     densities: dict[str, np.ndarray] = {"u": u_grid.cpu().numpy()}
+    per_source: dict[str, np.ndarray] = {}
+    frozen_chi2 = None
     for arm in a.arms:
         t_arm = time.perf_counter()
+        base, start_k = parse_arm(arm)
+        if start_k and base != "learned":
+            raise SystemExit(f"{arm}: only the learned arm repeats from another start")
         log(f"=== arm {arm} ===")
-        if arm == "frozen":
+        per_source.clear()
+        if base == "frozen":
             model = hand()
             fit = sf.fit_population(model, sne, cfg=PopulationFitConfig(learn_templates=False, **common),
                                     start_sne=start, log=log, **kw)  # fmt: skip
             z_score, score = fit["z"], heldout_score(model, fit)
-        elif arm == "learned":
+        elif base == "learned":
             model = learned_model()
+            if start_k:
+                jitter_templates(model, a.start_jitter, start_k)
             fit = sf.fit_population(model, sne, cfg=PopulationFitConfig(learn_templates=True, gauge=a.gauge,
-                                    **common), start_sne=start, log=log, **kw)  # fmt: skip
+                                    seed=start_k, **common), start_sne=start, gauge_ref=learned_model(), log=log,
+                                    **kw)  # fmt: skip
             z_score, score = fit["z"], heldout_score(model, fit)
-        elif arm == "learned_anchored":
+        elif base == "learned_anchored":
             if len(known) < 2 * a.folds:
                 log(
                     f"skip {arm}: {len(known)} spec-z matches is too few for {a.folds} folds"
@@ -867,18 +991,24 @@ def run_fit(a: argparse.Namespace) -> None:
                 learn_templates=True, gauge=0.0, **common), n_folds=a.folds, start_sne=start, log=log, **kw)  # fmt: skip
             z_score = cf["z"]
             # held-out scores from refits without anchors on each fold's templates (no spec-z used)
-            rows = []
+            rows, folds_ps = [], []
             for fi, ft in enumerate(cf["fits"]):
                 m = ft["model"]
                 refit = sf.fit_population(m, sne, cfg=PopulationFitConfig(learn_templates=False, **common),
                                           start_sne=start, log=log, **kw)  # fmt: skip
                 rows.append(heldout_score(m, refit))
+                folds_ps.append({k: v.copy() for k, v in per_source.items()})
                 densities[f"{arm}_fold{fi}"] = (
                     m.rest_density(u_grid).detach().cpu().numpy()
                 )
             score = (
                 {k: float(np.mean([r[k] for r in rows])) for k in rows[0]}
                 if rows and rows[0]
+                else {}
+            )
+            per_source.update(
+                {k: np.mean([f[k] for f in folds_ps], 0) for k in folds_ps[0]}
+                if folds_ps[0]
                 else {}
             )
             model, fit = cf["fits"][0]["model"], cf["fits"][0]
@@ -893,13 +1023,26 @@ def run_fit(a: argparse.Namespace) -> None:
         rec = {"heldout": score, "specz": {k: v for k, v in sz.items() if k != "per_atom"},
                "specz_per_atom": sz.get("per_atom", []), "wall_s": time.perf_counter() - t_arm}  # fmt: skip
         if (
-            arm == "frozen"
+            base == "frozen"
         ):  # the hand templates as the learned arms start from them (same grid, same norm)
             densities[arm] = learned_model().rest_density(u_grid).detach().cpu().numpy()
-        elif arm == "learned":
+        elif base == "learned":
             densities[arm] = model.rest_density(u_grid).detach().cpu().numpy()
-        np.savez(out / f"fit_{arm}.npz", kept=kept, z=zs, tau=fit["tau"].detach().cpu().numpy(),
-                 w=fit["w"].detach().cpu().numpy())  # fmt: skip
+            np.savez(
+                res / f"model_{arm}.npz",
+                **{k: v.detach().cpu().numpy() for k, v in model.state_dict().items()},
+            )
+        if per_source:
+            if base == "frozen":
+                frozen_chi2 = per_source["chi2"].copy()
+            rec["by_source"] = source_summary(**per_source, ab=ab, star=star,
+                                              ref=None if base == "frozen" else frozen_chi2)  # fmt: skip
+            rec["specz_by_ab"] = specz_by_ab(rec["specz_per_atom"], ab)
+            for line in _source_lines(arm, rec["by_source"], rec["specz_by_ab"]):
+                log(line)
+        np.savez(res / f"fit_{arm}.npz", kept=kept, z=zs, tau=fit["tau"].detach().cpu().numpy(),
+                 w=fit["w"].detach().cpu().numpy(), ab=ab, is_star=star,
+                 **{f"heldout_{k}": v for k, v in per_source.items()})  # fmt: skip
         record["arms"][arm] = rec
         g = rec["specz"].get("galaxies", {})
         board[arm] = {"heldout_chi2_per_row": score.get("chi2_per_row"), "heldout_null_per_row": score.get("null_per_row"),
@@ -907,8 +1050,8 @@ def run_fit(a: argparse.Namespace) -> None:
                       "specz_bias": g.get("median_dz")}  # fmt: skip
         log(f"{arm}: {json.dumps(board[arm])} ({rec['wall_s']:.0f} s)")
         record["scoreboard"] = board
-        (out / "scoreboard.json").write_text(json.dumps(record, indent=1, default=str))
-        np.savez(out / "templates.npz", **densities)
+        (res / "scoreboard.json").write_text(json.dumps(record, indent=1, default=str))
+        np.savez(res / "templates.npz", **densities)
     for arm, r in board.items():
         log(f"[scoreboard] {arm}: held-out chi2/row {r['heldout_chi2_per_row']} (null {r['heldout_null_per_row']}); "
             f"spec-z n {r['specz_n']} nmad {r['specz_nmad']} outliers {r['specz_outliers']} bias {r['specz_bias']}")  # fmt: skip
@@ -943,9 +1086,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--shard-frames", type=int, default=256)
-    ap.add_argument(
-        "--arms", nargs="+", default=["frozen", "learned", "learned_anchored"]
-    )
+    ap.add_argument("--arms", nargs="+", default=["frozen", "learned", "learned_anchored"],
+                    help="learned@K repeats the learned arm from another start (jittered templates, seed K)")  # fmt: skip
+    ap.add_argument("--start-jitter", type=float, default=0.2,
+                    help="learned@K: standard deviation of the start's smooth ln-density perturbation")  # fmt: skip
+    ap.add_argument("--results-dir", default="",
+                    help="fit: where fits, templates and scoreboard go (default --out, which holds the units)")  # fmt: skip
     ap.add_argument("--rounds", type=int, default=4)
     ap.add_argument("--steps", type=int, default=300)
     ap.add_argument("--roughness", type=float, default=1.0)
