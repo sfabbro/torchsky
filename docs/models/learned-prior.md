@@ -46,13 +46,15 @@ went into them.
 3. **One exact solve.** The result is compared with the data through the blur of every
    exposure, with the photon noise of the light found. It may move by the error that the
    first network states, and a source as a whole by about a third of its light.
-4. **The error.** The second network says how much of this last step to take in every
-   cell, and how wrong the solve is. The error of the result goes from the one that the
-   first network states to that one, just as the sky does.
-5. **The errors that cells share.** The third network says how wrong the mean light of
-   squares of 2, 4, 8 and more cells is. It hears three numbers of a square: its width in
-   blurs, how much the exposures tell of it, and how bright it is. The errors of all sizes
-   together give the error of [any other sum](#measure-an-aperture-or-a-shape).
+   The second network says how much of this step to take in every cell.
+4. **The error.** The third network says how wrong every cell is, and the mean light of
+   squares of 2, 4, 8 and more cells. It hears how much the exposures tell of a square, how
+   bright it is, and how far the last solve went there. The errors of all sizes together
+   give the error of [any other sum](#measure-an-aperture-or-a-shape).
+
+The error had two teachers. One is the sky itself: what noise leaves in a sum of its light
+is how much this sum grows if the data get a little more of it. The other is exposures that
+the sky has not seen. They show what a wrong blur and shared noise add.
 
 Bands are told apart by a short description of the instrument alone: wavelength, width of
 the filter, blur and noise. So the networks also take filters and telescopes that they
@@ -340,6 +342,8 @@ exposures differ.
 - **A background of about zero.** Take it out before you gather.
 - **The photon noise.** Set `photon`, the variance that a unit of light adds, and give the
   variance without the light of the sources.
+- **Cells of about 0.3 times the sharpest blur.** That is the full width at half maximum of
+  the blur of the sharpest filter. All networks were taught on such cells.
 
 ## Pitfalls
 
