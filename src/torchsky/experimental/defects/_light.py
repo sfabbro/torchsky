@@ -17,7 +17,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from ._detector import FWHM, MAD_TO_SIGMA
+from ..._robust import MAD_TO_SIGMA
+from ._detector import FWHM
 
 if TYPE_CHECKING:
     from ._fit import Line
