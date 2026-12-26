@@ -273,7 +273,7 @@ record = gather(exposures, target, sky=sky)
   the means over small squares of the sky too, and so finds light that is too faint in every
   single value, such as the wings of a satellite's trail or a bad column. Make a new sky
   afterwards, as above. The one before still holds a part of every ray, and a record about it
-  would keep about a tenth of that.
+  would keep about 2% of that. This is enough for a false source where a ray was bright.
 - **One call for each date.** A source that the sky does not know yet stays, because the
   other exposures show it too. So the exposures of a call must see the same sky, and those of
   [another date](#find-what-changed) may not.
