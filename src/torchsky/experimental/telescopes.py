@@ -164,10 +164,14 @@ class _Detector:
 
     def number(self, key: str) -> Any:
         """What the formula of a line comes to, a number or an image. It may be another one
-        for each filter."""
+        for each filter, or for what a word of the headers says."""
         formula = self.entry[key]
         if isinstance(formula, Mapping):
-            formula = formula[self.filter]
+            word, ways = next(iter(formula.items()))
+            if isinstance(ways, Mapping):
+                formula = _way(ways, str(self(word)))
+            else:
+                formula = formula[self.filter]
         return value(formula, self)
 
     @cached_property
@@ -283,6 +287,10 @@ class _Detector:
         return _Values(above * unit, variance * unit**2, mask, light * unit, doubt)
 
     def exposure(self, values: _Values, wcs: WCS, response: Response) -> Exposure:
+        pointing, gain = (
+            float(self.number(k)) if k in self.entry else None
+            for k in ("pointing_error", "gain_error")
+        )
         return Exposure(
             values.data,
             values.variance,
@@ -294,8 +302,8 @@ class _Detector:
             photon=values.light,
             doubt=values.doubt,
             passband=self.passband,
-            pointing_error=self.entry.get("pointing_error"),
-            gain_error=self.entry.get("gain_error"),
+            pointing_error=pointing,
+            gain_error=gain,
         )
 
     def _flags(self, shape: torch.Size) -> tuple[Tensor, Tensor | None]:
@@ -337,6 +345,14 @@ class _Detector:
 
 def _word(header: Mapping[str, Any], key: str) -> str:
     return str(header.get(key, "")).strip().upper()
+
+
+def _way(ways: Mapping[str, Any], said: str) -> Any:
+    """The first line whose pattern fits what a header says."""
+    for like, line in ways.items():
+        if fnmatchcase(said.strip().upper(), like.upper()):
+            return line
+    raise ValueError(f"the table of instruments has no line for {said!r}")
 
 
 def _first(entry: Entry) -> Any:
