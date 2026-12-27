@@ -485,6 +485,10 @@ The exposures need the same pointing to that accuracy, so
 them. The errors count the noise and [what a wrong blur does](#state-the-error-of-a-blur).
 They grow where the middle of a star is missing, for example because it was saturated.
 
+An exposure still follows the brightest star in its field a little, by 4 to 5% of the star's
+motion where the field is an arcminute wide. The galaxies around it then seem to go the other
+way. Their mean motion should be zero, so take it off all motions.
+
 Where the blur of a date is not quite what its table says, all sources of a small field seem
 to change their light by the same share. Compare a source with the many around it before you
 call it variable.
@@ -572,7 +576,7 @@ for tile, some in where.items():
 | Step | Error | What to do |
 |---|---|---|
 | Reading a sky between cells | 0.05% with three cells across the blur; [`read_error`](../reference/experimental-record.md#torchsky.experimental.record.Record.read_error) gives it for yours | Plan smaller cells |
-| Adding values to the sums | About 1% of a source | Gather a second time with `sky=`; the error then acts only on the difference from this sky |
+| Sharing values between cells, which blurs the light a little | A sky lacks 2% of the light in the middle of a star with 2.2 cells across the blur, 0.8% with 3 | Gather a second time with `sky=`; the error then acts only on the difference from this sky. `detect`, `measure` and `motion` allow for it |
 | Adding variances that hold the photon noise of a bright source, which change fast from pixel to pixel | The stated error of its flux is up to 7% too small with 3.2 cells across the blur, 2% with 4.5 | Tell this noise as `photon`, or plan smaller cells |
 | Writing blurs with shared kernels | At most 0.1% (root sum of squares) | None |
 | Turning and scaling the blur at one point of the detector | The change of pixel scale over the detector, often below 1% | Add tables with coefficients |
