@@ -1415,6 +1415,9 @@ class Record:
             point source on every cell. ``None`` stands for zeros.
         passband: pivot wavelength and width of the filter of each band, in micron, or
             ``None`` where the exposures do not say it.
+        grain: ``(B, 1, H, W)``, what one photon adds to the sums of a cell, in a record
+            whose weights count the photons of a sky already (see :meth:`residual`). A
+            change has a second map, for the photons of the earlier date.
     """
 
     target: Target
@@ -1427,6 +1430,7 @@ class Record:
     about: Tensor | None = None
     misplaced: Tensor | None = None
     passband: tuple[tuple[float, float] | None, ...] | None = None
+    grain: Tensor | None = None
 
     def _noise_or_zeros(self) -> Tensor:
         if self.noise is None:
@@ -1448,6 +1452,7 @@ class Record:
             None if self.about is None else self.about[one],
             None if self.misplaced is None else self.misplaced[one],
             None if self.passband is None else self.passband[one],
+            None if self.grain is None else self.grain[one],
         )
 
     def _each(self) -> Iterator[Record]:
@@ -1513,7 +1518,18 @@ class Record:
             data=self.data * less,
             weight=self.weight * less[:, None],
             noise=noise * noise.new_tensor([1.0, 0.0, 1.0]),
+            grain=noise[:, 1, None, None, None] * less,
         )
+
+    def _grains(self) -> Tensor:
+        """What one photon that comes, and one that is missing, add to the sums of every
+        cell or, with their signs turned, take from them: ``(B, 2, H, W)`` or one number for
+        all cells. A sky without light has no photons to miss."""
+        if self.grain is None:
+            grain = self._noise_or_zeros()[:, 1, None, None, None]
+        else:
+            grain = self.grain
+        return F.pad(grain, (0, 0, 0, 0, 0, 2 - grain.shape[1]))
 
     def _weighed(self, sky: Sky | None) -> Record:
         """The record with the photon noise of the light, and with what the errors of the
@@ -1605,8 +1621,13 @@ class Record:
             gain = torch.where(noise > 0, light / noise.where(noise > 0, 1), 0)
         data, weight = data * gain[:, None], weight * (gain * light)[:, None, None]
         wrong = [r.misplaced for r in (new, old) if r.misplaced is not None]
+        ends = [m * r._grains()[:, :1] for m, r in ((mine, new), (other, old))]
         return replace(
-            new, data=data, weight=weight, misplaced=sum(wrong) if wrong else None
+            new,
+            data=data,
+            weight=weight,
+            misplaced=sum(wrong) if wrong else None,
+            grain=torch.cat(ends, 1) * gain[:, None],
         )
 
     def coadd(self, band: str, fwhm_arcsec: float) -> tuple[Tensor, Tensor]:
@@ -1664,8 +1685,14 @@ class Record:
 
         This is the best test for an isolated source. Its flux takes no account of
         neighbours: ask for sources ``beside`` each other, or pass the positions to
-        :meth:`measure` for that. The photon noise of the sky that the record was gathered
-        about counts, and so do the errors of the blurs.
+        :meth:`measure` for that.
+
+        The ratio ``snr`` tells how rare it is that a sky without the source shows as much
+        light: as rare as this ratio is in normal noise. With few photons in the area of the
+        blur, as in X-rays, that takes more light than ``snr`` times the error. The photons
+        of all other light that the record was gathered about count as noise, those of the
+        source do not, and the errors of the blurs count too. For the error of a flux ask
+        :meth:`measure`.
 
         Args:
             band: the filter.
@@ -1683,55 +1710,41 @@ class Record:
         Returns:
             ``ra_deg``, ``dec_deg``, ``flux`` and ``snr``, brightest first.
         """
-        r = self._select(band)._beyond(None)
-        signal = _Blur(r.kernel, self.target.shape).back(r.data)[0]
-        signal = -signal if negative else signal
-        norm = _curvature(_curve(r.weight, r.kernel), r.kernel)[0]
-        least = _ROUNDING * float(norm.max())
-        ratio = signal / norm.clamp(min=_tiny(norm)).sqrt()
-        ratio = torch.where(norm > least, ratio, 0.0)
-        # between the cells it is higher, but never twice as high
-        peak = _tops(ratio) & (ratio > snr / 2)
-        peak[[0, -1]] = False
-        peak[:, [0, -1]] = False
-        maps = [signal, norm.clamp(min=max(least, _tiny(norm)))]
-        if r.misplaced is not None:
-            maps.append(r.misplaced[0].clamp(min=_tiny(norm)).sqrt())
-        maps = _knots(F.pad(torch.stack(maps)[None], [_NODES] * 4, mode="replicate")[0])
-        device = _work_device(ratio)
-        y, x = (_to(p, device, torch.float64) for p in torch.nonzero(peak).unbind(1))
-
-        def height(x: Tensor, y: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-            """Signal-to-noise ratio and flux of a source at any place, and what wrong
-            blurs add to the variance of its flux, for that of the noise."""
-            signal, norm, *wrong = _sample(maps, x + _NODES, y + _NODES)
-            more = norm * wrong[0] ** 2 if wrong else torch.zeros_like(norm)
-            return signal / norm.sqrt(), signal / norm, more
-
-        # the top of the parabola through three points along each axis, closer every time
-        for side in (1.0, 0.25, 0.0625):
-            top, step = height(x, y)[0], []
-            for dx, dy in ((side, 0.0), (0.0, side)):
-                low, high = (height(x + i * dx, y + i * dy)[0] for i in (-1, 1))
-                bend = (2 * top - low - high).clamp(min=1e-30)
-                shift = ((high - low) / (2 * bend)).clamp(-1, 1)
-                step.append(_to(shift, device, torch.float64) * side)
-            x, y = x + step[0], y + step[1]
-        ratio, flux, more = height(x, y)
-        ratio = ratio / (1 + more).sqrt()
+        one, sign = self._select(band), -1.0 if negative else 1.0
+        noise, device = one._noise_or_zeros(), _work_device(one.data)
+        # The question is whether a sky without the source would show as much. So its own
+        # photons are no noise.
+        dark = replace(one, noise=noise * noise.new_tensor([1.0, 0.0, 1.0]))
+        filters = [_Filter(dark._beyond(None), sign)]
+        x, y = filters[0].tops(snr / 2)
+        if beside and one.about is not None and float(noise[0, 1]) > 0:
+            # beside a bright source, weights that count its photons show faint ones better
+            filters.append(_Filter(one._beyond(None), sign))
+            x, y = _with_others(x, y, *filters[1].tops(snr / 2), self.target.shape)
+        (signal, norm, wrong), *lit = (f(x, y) for f in filters)
+        kernel = _to(filters[0].kernel[0, 0], device, torch.float64)
+        grain = one._grains()[0, int(negative)].expand(self.target.shape)
+        photon = _to(grain[_nearest(x, y, self.target.shape)], device, torch.float64)
+        photon = photon * (kernel**2).sum()
+        counts = _Counts.of(kernel) if bool((photon > 0).any()) else None
+        flux = signal / norm
+        ratio = _sure(counts, flux, 1 / norm, wrong, photon / norm)
         best = torch.argsort(ratio, descending=True)
         best = best[ratio[best] > snr]
-        ra, dec = self.target.wcs.pixel_to_world(
-            *(p[_to(best, device)] for p in (x, y))
-        )
-        sign = -1.0 if negative else 1.0
-        flux, ratio = flux[best] * _pitch(self.target) ** 2 * sign, ratio[best]
+        ra, dec = self.target.wcs.pixel_to_world(x[best], y[best])
+        flux, ratio = flux[best] * sign, ratio[best]
         if beside:
             field = self._field(band, ra, dec, None, background)
-            stay, *light = field.needed(snr, sign)
+            share = lit[0][1] / norm if lit else torch.ones_like(norm)
+            field = field._replace(
+                counts=counts, photon=photon[best], share=share.clamp(max=1)[best]
+            )
+            stay, flux, ratio = field.needed(snr, sign)
             ra, dec = ra[stay], dec[stay]
-            flux, ratio = (_to(m, flux.device, flux.dtype) for m in light)
-            flux = flux * _pitch(self.target) ** 2
+        flux, ratio = (
+            _to(m, self.data.device, self.data.dtype)
+            for m in (flux * _pitch(self.target) ** 2, ratio)
+        )
         return {"ra_deg": ra, "dec_deg": dec, "flux": flux, "snr": ratio}
 
     def measure(
@@ -1837,6 +1850,7 @@ class Record:
         rounding = 10 * torch.finfo(r.data.dtype).eps
         return _Field(
             *(data, weight, kernel, x, y, wrong),
+            *(torch.zeros_like(x), torch.ones_like(x)),
             *(radius, 10 * radius, background, rounding),
         )
 
@@ -2141,6 +2155,150 @@ def _tops(values: Tensor) -> Tensor:
     return (values == highest) & (values > torch.maximum(above, left))
 
 
+def _nearest(x: Tensor, y: Tensor, shape: tuple[int, int]) -> tuple[Tensor, Tensor]:
+    """Row and column of the cell of a map that each place is nearest to."""
+    row, column = (
+        p.round().long().clamp(0, n - 1) for p, n in zip((y, x), shape, strict=True)
+    )
+    return row, column
+
+
+def _with_others(
+    x: Tensor, y: Tensor, more_x: Tensor, more_y: Tensor, shape: tuple[int, int]
+) -> tuple[Tensor, Tensor]:
+    """The places, and those of the others that have none of them within two rows and
+    columns."""
+    taken = torch.zeros(1, 1, *shape, device=x.device)
+    taken[(0, 0, *_nearest(x, y, shape))] = 1
+    taken = F.max_pool2d(taken, 5, 1, 2)[0, 0]
+    free = taken[_nearest(more_x, more_y, shape)] == 0
+    return torch.cat([x, more_x[free]]), torch.cat([y, more_y[free]])
+
+
+class _Filter:
+    """The matched filter of one band. For any places it gives the signal of a point source,
+    the information on its flux, and what the errors of the blurs add to the variance of
+    that flux."""
+
+    def __init__(self, record: Record, sign: float) -> None:
+        self.kernel, shape = record.kernel, record.target.shape
+        signal = sign * _Blur(self.kernel, shape).back(record.data)[0]
+        norm = _curvature(_curve(record.weight, self.kernel), self.kernel)[0]
+        tiny, least = _tiny(norm), _ROUNDING * float(norm.max())
+        ratio = signal / norm.clamp(min=tiny).sqrt()
+        self.ratio = torch.where(norm > least, ratio, 0.0)
+        maps = [signal, norm.clamp(min=max(least, tiny))]
+        if record.misplaced is not None:
+            maps.append(record.misplaced[0].clamp(min=tiny).sqrt())
+        maps = F.pad(torch.stack(maps)[None], [_NODES] * 4, mode="replicate")[0]
+        self.knots, self.device = _knots(maps), _work_device(norm)
+
+    def __call__(self, x: Tensor, y: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        signal, norm, *wrong = (
+            _to(m, self.device, torch.float64)
+            for m in _sample(self.knots, x + _NODES, y + _NODES)
+        )
+        return signal, norm, wrong[0] ** 2 if wrong else torch.zeros_like(norm)
+
+    def tops(self, least: float) -> tuple[Tensor, Tensor]:
+        """The places between the cells where the ratio of signal and noise is highest. It
+        exceeds ``least`` in the cells next to them."""
+        peak = _tops(self.ratio) & (self.ratio > least)
+        peak[[0, -1]] = False
+        peak[:, [0, -1]] = False
+        y, x = (
+            _to(p, self.device, torch.float64) for p in torch.nonzero(peak).unbind(1)
+        )
+
+        def height(x: Tensor, y: Tensor) -> Tensor:
+            signal, norm, _ = self(x, y)
+            return signal / norm.sqrt()
+
+        # the top of the parabola through three points along each axis, closer every time
+        for side in (1.0, 0.25, 0.0625):
+            top, step = height(x, y), []
+            for dx, dy in ((side, 0.0), (0.0, side)):
+                low, high = (height(x + i * dx, y + i * dy) for i in (-1, 1))
+                bend = (2 * top - low - high).clamp(min=1e-30)
+                step.append(((high - low) / (2 * bend)).clamp(-1, 1) * side)
+            x, y = x + step[0], y + step[1]
+        return x, y
+
+
+class _Counts(NamedTuple):
+    """How rare a flux is that a matched filter finds in noise of photons.
+
+    The filter adds up photons, each with the height of the blur where it falls. For few of
+    them the sum is not normal: with two photons in the area of a blur, empty fields show 50
+    times as many ratios above 5. The saddle point of the cumulants of the sum gives its
+    chance (Lugannani & Rice 1980, https://doi.org/10.2307/1426607), here as the ratio of
+    normal noise with the same chance. It depends on two numbers only, the flux over the
+    photons that the blur collects without the source, and the square root of these. The
+    tables are in the first."""
+
+    flux: Tensor  # (T,) log(1 + flux), from zero
+    shape: Tensor  # (T,) the ratio of a large flux, for that of normal noise
+    shift: Tensor  # (T,) what is added to it, times shape and the root of the photons
+
+    @classmethod
+    def of(cls, kernel: Tensor) -> _Counts:
+        """The tables of a blur, of any shape. Its sum should be one."""
+        k = kernel.flatten()
+        square = (k**2).sum()
+        each = k / square  # the part of a photon in every cell that the flux counts
+        t, sums = torch.linspace(0, 40, 257, dtype=k.dtype, device=k.device)[1:], []
+        t = t / each.max()
+        for some in t.split(16):
+            x = some[:, None] * each
+            more = torch.expm1(x)
+            sums.append(
+                torch.stack(
+                    [
+                        (k * more).sum(1),
+                        square * (more - x).sum(1),
+                        (k * each * (more + 1)).sum(1),
+                    ]
+                )
+            )
+        flux, kept, spread = torch.cat(sums, 1)
+        gain = 2 * (t * flux - kept)
+        shift = torch.log(t**2 * spread / gain) / (2 * flux)
+        first = (k * each**2).sum() / 6  # the limits for no flux
+        return cls(
+            F.pad(torch.log1p(flux), (1, 0)),
+            F.pad(gain.sqrt() / flux, (1, 0), value=1.0),
+            torch.cat([first[None], shift]),
+        )
+
+    def __call__(self, ratio: Tensor, root: Tensor) -> Tensor:
+        """The ratio with the same chance in normal noise, for a flux ``ratio`` times its
+        error, where ``root`` is the square root of the photons in the noise."""
+        x = torch.log1p((ratio / root).clamp(min=0)).contiguous()
+        i = torch.searchsorted(self.flux, x).clamp(1, len(self.flux) - 1)
+        low, high = self.flux[i - 1], self.flux[i]
+        t = ((x - low) / (high - low)).clamp(max=1)
+        shape, shift = (torch.lerp(m[i - 1], m[i], t) for m in self[1:])
+        return ratio * shape + shift / (shape * root)
+
+
+def _sure(
+    counts: _Counts | None,
+    flux: Tensor,
+    variance: Tensor,
+    wrong: Tensor,
+    photon: Tensor,
+) -> Tensor:
+    """Signal-to-noise ratios of fluxes, or those of normal noise with the same chance. The
+    ``variance`` is taken as that of photons that add the flux ``photon`` each, so where a
+    detector adds noise of its own, the ratios come out a little low and never high. What
+    the errors of the blurs add, ``wrong``, is taken as normal."""
+    total = variance + wrong
+    ratio = flux / total.sqrt()
+    if counts is None:
+        return ratio
+    return counts(ratio, total.sqrt() * (total / variance) / photon)
+
+
 def _stamps(
     knots: Tensor,
     x: Tensor,
@@ -2269,7 +2427,7 @@ class _Blend(NamedTuple):
         self,
         covariance: Tensor,
         lost: Tensor,
-        wrong: Tensor,
+        sure: Callable[[Tensor, Tensor], Tensor],
         snr: float,
         sign: float,
         rounding: float,
@@ -2289,8 +2447,8 @@ class _Blend(NamedTuple):
         flux, there = (covariance @ self.right)[:count], there[:count]
         covariance = covariance[:count, :count].clone()
         while bool(there.any()):
-            variance = covariance.diagonal().clamp(min=1e-300) + wrong
-            ratio = torch.where(there, sign * flux / variance.sqrt(), math.inf)
+            ratio = sure(sign * flux, covariance.diagonal())
+            ratio = torch.where(there, ratio, math.inf)
             k = int(ratio.argmin())
             if float(ratio[k]) >= snr:
                 break
@@ -2312,15 +2470,21 @@ class _Field(NamedTuple):
     x: Tensor  # (N,)
     y: Tensor  # (N,)
     wrong: Tensor  # (N,) what the errors of the blurs add to the variances
+    # To judge whether a source is there: what a photon adds to its signal, and the share of
+    # the information on it that the light in the noise leaves.
+    photon: Tensor  # (N,)
+    share: Tensor  # (N,)
     radius: int  # how far from its centre a source counts
     side: int  # of a part
     # whether every part has a level of its own, or every source ("own")
     background: bool | str
     # A combination of sources with less relative information than this has none.
     rounding: float
+    counts: _Counts | None = None  # the chance of photons, if they are the noise
 
-    def blends(self) -> Iterator[_Blend]:
-        """The parts with sources in them, one after the other."""
+    def blends(self, gone: Tensor | None = None) -> Iterator[_Blend]:
+        """The parts with sources in them, one after the other. With the places ``(2, G)`` of
+        sources that were in the field, only the parts that saw one of these."""
         kernel, x, y = self[2:5]
         data, weight = self.data.flatten(1), self.weight.flatten(2)
         radius, tile, background = self.radius, self.side, self.background
@@ -2340,6 +2504,10 @@ class _Field(NamedTuple):
                 ends = torch.tensor(
                     [tx - 2 * radius, tx + tile + 2 * radius], device=device
                 )
+                if gone is not None:
+                    near = (gone[0] >= ends[0]) & (gone[0] < ends[1])
+                    if not bool((near & (gone[1] >= low) & (gone[1] < high)).any()):
+                        continue
                 start, stop = torch.searchsorted(cx[row], ends).tolist()
                 j = row[start:stop]
                 jx, jy, m = cx[j], cy[j], j.numel()
@@ -2372,6 +2540,11 @@ class _Field(NamedTuple):
                     of = torch.arange(m, device=device)[:, None].expand_as(cell)
                     apart = (gx - x[j][:, None]) ** 2 + (gy - y[j][:, None]) ** 2
                     touch = shape[0] != 0
+                    if background is True:
+                        # further out, light of sources that are not among these would go
+                        # into the level of all
+                        touch &= (gx - tx >= -radius) & (gx - tx < tile + radius)
+                        touch &= (gy - ty >= -radius) & (gy - ty < tile + radius)
                     least = apart.new_full(((y1 - y0) * (x1 - x0),), math.inf)
                     least.scatter_reduce_(0, cell[touch], apart[touch], "amin")
                     first = touch & (apart <= least[cell])
@@ -2412,32 +2585,55 @@ class _Field(NamedTuple):
         mine = torch.where(pair[0] == pair[1], self.wrong[pair[0]], 0)
         return flux, error, pair, torch.cat(values) + mine
 
+    def _judge(self, blend: _Blend, sign: float) -> Callable[[Tensor, Tensor], Tensor]:
+        """What gives the signal-to-noise ratios of the sources of ``blend``, from their
+        fluxes and the variances of these.
+
+        The question is whether the light would be the same without a source. So the photons
+        of all other light in its area are noise, and its own are not. What a source sees of
+        the other light is the flux that it would have alone, less the one that it has."""
+        j, wrong = blend.sources, self.wrong[blend.sources]
+        norm = blend.normal.diagonal()[: len(j)].clamp(min=1e-300)
+        alone = sign * blend.right[: len(j)] / norm
+        photon, share = self.photon[j], self.share[j]
+
+        def sure(flux: Tensor, variance: Tensor) -> Tensor:
+            others = 1 + photon * (alone - flux).clamp(min=0)
+            variance = variance.clamp(min=1e-300) * share * others
+            return _sure(self.counts, flux, variance, wrong, photon * share / norm)
+
+        return sure
+
     def needed(self, snr: float, sign: float) -> tuple[Tensor, Tensor, Tensor]:
         """Which sources reach ``snr`` beside the others that do, brightest first, and their
         fluxes and signal-to-noise ratios there. ``sign`` is -1 for missing sources."""
-        stay = torch.arange(len(self.x), device=self.x.device)
+        there = torch.ones(len(self.x), dtype=torch.bool, device=self.x.device)
+        flux, ratio = torch.zeros_like(self.x), torch.zeros_like(self.x)
+        cells, left = torch.stack((self.x, self.y)).round(), None
         while True:
-            now = self._replace(x=self.x[stay], y=self.y[stay], wrong=self.wrong[stay])
-            flux, ratio = torch.zeros_like(now.x), torch.zeros_like(now.x)
-            gone = torch.zeros_like(stay, dtype=torch.bool)
-            for blend in now.blends():
-                j, own = blend.sources, blend.own
+            stay = torch.nonzero(there)[:, 0]
+            rows = ("x", "y", "wrong", "photon", "share")
+            now = self._replace(**{k: getattr(self, k)[stay] for k in rows})
+            gone = torch.zeros_like(there)
+            for blend in now.blends(left):  # in the others nothing has changed
+                j, own = stay[blend.sources], blend.own
                 covariance, lost = blend.solved(self.rounding)
                 light = (covariance @ blend.right)[: len(j)]
-                variance = covariance.diagonal()[: len(j)].clamp(min=0) + now.wrong[j]
-                beside = sign * light / variance.sqrt()
+                sure = now._judge(blend, sign)
+                beside = sure(sign * light, covariance.diagonal()[: len(j)])
                 beside = torch.where(lost[: len(j)], 0.0, beside)
                 flux[j[own]], ratio[j[own]] = light[own], beside[own]
                 if bool((beside[own] < snr).any()):
-                    rest = (now.wrong[j], snr, sign, self.rounding)
+                    rest = (sure, snr, sign, self.rounding)
                     gone[j[own & ~blend.needed(covariance, lost, *rest)]] = True
-            if not bool((ratio < snr).any()):
+            if not bool((ratio[there] < snr).any()):
                 break
             if not bool(gone.any()):  # two parts do not agree about their border
-                gone[ratio.argmin()] = True
-            stay = stay[~gone]
-        order = torch.argsort(ratio, descending=True)
-        return stay[order], flux[order], ratio[order]
+                gone[torch.where(there, ratio, math.inf).argmin()] = True
+            there, left = there & ~gone, cells[:, gone]
+        order = torch.argsort(torch.where(there, ratio, -math.inf), descending=True)
+        order = order[: int(there.sum())]
+        return order, flux[order], ratio[order]
 
 
 # ------------------------------------------------------------------ joining and matching
@@ -2447,6 +2643,7 @@ def _join(target: Target, parts: Sequence[tuple[int, Record]]) -> Record:
     count: dict[str, int] = {}
     noise: dict[str, list[tuple[Tensor, Tensor]]] = {}
     wrong: dict[str, list[tuple[Tensor, Tensor]]] = {}
+    grain: dict[str, list[tuple[Tensor, Tensor]]] = {}
     passband: dict[str, tuple[float, float] | None] = {}
     moved = []
     for sign, r in parts:
@@ -2462,6 +2659,9 @@ def _join(target: Target, parts: Sequence[tuple[int, Record]]) -> Record:
             if any(r.misplaced is not None for _, r in parts):
                 own = r.data[i, 0] * 0 if r.misplaced is None else r.misplaced[i]
                 wrong.setdefault(name, []).append((total, own))
+            if any(r.grain is not None for _, r in parts):
+                own = r._grains()[i].expand(2, *target.shape)
+                grain.setdefault(name, []).append((total, own))
     modes = max(len(k) for k in kernels.values())
     size = max(k.shape[-1] for k in kernels.values())
     like = parts[0][1].data
@@ -2486,10 +2686,13 @@ def _join(target: Target, parts: Sequence[tuple[int, Record]]) -> Record:
             about = None
         elif not torch.equal(r.about, about):
             about = None
-    more = torch.stack([_mean(wrong[b]) for b in names]).clamp(min=0) if wrong else None
+    more, ends = (
+        torch.stack([_mean(rows[b]) for b in names]).clamp(min=0) if rows else None
+        for rows in (wrong, grain)
+    )
     said = tuple(passband[b] for b in names)
     return Record(
-        target, names, data, weight, kernel, counts, typical, about, more, said
+        target, names, data, weight, kernel, counts, typical, about, more, said, ends
     )
 
 
