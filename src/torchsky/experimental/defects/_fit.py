@@ -874,14 +874,39 @@ def _line(
     noise = max(MAD_TO_SIGMA * float(scatter.abs().median()), 1 / start.dim)
     error = told[use, 0].clamp_min(1e-3).rsqrt() * noise
     light = light[use, 0]
-    peak = float(light.median())
+    segments = torch.nonzero(lit)[:, 0]
+    ends = int(segments[0]), int(segments[-1]) + 1
+    places = (torch.nonzero(use)[:, 0] + 0.5) * segment
+    return lit_line(path, width / path.slant(), light, error, places, ends, across)
+
+
+def lit_line(
+    path: Path,
+    fwhm: float,
+    light: Tensor,
+    error: Tensor,
+    places: Tensor,
+    lit: tuple[int, int],
+    across: int,
+) -> Line | None:
+    """The line whose light begins on one segment and ends before another one, or ``None`` if
+    these are too few.
+
+    Args:
+        path: its centre.
+        fwhm: its width in pixels.
+        light: ``(K,)`` brightness of its segments with enough pixels.
+        error: ``(K,)`` their standard deviations.
+        places: ``(K,)`` rows or columns of their centres.
+        lit: the first segment with light, and the one after the last.
+        across: pixels of the detector across the line.
+    """
+    segment, peak = path.segment, float(light.median())
     low, high = path.crossing(across)
     if high - low < _FEWEST * segment:
         return None
-    segments = torch.nonzero(lit)[:, 0]
-    first, last = int(segments[0]), int(segments[-1]) + 1
-    rest = path.size % segment if last == path.size // segment else 0
-    first, last = first * segment, last * segment - 1 + rest
+    rest = path.size % segment if lit[1] == path.size // segment else 0
+    first, last = lit[0] * segment, lit[1] * segment - 1 + rest
     gap = max(1.6 * segment, 0.06 * (high - low))
     stops = int(first - low > gap) + int(high - last > gap)
     # No trail ends just before the border. How much light is left there is measured later.
@@ -895,7 +920,7 @@ def _line(
         start=begin,
         end=end,
         length=(last - first) * path.slant(),
-        fwhm=width / path.slant(),
+        fwhm=fwhm,
         peak=peak,
         snr=float((light / error).median()) * math.sqrt(len(light)) / MEDIAN,
         support=float((light > 0.4 * peak).double().mean()) if peak > 0 else 0.0,
@@ -904,7 +929,7 @@ def _line(
         path=path,
         brightness=light.float(),
         error=error.float(),
-        places=(torch.nonzero(use)[:, 0] + 0.5) * segment,
+        places=places,
     )
 
 
