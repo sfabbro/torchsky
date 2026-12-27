@@ -260,6 +260,18 @@ A difference, such as an aperture less the ring around it, is one sum with one w
 its error knows what both parts have in common. The error of a function of several sums is
 that of one more sum, whose weight is the derivative of the function.
 
+The prior takes a part of faint light for noise, and the mean of many faint sources shows it.
+In a map from Euclid, sources at a signal-to-noise ratio of 3 to 5 had 17 to 23% less light in
+J and H than a much deeper survey gives them. Add what the exposures show beyond the sky, and
+the loss is gone:
+
+```python
+# fragment: `record` is the one that `sky` came from; `share` is how much of the light of a
+# point the aperture holds
+beyond = record.residual(sky).measure("F277W", ra, dec, background="own")
+flux, error = flux + share * beyond.flux, torch.hypot(error, share * beyond.error)
+```
+
 For anything that is not a sum, look at other skies that are as likely.
 [`Sky.draw`](../reference/experimental-record.md#torchsky.experimental.record.Sky.draw) gives
 a new one with every call, and the scatter of your number over them is its error.
@@ -354,15 +366,16 @@ exposures differ.
   faint to see. The error of each counts that, but it does not average out over many of
   them. Take their fluxes with
   [`Record.measure`](../reference/experimental-record.md#torchsky.experimental.record.Record.measure),
-  which knows no prior.
+  which knows no prior, or add to an aperture
+  [what the exposures show beyond the sky](#measure-an-aperture-or-a-shape).
 - **Noise is taken as white.** The level of a near-infrared detector drifts while it is
   read. In F115W exposures of one JWST field, the mean over 64 by 64 pixels had 29 times the
   variance that white noise would give it. The stated error knows nothing of this, so check
   faint light that is wide against other exposures.
 - **A far wider blur needs a target of its own.** Filters whose blurs differ by up to about
   five times share a target well. The blur of CFHT's MegaCam is often more than ten times as
-  wide as that of JWST. On cells made for JWST, the learned rule stated variances about nine
-  times too large for its filters, and the final sky was no better than a classical one.
+  wide as that of JWST. On cells made for JWST, the variances stated for its filters were
+  about five times too large, and the final sky was no better than a classical one.
 - **A guess is not a measurement.** Where the exposures say little, the sky is what usually
   is there. A faint source of a rare kind comes out too low or too smooth until the data
   outweigh the prior. Look at `Record.residual` before you claim something new, and at
