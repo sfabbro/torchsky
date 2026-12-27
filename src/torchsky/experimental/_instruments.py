@@ -12,6 +12,10 @@ from typing import Any
 
 Entry = Mapping[str, Any]
 
+_LINES = """like match files images none absent unit jansky area data background variance blank
+electrons linear spoil fine doubt grow filter filters band frame corner time
+pointing_error gain_error blur""".split()
+_BLUR = "url tables fine error between turned profile radius".split()
 _OPERATIONS: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
@@ -28,7 +32,10 @@ def entries(more: Path | None = None) -> dict[str, Entry]:
     if more is not None:
         with more.open("rb") as file:
             found |= tomllib.load(file)
-    return {name: _whole(name, found) for name in found}
+    whole = {name: _whole(name, found) for name in found}
+    for name, entry in whole.items():
+        _check(name, entry)
+    return whole
 
 
 @lru_cache(maxsize=1)
@@ -47,10 +54,35 @@ def _whole(name: str, found: Mapping[str, Entry], *after: str) -> Entry:
     return {**_whole(entry["like"], found, *after, name), **entry}
 
 
+def _check(name: str, entry: Entry) -> None:
+    """Refuse a line that means nothing, and an entry without one that it needs."""
+    strange = [k for k in entry if k not in _LINES]
+    strange += [f"blur.{k}" for k in entry.get("blur", {}) if k not in _BLUR]
+    if strange:
+        raise ValueError(f"{name} has the unknown line {strange[0]}")
+    if "match" not in entry:  # only others are like it
+        return
+    need = ["images", "filters", "band"]
+    if "data" not in entry.get("images", {}):
+        need.append("data")
+    if "variance" not in entry:
+        need += ["electrons", "blank"] if "background" in entry else ["electrons"]
+    if missing := [k for k in need if k not in entry]:
+        raise ValueError(f"{name} does not say {missing[0]}")
+
+
+def band(entry: Entry, name: str) -> str:
+    """How torchsky calls a filter of an instrument."""
+    said = entry["band"]
+    return said[name] if isinstance(said, Mapping) else said.format(filter=name)
+
+
 def bands(entry: Entry) -> dict[str, tuple[float, float]]:
     """Pivot wavelength and width, in micron, of the bands of an instrument."""
+    if "band" not in entry:  # only others are like it
+        return {}
     return {
-        entry["band"].format(filter=name): (float(pivot), float(width))
+        band(entry, name): (float(pivot), float(width))
         for name, (pivot, width) in entry.get("filters", {}).items()
     }
 

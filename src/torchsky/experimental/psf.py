@@ -46,7 +46,14 @@ from torch import Tensor
 
 from ..device import _to
 from ..map.operators.nested_kernel import _fast_len
-from .record import _NODES, Response, _spline_response, _splines
+from .record import (
+    _NODES,
+    Exposure,
+    Response,
+    _as_wcs,
+    _spline_response,
+    _splines,
+)
 from .render import PSFModes
 
 __all__ = ["MeasuredPSF", "StarField", "Stars", "measure_psf"]
@@ -86,7 +93,8 @@ class StarField:
         y: ``(S,)`` rows.
         mask: ``(H, W)`` Boolean, ``True`` for the values to use. Leave out saturated ones.
         photon: variance that a unit of light adds to a value: one over the gain in
-            electrons per unit of ``data``. Zero if ``variance`` has it already.
+            electrons per unit of ``data``, one number or ``(H, W)``. Zero if ``variance``
+            has it already.
         star: ``(S,)`` Boolean, ``False`` for sources that may not shape the blur, for
             example galaxies.
     """
@@ -96,8 +104,35 @@ class StarField:
     x: Tensor
     y: Tensor
     mask: Tensor | None = None
-    photon: float = 0.0
+    photon: float | Tensor = 0.0
     star: Tensor | None = None
+
+    @classmethod
+    def of(
+        cls,
+        exposure: Exposure,
+        ra_deg: Tensor,
+        dec_deg: Tensor,
+        star: Tensor | None = None,
+    ) -> StarField:
+        """The exposure of a record, and the places of the sources on the sky.
+
+        Those that it does not see are left out. With a list of stars, such as Gaia's, the
+        blur of an exposure is ``measure_psf(StarField.of(exposure, ra, dec), 12).response``,
+        and a function that says so opens the exposures of a camera without a public blur:
+        :func:`~torchsky.experimental.telescopes.open_exposures` takes it as its ``blur``."""
+        x, y = _as_wcs(exposure.wcs).world_to_pixel(ra_deg, dec_deg)
+        rows, columns = exposure.data.shape
+        seen = (x > -0.5) & (x < columns - 0.5) & (y > -0.5) & (y < rows - 0.5)
+        return cls(
+            exposure.data,
+            exposure.variance,
+            x[seen],
+            y[seen],
+            exposure.keep,
+            exposure.photon,
+            None if star is None else star[seen],
+        )
 
     def __post_init__(self) -> None:
         if self.data.ndim != 2 or not self.data.is_floating_point():
@@ -114,7 +149,10 @@ class StarField:
         for name, value in (("mask", self.mask), ("star", self.star)):
             if value is not None and value.dtype != torch.bool:
                 raise TypeError(f"{name} must be Boolean")
-        if not (math.isfinite(self.photon) and self.photon >= 0):
+        photon = torch.as_tensor(self.photon)
+        if photon.ndim and photon.shape != self.data.shape:
+            raise ValueError("photon must be one number or have the shape of data")
+        if not bool((torch.isfinite(photon) & (photon >= 0)).all()):
             raise ValueError("photon must be finite and not negative")
 
 
@@ -391,13 +429,16 @@ def _cut(
         var = torch.where(v, variance[at], 1.0)
         level = torch.where(v & ring, d, torch.nan).flatten(1).nanmedian(1).values
         light = ((d - level[:, None, None]) * (near & v)).sum((1, 2))
-        noise = ((var * (near & v)).sum((1, 2)) + f.photon * light.clamp(min=0)).sqrt()
+        photon = _to(torch.as_tensor(f.photon), device, torch.float64)
+        photon = photon.expand(h, w)[cy[s], cx[s]]
+        noise = ((var * (near & v)).sum((1, 2)) + photon * light.clamp(min=0)).sqrt()
         snr = light / noise
         core = r2 <= 2  # the pixels that hold the peak must all be there
         good = (snr >= min_snr) & v[:, core].all(1)  # false for NaN
         good &= v.double().mean((1, 2)) > 0.5
         s = s[good]
-        parts.append((k, s, x, y, d[good], var[good], v[good], snr[good], f.photon))
+        photon = photon[good]
+        parts.append((k, s, x, y, d[good], var[good], v[good], snr[good], photon))
     count = sum(len(p[1]) for p in parts)
     if not count:
         raise ValueError(f"no star has a signal-to-noise ratio of {min_snr:g}")
@@ -409,13 +450,14 @@ def _cut(
     stamp, slot, listed = [], [], []
     begin = kept = 0
     for k, s, x, y, *_, photon in parts:
-        s = s[keep[begin : begin + len(s)]]
-        begin += len(_[0])
+        taken = keep[begin : begin + len(s)]
+        begin += len(s)
+        s, photon = s[taken], photon[taken]
         c = torch.stack([x[s].round(), y[s].round()], 1) - radius
         field.append(torch.full_like(s, k))
         source.append(s)
         corner.append(c)
-        per_light.append(torch.full_like(x[s], photon))
+        per_light.append(photon)
         where.append(torch.stack([x[s], y[s]], 1))
         # the sources that reach a stamp, the star itself first
         everything = torch.stack([x, y], 1)

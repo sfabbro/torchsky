@@ -292,6 +292,120 @@ def test_the_exposures_of_every_camera_mean_the_same(make, tmp_path):
         torch.testing.assert_close(a, b, atol=1e-10, rtol=0)
 
 
+def test_counts_of_photons_become_light(tmp_path):
+    """Images of the counts, of the exposure and of the background they should have."""
+    torch.manual_seed(1)
+    seconds = torch.linspace(2e4, 8e4, SHAPE[1]).expand(SHAPE).contiguous()
+    empty = 1e-5 * seconds  # counts per pixel of a blank sky
+    empty[:, 90:93] = 1e-5  # between two chips the pipeline has no background
+    light = torch.zeros(SHAPE)
+    light[SQUARE] = 1e-2  # counts per second and pixel
+    counts = torch.poisson(empty + light * seconds)
+    about = header(4.0) | {"TELESCOP": "XMM", "INSTRUME": "EMOS1", "FILTER": "Thin1"}
+    about |= {"CONTENT": "EPIC IMAGE", "DSVAL4": "(1000:2000"}
+    about |= {"DATE_OBS": "2009-07-29T06:00:00.000"}
+    for name, image in {
+        "M1S001IMAGE_": counts,
+        "M1S001EXPMAP": seconds,
+        "M1X000BKGMAP": empty,
+    }.items():
+        write(tmp_path / f"P0604960401{name}3000.FTZ", (image, about))
+    path = tmp_path / "P0604960401M1S001IMAGE_3000.FTZ"
+    assert blur_files(path) == {}
+    [e] = open_exposures(path)
+    assert (e.band, e.time_mjd) == ("XMM MOS 1-2 keV", 55041.25)
+    assert not bool(e.mask[:, 90:93].any()) and int((~e.mask).sum()) == 3 * SHAPE[0]
+    unit = 1 / (1509.19 * 316) / 1e6 / math.radians(4 / 3600) ** 2
+    blank = e.mask.clone()
+    blank[SQUARE] = False
+    # what a photon adds, and the noise of a pixel without a source
+    torch.testing.assert_close(e.photon[e.mask], unit / seconds[e.mask])
+    ratio = e.data[blank] / e.variance[blank].sqrt()
+    assert abs(float(ratio.mean())) < 0.02
+    assert float(ratio.var()) == pytest.approx(1, rel=0.03)
+    assert float(e.data[SQUARE].mean()) == pytest.approx(1e-2 * unit, rel=0.02)
+    # the blur is a formula of the distance, and all of its light is within 300 arcsec
+    psf = e.response.psf
+    side = (len(psf.modes[0]) - 1) / 2 / psf.oversample * 4
+    assert 300 <= side < 302 and e.response.error == 0.1
+    o = torch.arange(-300, 301, dtype=F64)
+    near = torch.hypot(o[:, None], o) < 20
+    share = 1 - (1 + (20 / 4.9) ** 2) ** -0.42
+    whole = 1 - (1 + (300 / 4.9) ** 2) ** -0.42
+    table = psf.modes[0].double()
+    assert float(table[near].sum() / table.sum()) == pytest.approx(
+        share / whole, rel=2e-2
+    )
+
+
+OWN = """
+["Mine"]
+match = {INSTRUME = "MINE"}
+images = {data = "", flags = ["sci", "msk"]}
+jansky = "3631 * 10**(-0.4 * MAGZP)"
+electrons = "GAIN"
+linear = "0.8 * SATURATE"
+filters.r = [0.64, 0.14]
+band = "Mine r"
+time = "OBSTIME / 86400 + 40587"
+"""
+
+
+def test_an_entry_of_your_own_opens_another_camera(tmp_path):
+    """From the ground: the noise comes from the darkest parts of the image, and the blur
+    from a function that sees the whole of it."""
+    level, gain, read = 200.0, 5.0, 4.0
+    data = scene(level, 1 / gain, read)
+    about = {"INSTRUME": "MINE", "MAGZP": 26.0, "GAIN": gain, "SATURATE": 400.0}
+    about |= header(1.0) | {"OBSTIME": 86400.0}
+    path = write(tmp_path / "a_sci.fits", (data, about))
+    marked = torch.zeros(SHAPE[0] // 8, SHAPE[1] // 8, dtype=torch.int32)
+    marked[2, 3] = 1  # one flag stands for eight pixels along each side
+    write(tmp_path / "a_msk.fits", (marked, {}))
+    (tmp_path / "mine.toml").write_text(OWN)
+    seen = []
+
+    def blur(e):
+        seen.append(e.data.shape)
+        return BLUR
+
+    small = header(1.0, shape=(40, 40)) | {"NAXIS": 2, "NAXIS1": 40, "NAXIS2": 40}
+    opened = [
+        open_exposures(path, b, target=t, instruments=tmp_path / "mine.toml")[0]
+        for b, t in ((BLUR, None), (blur, Target(small)))
+    ]
+    e, cut = opened
+    assert seen == [SHAPE] and cut.data.shape[0] < SHAPE[0] and cut.response == BLUR
+    assert (e.band, e.time_mjd, e.passband) == ("Mine r", 40588.0, (0.64, 0.14))
+    unit = 3631 * 10 ** (-0.4 * 26.0) / 1e6 / math.radians(1 / 3600) ** 2
+    noise = (read + level / gain) * unit**2
+    assert float(e.variance[0, 0]) == pytest.approx(noise, rel=0.05)
+    assert e.photon == pytest.approx(unit / gain)
+    flagged = torch.zeros(SHAPE, dtype=torch.bool)
+    flagged[16:24, 24:32] = True
+    assert torch.equal(e.mask, ~flagged & (data <= 320))
+    assert int((data > 320).sum()) > 100
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (("linear", "linaer"), "Mine has the unknown line linaer"),
+        (("data = ", "sky = "), "Mine does not say data"),
+        (("electrons", "#"), "Mine does not say electrons"),
+        (("images", 'like = "Yours"\nimages'), "Mine is like Yours"),
+        (("0.8 * SATURATE", "exp(SATURATE)"), "no formula of numbers"),
+    ],
+)
+def test_an_entry_that_cannot_be_right_is_refused(change, message, tmp_path):
+    (tmp_path / "mine.toml").write_text(OWN.replace(*change))
+    about = {"INSTRUME": "MINE", "MAGZP": 26.0, "GAIN": 5.0, "SATURATE": 400.0}
+    path = write(tmp_path / "a_sci.fits", (scene(200.0, 0.2, 4.0), about | header(1.0)))
+    write(tmp_path / "a_msk.fits", (flags(), {}))
+    with pytest.raises(ValueError, match=message):
+        open_exposures(path, BLUR, instruments=tmp_path / "mine.toml")
+
+
 @pytest.mark.parametrize("make", CAMERAS)
 def test_exposures_without_values_still_say_where_they_look(make, tmp_path):
     files = make(tmp_path).files
@@ -397,7 +511,7 @@ def test_a_blur_follows_its_table_over_the_detector(tmp_path):
         return table / blur.psf.modes[0].sum()
 
     def read(path: Path, modes: int) -> Response:
-        return tel._response(tel._read_tables(path), modes)
+        return tel._response(tel._read_tables(path, 4), modes)
 
     full = read(path, 4)
     for (x, y), table in zip(((0, 0), (100, 0), (0, 200), (100, 200)), tables):

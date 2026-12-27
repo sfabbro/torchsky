@@ -33,8 +33,8 @@ Modules (imported on first access):
 * :mod:`torchsky.experimental.scene_fit`: one sky of points and Gaussians fitted to
   many exposures, each with its own projection, PSF and noise, with catalogue-free
   births and removals by likelihood ratio.
-* :mod:`torchsky.experimental.telescopes`: the public exposures of JWST, Hubble, Euclid
-  and WISE, opened by one function with the public tables of their blur.
+* :mod:`torchsky.experimental.telescopes`: the public exposures of telescopes from X-rays
+  to the infrared, opened by one function that follows a table with an entry for each.
 * :mod:`torchsky.experimental.tiles`: a flat target for every pixel of a HEALPix grid, so
   that the sky of a survey can be made in parts that join without gaps or doubles.
 * :mod:`torchsky.experimental.trailed`: trailed point-source rendering and native-pixel
