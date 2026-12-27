@@ -2030,6 +2030,49 @@ def _stamps(
     return along(y) @ knots[:, None] @ along(x).mT
 
 
+def _products(a: Tensor, b: Tensor, x: Tensor, y: Tensor) -> Tensor:
+    """Sums ``(M, M)`` over a map of the products of every image of ``a`` with every one of
+    ``b``. Both are ``(Q, M, S, S)``, and the first cell of image ``m`` lies at
+    ``x[m], y[m]``.
+
+    What the images have in one square of the map are the rows of two small matrices, and
+    the sums over the square are their product. With sides of a third of an image, few
+    cells of the squares lie beyond the images that reach into them."""
+    q, m, s = a.shape[:3]
+    side = -(-s // 3)
+    wide = (s + 2 * side - 2) // side  # squares along an image
+    at = torch.stack((y - y.min(), x - x.min()))
+    down, along = (at // side)[..., None] + torch.arange(wide, device=x.device)
+    square = down[..., None] * (along.max() + 1) + along[:, None]
+    _, of, count = torch.unique(
+        square.flatten(), return_inverse=True, return_counts=True
+    )
+    order, start = of.argsort(), count.cumsum(0) - count
+    # a border of zeros around every image, and an empty image after the last
+    a, b = (
+        F.pad(t.permute(1, 2, 3, 0), (0, 0, 1, 1, 1, 1, 0, 1)).flatten(0, 2)
+        for t in (a, b)
+    )
+    first, span = F.pad(-(at % side), (0, 1)), torch.arange(side, device=x.device)
+    rank, out = count.argsort(descending=True), a.new_zeros(m + 1, m + 1)
+    while len(rank):  # squares with up to twice as many images go together
+        n = int(count[rank[0]])
+        some = rank[: _CHUNK // (n * q * side**2) + 1]
+        some = some[2 * count[some] >= n]
+        rank = rank[len(some) :]
+        slot = torch.arange(n, device=x.device)
+        part = order[(start[some][:, None] + slot).clamp(max=len(order) - 1)]
+        i = torch.where(slot < count[some][:, None], part // wide**2, m)
+        step = torch.stack((part // wide % wide, part % wide)) * side + first[:, i]
+        v, u = (step[..., None] + span).clamp(-1, s) + 1
+        cell = (i[..., None] * (s + 2) + v)[..., None] * (s + 2) + u[..., None, :]
+        left, right = (
+            t.index_select(0, cell.flatten()).view(*i.shape, -1) for t in (a, b)
+        )
+        out.index_put_((i[..., None], i[:, None]), left @ right.mT, accumulate=True)
+    return out[:m, :m]
+
+
 def _inverse(matrix: Tensor, rounding: float) -> tuple[Tensor, Tensor]:
     """Inverse of a symmetric matrix that is never negative, and what it says nothing about.
 
@@ -2073,36 +2116,41 @@ class _Blend(NamedTuple):
         inverse, lost = _inverse(self.normal * unit[:, None] * unit, rounding)
         return inverse * unit[:, None] * unit, lost
 
-    def needed(self, wrong: Tensor, snr: float, sign: float, rounding: float) -> Tensor:
-        """Which sources ``(M,)`` reach ``snr`` beside the others that do. The faintest one
-        goes first, and leaves its light to the others. See :meth:`_Field.needed`."""
+    def needed(
+        self,
+        covariance: Tensor,
+        lost: Tensor,
+        wrong: Tensor,
+        snr: float,
+        sign: float,
+        rounding: float,
+    ) -> Tensor:
+        """Which sources ``(M,)`` reach ``snr`` beside the others that do, from what
+        :meth:`solved` gives. The faintest one goes first, and leaves its light to the
+        others. See :meth:`_Field.needed`."""
         count = len(self.sources)
-        there = torch.ones_like(self.right, dtype=torch.bool)
+        there = torch.ones_like(lost)
         alone = sign * self.right / self.normal.diagonal().clamp(min=1e-300).sqrt()
-        covariance, lost = self.solved(rounding)
-        flux = covariance @ self.right
-        while bool(there[:count].any()):
-            variance = covariance.diagonal()[:count].clamp(min=1e-300) + wrong
-            ratio = sign * flux[:count] / variance.sqrt()
-            twins = bool(lost[:count].any())
-            if twins:  # without one of them, the light can tell the other
-                ratio = torch.where(lost, alone, math.inf)[:count]
-            k = int(torch.where(there[:count], ratio, math.inf).argmin())
-            if not twins and float(ratio[k]) >= snr:
+        # without one of two that the light cannot tell apart, it tells the other
+        while bool(lost[:count].any()):
+            there[torch.where(lost, alone, math.inf)[:count].argmin()] = False
+            on = (there[:, None] & there).to(self.normal.dtype)
+            covariance, lost = self._replace(normal=self.normal * on).solved(rounding)
+            covariance, lost = covariance * on, lost & there
+        flux, there = (covariance @ self.right)[:count], there[:count]
+        covariance = covariance[:count, :count].clone()
+        while bool(there.any()):
+            variance = covariance.diagonal().clamp(min=1e-300) + wrong
+            ratio = torch.where(there, sign * flux / variance.sqrt(), math.inf)
+            k = int(ratio.argmin())
+            if float(ratio[k]) >= snr:
                 break
             there[k] = False
-            if twins:
-                on = (there[:, None] & there).to(self.normal.dtype)
-                covariance, lost = self._replace(normal=self.normal * on).solved(
-                    rounding
-                )
-                covariance, lost = covariance * on, lost & there
-                flux = covariance @ self.right
-            else:
-                row = covariance[k] / covariance[k, k]
-                flux = flux - row * flux[k]
-                covariance = covariance.addr(row, covariance[k], alpha=-1)
-        return there[:count]
+            row = covariance[k].clone()
+            share = row / row[k]
+            flux = flux - share * flux[k]
+            covariance.addr_(share, row, alpha=-1)
+        return there
 
 
 class _Field(NamedTuple):
@@ -2124,16 +2172,15 @@ class _Field(NamedTuple):
 
     def blends(self) -> Iterator[_Blend]:
         """The parts with sources in them, one after the other."""
-        data, weight, kernel, x, y = self[:5]
+        kernel, x, y = self[2:5]
+        data, weight = self.data.flatten(1), self.weight.flatten(2)
         radius, tile, background = self.radius, self.side, self.background
         device, dtype = x.device, torch.float64
-        h, w = data.shape[-2:]
+        h, w = self.data.shape[-2:]
         modes, knots, uniform = kernel.shape[0], _knots(kernel), kernel.sum((1, 2))
         side = 2 * radius + 1
-        span = torch.arange(side, device=device)
-        oy, ox = (
-            v.reshape(-1) - radius for v in torch.meshgrid(span, span, indexing="ij")
-        )
+        span = torch.arange(-radius, radius + 1, device=device)
+        oy, ox = (v.reshape(-1) for v in torch.meshgrid(span, span, indexing="ij"))
         cx, cy = (torch.nan_to_num(v, nan=-1.0).round().long() for v in (x, y))
         seen = torch.nonzero((cx >= 0) & (cy >= 0) & (cx < w) & (cy < h))[:, 0]
         seen = seen[torch.argsort(cx[seen])]
@@ -2151,40 +2198,32 @@ class _Field(NamedTuple):
                 if not bool(own.any()):
                     continue
                 # the sources of the tile and its surroundings, in the cells around each
-                x0, x1 = max(0, tx - 3 * radius), min(w, tx + tile + 3 * radius + 1)
-                y0, y1 = max(0, ty - 3 * radius), min(h, ty + tile + 3 * radius + 1)
-                box = (..., slice(y0, y1), slice(x0, x1))
-                d, iv = data[box].flatten(1), weight[box].flatten(2)
                 gx, gy = jx[:, None] + ox, jy[:, None] + oy
                 on = (gx >= 0) & (gx < w) & (gy >= 0) & (gy < h)
-                cell = (
-                    (gy.clamp(y0, y1 - 1) - y0) * (x1 - x0) + gx.clamp(x0, x1 - 1) - x0
-                )
+                gx, gy = gx.clamp(0, w - 1), gy.clamp(0, h - 1)
+                cell = gy * w + gx
                 shape = _stamps(knots, x[j], y[j], radius).flatten(2) * on
-                seen_by = torch.einsum("qpjc,pjc->qjc", iv[:, :, cell], shape)
+                seen_by, held = torch.zeros_like(shape), torch.zeros_like(shape[0])
+                for q, iv in enumerate(weight):  # all modes at once take much memory
+                    iv = iv[:, cell]
+                    seen_by[q] = (iv * shape).sum(0)
+                    if background:
+                        held += uniform[q] * torch.einsum("p,pjc->jc", uniform, iv)
                 size = m + (m if background == "own" else int(background))
                 normal = torch.zeros(size, size, dtype=dtype, device=device)
                 right = torch.zeros(size, dtype=dtype, device=device)
-                right[:m] = torch.einsum("qjc,qjc->j", shape, d[:, cell])
-                # every pair of sources whose squares overlap, summed over the cells of one of them
-                shift_x, shift_y = jx[:, None] - jx, jy[:, None] - jy
-                near = (shift_x.abs() < side) & (shift_y.abs() < side)
-                for some in near.triu().nonzero().split(_CHUNK // side**2 + 1):
-                    i, k = some.unbind(1)
-                    v, u = (span + shift[i, k][:, None] for shift in (shift_y, shift_x))
-                    on_v, on_u = (
-                        ((t >= 0) & (t < side)).to(dtype)[..., None] for t in (v, u)
-                    )
-                    v, u = v.clamp(0, side - 1), u.clamp(0, side - 1)
-                    index = (k[:, None] * side + v)[..., None] * side + u[:, None]
-                    product = seen_by[:, i] * shape.flatten(1)[:, index.flatten(1)]
-                    product = product.view(modes, -1, side, side) @ on_u
-                    normal[i, k] = normal[k, i] = (product * on_v).sum((0, 2, 3))
-                if background == "own":  # every cell belongs to the nearest source
+                light = data[:, cell]
+                right[:m] = (shape * light).sum((0, 2))
+                a, b = (t.view(modes, m, side, side) for t in (seen_by, shape))
+                normal[:m, :m] = _products(a, b, jx, jy)
+                if background:  # every cell belongs to the nearest source and its level
+                    x0, x1 = max(0, tx - 3 * radius), min(w, tx + tile + 3 * radius + 1)
+                    y0, y1 = max(0, ty - 3 * radius), min(h, ty + tile + 3 * radius + 1)
+                    cell = (gy - y0) * (x1 - x0) + gx - x0  # in the box of the part
                     of = torch.arange(m, device=device)[:, None].expand_as(cell)
                     apart = (gx - x[j][:, None]) ** 2 + (gy - y[j][:, None]) ** 2
                     touch = shape[0] != 0
-                    least = torch.full_like(d[0], math.inf)
+                    least = apart.new_full(((y1 - y0) * (x1 - x0),), math.inf)
                     least.scatter_reduce_(0, cell[touch], apart[touch], "amin")
                     first = touch & (apart <= least[cell])
                     owner = torch.zeros_like(least, dtype=torch.long)
@@ -2192,23 +2231,16 @@ class _Field(NamedTuple):
                         0, cell[first], of[first], "amin", include_self=False
                     )
                     mine = first & (owner[cell] == of)
-                    held = torch.einsum("q,qpc,p->c", uniform, iv, uniform)
-                    levels = torch.arange(m, size, device=device)
-                    normal[levels, levels] = (held[cell] * mine).sum(1)
-                    light = torch.einsum("qjc,q->jc", seen_by, uniform)
-                    cross = torch.zeros(m, m, dtype=dtype, device=device)
-                    cross.scatter_add_(1, owner[cell], light * touch)
-                    normal[:m, m:], normal[m:, :m] = cross, cross.mT
-                    right[m:] = ((uniform @ d)[cell] * mine).sum(1)
-                elif background:
-                    touched = torch.zeros_like(d[0], dtype=torch.bool)
-                    touched[cell[shape[0] != 0]] = True
-                    held = torch.einsum("p,qpc->qc", uniform, iv[:, :, touched])
-                    normal[m, m] = uniform @ held.sum(1)
-                    normal[:m, m] = normal[m, :m] = torch.einsum(
-                        "qjc,q->j", seen_by, uniform
+                    level = of[:, 0] * (background == "own")
+                    light, common = (
+                        torch.einsum("q,qjc->jc", uniform, t) for t in (light, seen_by)
                     )
-                    right[m] = uniform @ d[:, touched].sum(1)
+                    right[m:].index_add_(0, level, (light * mine).sum(1))
+                    normal[:m, m:].scatter_add_(1, level[owner[cell]], common * touch)
+                    normal[m:, :m] = normal[:m, m:].mT
+                    normal[m:, m:].index_put_(
+                        (level, level), (held * mine).sum(1), accumulate=True
+                    )
                 yield _Blend(j, own, normal, right)
 
     def solved(self) -> tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -2237,17 +2269,21 @@ class _Field(NamedTuple):
         stay = torch.arange(len(self.x), device=self.x.device)
         while True:
             now = self._replace(x=self.x[stay], y=self.y[stay], wrong=self.wrong[stay])
-            flux, error = now.solved()[:2]
-            ratio = sign * flux / error
-            weak = ratio < snr
-            if not bool(weak.any()):
-                break
-            gone = torch.zeros_like(weak)
+            flux, ratio = torch.zeros_like(now.x), torch.zeros_like(now.x)
+            gone = torch.zeros_like(stay, dtype=torch.bool)
             for blend in now.blends():
                 j, own = blend.sources, blend.own
-                if bool(weak[j[own]].any()):
-                    there = blend.needed(now.wrong[j], snr, sign, self.rounding)
-                    gone[j[own & ~there]] = True
+                covariance, lost = blend.solved(self.rounding)
+                light = (covariance @ blend.right)[: len(j)]
+                variance = covariance.diagonal()[: len(j)].clamp(min=0) + now.wrong[j]
+                beside = sign * light / variance.sqrt()
+                beside = torch.where(lost[: len(j)], 0.0, beside)
+                flux[j[own]], ratio[j[own]] = light[own], beside[own]
+                if bool((beside[own] < snr).any()):
+                    rest = (now.wrong[j], snr, sign, self.rounding)
+                    gone[j[own & ~blend.needed(covariance, lost, *rest)]] = True
+            if not bool((ratio < snr).any()):
+                break
             if not bool(gone.any()):  # two parts do not agree about their border
                 gone[ratio.argmin()] = True
             stay = stay[~gone]
