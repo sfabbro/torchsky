@@ -791,22 +791,24 @@ def _wells_beside(wells: Tensor, line: Line, reach: int) -> Tensor:
     return full * inside
 
 
-def _star_on(
+def _stars_on(
     wells: Tensor, line: Line, reach: int = 60, half: int = 150
-) -> _Star | None:
+) -> Iterator[_Star]:
     """The full wells within ``reach`` of the line, on ``half`` rows to either side of the
-    place with most of them."""
+    place with most of them. Then the same for the part of the line that has light."""
     full = _wells_beside(wells, line, reach)
     centre = full[:, reach - 2 : reach + 3].sum(1)
     centre = F.avg_pool1d(centre[None, None], 33, 1, 16)[0, 0]
-    if float(centre.max()) < 0.2:
-        return None
-    place = int(centre.argmax())
-    across = full[max(place - half, 0) : place + half + 1].sum(0)
-    length = float(across.max())
     offset = torch.arange(-reach, reach + 1, device=full.device)
-    middle = float((offset * across**2).sum() / (across**2).sum()) if length else 0.0
-    return _Star(place, length, middle)
+    parts = [(0, len(centre)), (line.path.first, line.path.last + 1)]
+    for first, last in parts if line.stops else parts[:1]:
+        if float(centre[first:last].max()) < 0.2:
+            return
+        place = first + int(centre[first:last].argmax())
+        across = full[max(place - half, 0) : place + half + 1].sum(0)
+        length = float(across.max())
+        middle = float((offset * across**2).sum() / (across**2).sum())
+        yield _Star(place, length, middle)
 
 
 def beside_wells(wells: Tensor, line: Line) -> bool:
@@ -845,11 +847,14 @@ def fills_wells(wells: Tensor, line: Line) -> bool:
 def through_star(wells: Tensor, line: Line) -> bool:
     """It passes through the middle of a saturated star, and fades away from it or stops on
     the detector: a diffraction spike. That of a giant star may do neither."""
-    star = _star_on(wells, line)
-    if star is None or star.length < 6 or fills_wells(wells, line):
-        return False
+    spike = any(_is_spike(line, star) for star in _stars_on(wells, line))
+    return spike and not fills_wells(wells, line)
+
+
+def _is_spike(line: Line, star: _Star) -> bool:
+    """Whether :func:`through_star` holds for one star."""
     size = star.length
-    if abs(star.middle) >= 3 + 0.1 * size:
+    if size < 6 or abs(star.middle) >= 3 + 0.1 * size:
         return False
     away = (line.places - star.place).abs()
     near = (away > size / 2 + 40) & (away < size / 2 + 400)
