@@ -170,9 +170,9 @@ have whole arrays instead of cutouts,
 sky.
 
 A fourth exposure of each filter, which no step has read, tells how good the sky is. The
-mean square of what the sky leaves in it is 1.18 to 1.43 times that of the noise, where the
+mean square of what the sky leaves in it is 1.14 to 1.38 times that of the noise, where the
 light is more than five times the noise. The best of three images that know only that
-nothing is negative leaves 1.52 to 2.20 times.
+nothing is negative leaves 1.46 to 2.14 times.
 
 ## How Well It Does
 
