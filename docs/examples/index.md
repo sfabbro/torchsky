@@ -309,11 +309,11 @@ One sky of SMACS 0723 from nine JWST exposures in three filters, judged by three
 Script: [`examples/jwst_learned_sky.py`](https://github.com/astroai/torchsky/blob/main/examples/jwst_learned_sky.py) · [site copy](../published-examples/jwst_learned_sky.py)
 
 ```text
-9 exposures on 540 x 540 cells of 0.03 arcsec: moved by 0.3 to 9.9 mas, 124 values left out
+9 exposures on 540 x 540 cells of 0.03 arcsec: moved by 0.1 to 9.8 mas, 128 values left out
 mean square of what is left in the exposure kept aside, over the noise:
-  F277W: learned sky 1.40, never negative, 640 steps 2.03
-  F356W: learned sky 1.37, never negative, 640 steps 1.89
-  F444W: learned sky 1.16, never negative, 640 steps 1.48
+  F277W: learned sky 1.43, never negative, 640 steps 2.20
+  F356W: learned sky 1.40, never negative, 640 steps 1.99
+  F444W: learned sky 1.18, never negative, 640 steps 1.52
 ```
 
 ### A supernova in GOODS-South: what three later dates have beyond the first
@@ -330,7 +330,7 @@ one change on every date, at 25, 21, 17 times the noise,
 at RA 53.144990, Dec -27.778277:
   2023-10 (MJD 60220.0):   2.4 +- 0.8 nJy (all that was there before)
   2025-10 (MJD 60965.8):  30.4 +- 1.2 nJy
-  2025-11 (MJD 60997.4):  24.4 +- 1.2 nJy
+  2025-11 (MJD 60997.4):  24.5 +- 1.2 nJy
   2025-12 (MJD 61040.5):  20.5 +- 1.2 nJy
 ```
 
