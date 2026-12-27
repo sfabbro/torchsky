@@ -185,7 +185,8 @@ def test_a_sky_on_a_tile_measures_the_same_as_on_a_grid_with_north_up():
         for f, *at in zip(flux, *wcs.world_to_pixel(lon, lat)):  # over whole pixels
             across, down = (torch.special.ndtr((edges - p) / sigma).diff() for p in at)
             data += f / 0.1**2 * down[:, None] * across
-        exposures.append(Exposure(data.float(), torch.ones(size, size), wcs, blur, "r"))
+        values = data.float(), torch.ones(size, size)
+        exposures.append(Exposure(*values, wcs, blur, "r", passband=(0.62, 0.14)))
     step = 0.4 / 3600 / math.cos(math.radians(dec))
 
     def disc(east, north):
@@ -193,7 +194,7 @@ def test_a_sky_on_a_tile_measures_the_same_as_on_a_grid_with_north_up():
 
     found = []
     for target in (turned, upright):
-        sky = infer(gather(exposures, target), Learned({"r": (0.62, 0.14)}))
+        sky = infer(gather(exposures, target), Learned())
         record = gather(exposures, target, sky=sky)
         fluxes = record.measure("r", lon, lat)
         moves = record.motion("r", lon, lat, sky)

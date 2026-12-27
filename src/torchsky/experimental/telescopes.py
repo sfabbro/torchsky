@@ -154,7 +154,7 @@ class _Detector:
             return self.file.image(where.replace("*", self.name), self.version)
         path, (old, new) = self.file.path, where
         letters = {"*": ".*?", "?": "."}
-        old = "".join(letters.get(c, re.escape(c)) for c in old)
+        old = "".join(letters[c] if c in letters else re.escape(c) for c in old)
         first = path.with_name(re.sub(old, lambda _: new, path.name))
         stem = first.name.removesuffix(".gz")
         for beside in (first.name, stem, f"{stem}.gz"):
@@ -255,7 +255,8 @@ class _Detector:
             mask &= data <= self.number("linear")
         sure = mask if doubt is None else mask & ~doubt
         if "background" in entry:
-            level, blank = self.number("background"), None
+            # with a background, an entry states the noise too
+            level, blank = self.number("background"), math.nan
         elif dark := _darkest(data, sure):
             level, blank = dark
         else:
@@ -483,8 +484,12 @@ def _neighbours(name: str, have: list[str], filters: Entry) -> dict[str, float]:
     if name in have:
         return {name: 1.0}
     wave = {n: filters[n][0] for n in (name, *have)}
-    below = max((n for n in have if wave[n] <= wave[name]), key=wave.get, default=None)
-    above = min((n for n in have if wave[n] > wave[name]), key=wave.get, default=None)
+    below = max(
+        (n for n in have if wave[n] <= wave[name]), key=lambda n: wave[n], default=None
+    )
+    above = min(
+        (n for n in have if wave[n] > wave[name]), key=lambda n: wave[n], default=None
+    )
     if below is None or above is None:
         return dict.fromkeys([n for n in (below, above) if n], 1.0)
     share = (wave[name] - wave[below]) / (wave[above] - wave[below])
