@@ -62,7 +62,7 @@ class ReleaseDataset:
         manifest = json.loads(manifest_path.read_text())
         if manifest.get(
             "schema_version"
-        ) != "xmatch.observations.release.v1" or not manifest.get("sources"):
+        ) != "xmatch.observations.release.v2" or not manifest.get("sources"):
             raise ValueError("unsupported or empty observation release")
         self.photometry, inventories = [], []
         vocabularies = {"passbands": set(), "surveys": set(), "methods": set()}
@@ -84,14 +84,8 @@ class ReleaseDataset:
                 if sha256(path) != source[f"{kind}_sha256"].removeprefix("sha256:"):
                     raise ValueError("release shard checksum mismatch")
                 frame = pl.scan_parquet(path)
-                if (
-                    collect(frame.select(pl.len())).item() != source[f"{kind}_count"]
-                    or {
-                        key: str(value) for key, value in frame.collect_schema().items()
-                    }
-                    != source[f"{kind}_schema"]
-                ):
-                    raise ValueError("release shard schema/count mismatch")
+                if collect(frame.select(pl.len())).item() != source[f"{kind}_count"]:
+                    raise ValueError("release shard count mismatch")
                 if kind == "photometry":
                     self.photometry.append(frame)
                 elif kind == "inventory":
