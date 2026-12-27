@@ -55,10 +55,10 @@ import torch.nn.functional as F
 import torchfits
 from torch import Tensor
 
+from .._instruments import Entry, band, entries, value
 from ..device import _to
 from ..map.observation import Target
 from ..wcs.core import WCS, DistortionLookupTable
-from ._instruments import Entry, band, entries, value
 from .record import Exposure, Response, _window
 from .render import PSFModes
 

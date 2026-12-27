@@ -1,4 +1,4 @@
-"""The table of instruments, ``instruments.toml``, and the formulas in it."""
+"""The table of instruments, ``_data/instruments.toml``, and the formulas in it."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ def entries(more: Path | None = None) -> dict[str, Entry]:
 
 @lru_cache(maxsize=1)
 def _library() -> dict[str, Entry]:
-    with Path(__file__).with_name("instruments.toml").open("rb") as file:
+    with (Path(__file__).parent / "_data" / "instruments.toml").open("rb") as file:
         return tomllib.load(file)
 
 
@@ -85,6 +85,11 @@ def bands(entry: Entry) -> dict[str, tuple[float, float]]:
         band(entry, name): (float(pivot), float(width))
         for name, (pivot, width) in entry.get("filters", {}).items()
     }
+
+
+def passbands() -> dict[str, tuple[float, float]]:
+    """Pivot wavelength and width, in micron, of the bands of all instruments of torchsky."""
+    return {k: v for entry in entries().values() for k, v in bands(entry).items()}
 
 
 def value(formula: str | float, look: Callable[[str], Any]) -> Any:
