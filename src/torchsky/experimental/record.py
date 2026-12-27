@@ -1495,21 +1495,25 @@ class Record:
         s = _matching(self, sky)
         return (s * (_times(self.weight, s) - 2 * self.data)).sum()
 
-    def _light(self, sky: Sky | None) -> Tensor | None:
+    def _light(self, sky: Sky | None, listed: Tensor | None = None) -> Tensor | None:
         """The light ``(B, Q, H, W)`` that the exposures saw: of the sky that the record was
-        gathered about, or else of ``sky``. ``None`` if neither is known."""
-        if self.about is not None or sky is None:
+        gathered about, or else of ``sky`` and of sources ``listed`` beside it, as an image
+        ``(H, W)``. ``None`` if none is known."""
+        if self.about is not None or (sky is None and listed is None):
             return self.about
-        return _matching(self, sky)
+        light = self.data * 0 if sky is None else _matching(self, sky)
+        return (
+            light if listed is None else light + _to(listed, light.device, light.dtype)
+        )
 
     def _photons(self, light: Tensor) -> Tensor:
         """How many times as large ``light`` makes the variance of every cell, ``(B, H, W)``."""
         noise = self._noise_or_zeros()
         return 1 + noise[:, 1, None, None] * light[:, 0].clamp(min=0)
 
-    def _lit(self, sky: Sky | None) -> Record:
+    def _lit(self, sky: Sky | None, listed: Tensor | None = None) -> Record:
         """The record with the photon noise of the light in its weights, once and for all."""
-        light, noise = self._light(sky), self._noise_or_zeros()
+        light, noise = self._light(sky, listed), self._noise_or_zeros()
         if light is None:
             return self
         less = 1 / self._photons(light)[:, None]
@@ -1531,10 +1535,11 @@ class Record:
             grain = self.grain
         return F.pad(grain, (0, 0, 0, 0, 0, 2 - grain.shape[1]))
 
-    def _weighed(self, sky: Sky | None) -> Record:
+    def _weighed(self, sky: Sky | None, listed: Tensor | None = None) -> Record:
         """The record with the photon noise of the light, and with what the errors of the
         blurs make of it, once and for all."""
-        r, light, noise = self._lit(sky), self._light(sky), self._noise_or_zeros()
+        r, light = self._lit(sky, listed), self._light(sky, listed)
+        noise = self._noise_or_zeros()
         if light is None or not bool((noise[:, 2] > 0).any()):
             return r
         wrong = noise[:, 2, None, None] * _misplaced(light[:, 0], r.kernel[:, 0])
@@ -1552,13 +1557,14 @@ class Record:
         data = r.data - _times(r.weight, _matching(self, sky))
         return replace(r, data=data, about=None)
 
-    def _beyond(self, sky: Sky | None) -> Record:
+    def _beyond(self, sky: Sky | None, listed: Tensor | None = None) -> Record:
         """What ``sky`` leaves of one band, or all of its light, as if no sky had held any.
+        The light of sources ``listed`` stays, and is in the noise.
 
         The sums blur the light that no sky held (see :func:`_softened`). Through a blur two
         cells wide, a point would lack 2% of its light and a shift 7% of its length. So the
         light that the sums hold exactly is blurred as well, and the kernel has this blur."""
-        r = self._weighed(sky)
+        r = self._weighed(sky, listed)
         r = replace(r, kernel=_softened(r.kernel[0])[None], about=None)
         if self.about is None and sky is None:
             return r
@@ -1761,9 +1767,14 @@ class Record:
         """Fluxes of point sources at given positions, all blends solved together.
 
         The field is solved in tiles ten radii wide, each with every source within two
-        radii of it, and a tile keeps the sources inside it. The photon noise of the sky
-        that the record was gathered about counts, or else that of ``sky``, and so do the
-        errors of the blurs.
+        radii of it, and a tile keeps the sources inside it. The errors count the photons of
+        the sky that the record was gathered about, or else those of the sources and of
+        ``sky``, and what the errors of the blurs make of this light.
+
+        With few photons in the area of the blur, as in X-rays, take a record that was
+        gathered without a sky. The fluxes are then those of the exact fit to the counts. A
+        sky that was fitted to the same few photons gives less weight to the cells where
+        more of them fell by chance, and every source lacks up to half an error of its light.
 
         Args:
             band: the filter.
@@ -1795,8 +1806,18 @@ class Record:
                 "give a sky without the sources or one about them, not both"
             )
         whole = sky if about is None else about
-        field = self._field(band, ra_deg, dec_deg, whole, background, radius_arcsec)
+        fit = partial(
+            self._field, band, ra_deg, dec_deg, whole, background, radius_arcsec
+        )
+        field = fit()
         flux, error, pairs, values = field.solved()
+        said = self._noise_or_zeros()[_index(self.bands, band), 1:]
+        if self.about is None and about is None and bool((said > 0).any()):
+            # What a wrong weight does to a flux is of second order. After two rounds it is
+            # a hundredth of an error, also for a few photons.
+            for _ in range(2):
+                field = fit(field.light(flux))
+                flux, error, pairs, values = field.solved()
         if about is not None:
             kernel = self.kernel[_index(self.bands, band)][:1]
             image = _to(
@@ -1821,11 +1842,13 @@ class Record:
         sky: Sky | None = None,
         background: bool | str = True,
         radius_arcsec: float | None = None,
+        listed: Tensor | None = None,
     ) -> _Field:
-        """The sums of a band with some sources in them (see :meth:`measure`)."""
+        """The sums of a band with some sources in them (see :meth:`measure`). The light of
+        the sources ``listed`` ``(H, W)`` is in their noise."""
         if background not in (True, False, "own"):
             raise ValueError(f"background is True, False or 'own', not {background!r}")
-        r = self._select(band)._beyond(sky)
+        r = self._select(band)._beyond(sky, listed)
         device = _work_device(r.data)
         data, weight, kernel = (
             _to(m[0], device, torch.float64) for m in (r.data, r.weight, r.kernel)
@@ -2564,6 +2587,22 @@ class _Field(NamedTuple):
                         (level, level), (held * mine).sum(1), accumulate=True
                     )
                 yield _Blend(j, own, normal, right)
+
+    def light(self, flux: Tensor) -> Tensor:
+        """The image ``(H, W)`` of the sources with these fluxes."""
+        h, w = self.data.shape[-2:]
+        knots, out = _knots(self.kernel[:1]), self.data.new_zeros(h * w)
+        span = torch.arange(-self.radius, self.radius + 1, device=flux.device)
+        inside = (self.x > -0.5) & (self.x < w - 0.5)  # false for NaN
+        inside &= (self.y > -0.5) & (self.y < h - 0.5)
+        for j in torch.nonzero(inside)[:, 0].split(_CHUNK // len(span) ** 2 + 1):
+            x, y = self.x[j], self.y[j]
+            gx = x.round().long()[:, None, None] + span
+            gy = y.round().long()[:, None, None] + span[:, None]
+            on = (gx >= 0) & (gx < w) & (gy >= 0) & (gy < h)
+            image = _stamps(knots, x, y, self.radius)[0] * flux[j, None, None]
+            out.index_add_(0, (gy * w + gx)[on], image[on])
+        return out.view(h, w)
 
     def solved(self) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """Fluxes, errors and covariance (index pairs and values)."""
