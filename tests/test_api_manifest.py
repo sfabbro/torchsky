@@ -29,7 +29,6 @@ NAMESPACES = (
     "torchsky.map.field.gaussian",
     "torchsky.map.field.chromatic",
     "torchsky.map.field.shared_nuisance_likelihood",
-    "torchsky.map.exposure_fit",
 )
 
 
