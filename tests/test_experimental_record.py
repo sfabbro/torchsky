@@ -18,6 +18,7 @@ import torch.nn.functional as F
 
 from torchsky.experimental import _sums
 from torchsky.experimental import record as rec
+from torchsky.experimental.matched import MatchedExposure
 from torchsky.experimental.record import (
     Around,
     Exposure,
@@ -25,7 +26,6 @@ from torchsky.experimental.record import (
     Record,
     Response,
     Sky,
-    calibrate,
     gather,
     infer,
     predict,
@@ -45,9 +45,11 @@ from torchsky.map import (
     plan,
     resample,
 )
+from torchsky.spectral_measure import GaussianBeam
 from torchsky.wcs import WCS
 
 N, RA, DEC, PITCH, BAND = 320, 110.8, -73.45, 0.03, "F277W"
+calibrate = partial(rec.calibrate, pointing_error=0.3)
 
 
 def header(ra, dec, pitch, shape, angle=0.0, flip=1.0) -> dict:
@@ -80,6 +82,16 @@ def gauss(fx: float, fy: float, angle: float = 0.0, k: int = 17) -> torch.Tensor
     v = -x * math.sin(angle) + y * math.cos(angle)
     g = torch.exp(-4 * math.log(2) * ((u / fx) ** 2 + (v / fy) ** 2))
     return (g / g.sum()).float()
+
+
+class Opaque:
+    """A pointing that only goes from the detector to the sky."""
+
+    def __init__(self, cards: dict) -> None:
+        self.cards = cards
+
+    def pixel_to_world(self, u, v):
+        return WCS(self.cards).pixel_to_world(u, v)
 
 
 ROUND = gauss(4.5, 4.5)[None]
@@ -299,6 +311,9 @@ def test_wrong_input_is_refused():
         gather([], GRID)
     with pytest.raises(ValueError, match="needs weights"):
         Response(VARYING)
+    dirty = gauss(4.5, 4.5) - gauss(9.0, 9.0)
+    with pytest.raises(ValueError, match="sums to nothing"):
+        Response(PSFModes(dirty[None], oversample=4))
     with pytest.raises(ValueError, match="finite everywhere"):
         replace(truth, mean=truth.mean / 0)
     with pytest.raises(ValueError, match="must not be negative"):
@@ -312,6 +327,37 @@ def test_wrong_input_is_refused():
     away = replace(e[0], wcs=header(RA + 180.0, -DEC, 0.063, (150, 150)))
     with pytest.raises(ValueError, match="not on the projection of the target"):
         gather([away], GRID)
+
+
+def test_a_radio_image_is_read_as_its_header_says():
+    """Points in Jy per beam, in a turned image with axes of frequency and Stokes. The beam
+    leans 60 degrees from north to east."""
+    sky = header(RA, DEC, 0.9, (150, 150), 25.0, -1.0)
+    beam = {"BMAJ": 5.0 / 3600, "BMIN": 3.2 / 3600, "BPA": 60.0}
+    more = {"NAXIS": 4, "NAXIS3": 1, "NAXIS4": 1, "CTYPE3": "FREQ", "CTYPE4": "STOKES"}
+    more |= {"CRVAL3": 3e9, "CRVAL4": 1.0, "CD3_3": 2e9, "CD4_4": 1.0}
+    grid = Target(header(RA, DEC, 0.8, (180, 180)))
+    x, y = torch.tensor([[50.0, 90.3, 130.6], [60.2, 120.4, 70.9]]).double()
+    flux = torch.tensor([1.0, 0.5, 2.0]).double()
+    ra, dec = grid.wcs.pixel_to_world(x, y)
+    v, u = torch.meshgrid(*[torch.arange(150).double()] * 2, indexing="ij")
+    lon, lat = (p[..., None] for p in WCS(sky).pixel_to_world(u, v))
+    east, north = (lon - ra) * torch.cos(dec.deg2rad()), lat - dec
+    s, c = math.sin(math.radians(beam["BPA"])), math.cos(math.radians(beam["BPA"]))
+    along, across = (east * s + north * c) / beam["BMAJ"], (east * c - north * s)
+    image = 2.0 ** (-4 * (along**2 + (across / beam["BMIN"]) ** 2)) @ flux
+
+    restored = GaussianBeam.from_header(beam)
+    image = image.float() / float(restored.solid_angle())  # Jy per steradian
+    noise = torch.full_like(image, float(image.max()) ** 2 / 1e6)
+    e = Exposure(image, noise, sky | beam | more, Response(restored), "3 GHz")
+    steradian = math.radians(1 / 3600) ** 2  # one arcsec^2
+    found = gather([e], grid).measure("3 GHz", ra, dec).flux
+    assert torch.allclose(found * steradian, flux, rtol=1e-3)
+    found = MatchedExposure.from_exposure(e).at_sky(ra, dec).flux * 0.9**2
+    assert torch.allclose(found.double() * steradian, flux, rtol=1e-3)
+    plain = coadd([replace(e, wcs=sky)], grid).data
+    assert torch.equal(coadd([e], grid).data, plain)
 
 
 def in_unit(exposures, unit: float) -> list[Exposure]:
@@ -2360,11 +2406,7 @@ def test_calibrate_moves_a_distorted_wcs_and_any_other_pointing():
     assert isinstance(as_wcs[0].wcs, WCS)
     assert away(as_wcs[0].wcs.to_header(include_naxis=True), e.wcs) < 2e-5
 
-    class Opaque:
-        def pixel_to_world(self, u, v):
-            return WCS(bent.wcs).pixel_to_world(u, v)
-
-    fixed, table = calibrate([replace(bent, wcs=Opaque())], truth)
+    fixed, table = calibrate([replace(bent, wcs=Opaque(bent.wcs))], truth)
     u, v = torch.tensor([[0.0, 0.0, 140.0], [0.0, 140.0, 140.0]]).double()
     for mine, want in zip(
         fixed[0].wcs.pixel_to_world(u, v), WCS(e.wcs).pixel_to_world(u, v), strict=True
@@ -2626,6 +2668,7 @@ def test_whiten_states_the_noise_that_neighbours_share():
                 e,
                 data=predict(truth, e).nan_to_num() + 0.05 * noise,
                 variance=torch.full_like(e.data, 0.05**2),
+                wcs=Opaque(e.wcs),
             )
         )
     fixed, _ = whiten(exposures, truth)
