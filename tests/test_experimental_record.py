@@ -1393,8 +1393,13 @@ def stating(exposures, error: float) -> list[Exposure]:
 
 def test_a_record_knows_what_the_noise_of_an_exposure_is_like():
     """The weight in a cell, what light adds, and the error of the blur; also of an
-    exposure without a value."""
+    exposure without a value. A value that is not used says nothing, whatever noise the
+    file states for it."""
     shallow, deep = flat(0.1, 0.02), *stating([flat(0.05, 0.01)], 0.1)
+    corner = torch.zeros_like(shallow.keep)
+    corner[0, 0] = True
+    stated = shallow.variance.masked_fill(corner, 1e-9)
+    shallow = replace(shallow, variance=stated, mask=~corner)
     other = flat(0.2, 0.04, "F444W", used=False)
     record = gather([shallow, deep, other], GRID)
     assert record.count == (2, 0)

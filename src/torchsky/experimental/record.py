@@ -932,14 +932,17 @@ def _pixels(
 
 
 def _noise(exposure: Exposure, target: Target) -> Tensor:
-    """What the noise of an exposure is like, whatever its mask: three numbers.
+    """What the noise of an exposure is like: three numbers.
 
     The weight that it adds to a cell, the variance that one unit of light adds to a value
     over that of a value without light, and the square of the error of its blur. The first
-    two are means over the values, weighted by their inverse variances, so that values with
-    next to no weight do not count."""
+    two are means over the values in use, weighted by their inverse variances, so that
+    values with next to no weight do not count. If a mask hides all values, they are means
+    over the hidden ones."""
     like, variance = exposure.data, exposure.variance
-    ok = torch.isfinite(variance) & (variance > 0)
+    ok = exposure.keep
+    if not bool(ok.any()):
+        ok = torch.isfinite(variance) & (variance > 0)
     if not bool(ok.any()):
         return like.new_zeros(3)
     device, dtype = _work_device(like), torch.float64

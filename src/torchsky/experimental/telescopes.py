@@ -281,6 +281,8 @@ class _Detector:
             own = light * (data.clamp(min=0) - level)
             usual = float(_some(stated - own, sure).median())
             variance = stated * usual / (usual + torch.where(mask, own, 0.0))
+            mask &= variance > 0  # else a dead value: less than a sky without photons
+            variance = _believed(variance, mask, usual)
         if isinstance(light, Tensor):
             light = torch.where(mask, light, 0.0)
         above = torch.where(mask, data - level, 0.0)
@@ -396,6 +398,29 @@ def _darkest(data: Tensor, keep: Tensor) -> tuple[float, float] | None:
         _some(apart, torch.isfinite(apart)), torch.tensor([0.1587, 0.8413])
     )
     return level, float((high - low) / 2) ** 2 / 2
+
+
+def _believed(variance: Tensor, mask: Tensor, usual: float) -> Tensor:
+    """The variance of every value, for an archive that states next to no noise for a few.
+
+    Most of these have a flag. But one in 25,000 of WISE has none, and would count as much
+    as hundreds of others. So no value counts for more than twice the usual one, unless
+    those around it do too, as in the deep part of a mosaic. A value that is not used gets
+    the usual variance. This tells what the exposure is like where a mask hides all of it."""
+    variance = torch.where(mask, variance, usual)
+    y, x = torch.nonzero(variance < usual / 2, as_tuple=True)
+    if len(y):
+        rows, columns = (n - 1 for n in variance.shape)
+        beside = [(i, j) for i in (-1, 0, 1) for j in (-1, 0, 1) if i or j]
+        around = torch.stack(
+            [
+                variance[(y + i).clamp(0, rows), (x + j).clamp(0, columns)]
+                for i, j in beside
+            ]
+        )
+        least = around.median(0).values.clamp(max=usual) / 2
+        variance[y, x] = torch.maximum(variance[y, x], least)
+    return variance
 
 
 def _some(image: Tensor, sure: Tensor) -> Tensor:
