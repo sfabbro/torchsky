@@ -782,11 +782,15 @@ def test_of_twins_and_noise_the_light_needs_one_and_none():
     field = record._field(BAND, *places, background=False, radius_arcsec=0.4)
     stay, flux, ratio = field.needed(5.0, 1.0)
     whole = field._replace(side=10_000)
-    assert sorted(whole.needed(5.0, 1.0)[0].tolist()) == sorted(stay.tolist())
+    # which of two twins goes is up to rounding, so both have one number here
+    number = torch.arange(len(x))
+    number[120:129] -= 120
+    again = whole.needed(5.0, 1.0)[0]
+    assert sorted(number[again].tolist()) == sorted(number[stay].tolist())
     assert float(ratio.min()) >= 5 and torch.equal(
         ratio, ratio.sort(descending=True)[0]
     )
-    real = torch.where(stay < 120, stay, stay - 120)[stay < 129]
+    real = number[stay[stay < 129]]
     assert len(real) == len(set(real.tolist())) > 100 and int((stay >= 129).sum()) < 3
     assert (
         float((flux[stay < 129] / f[real] - 1)[ratio[stay < 129] > 50].abs().max())
