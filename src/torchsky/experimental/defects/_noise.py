@@ -42,6 +42,8 @@ _KNOWN = 1e-3
 # An image too small to show its rate is taken to have the usual one, with the weight of so many
 # hit pixels.
 _FEW = 20.0
+# Largest logarithm of a rate of hits over the usual one, and of its inverse.
+_FURTHEST = math.log(1e6)
 # A hit is looked for within so many rows and columns of a pixel.
 _CLOSE = 2
 
@@ -191,13 +193,24 @@ def rate_of_hits(odds: Tensor, near: Tensor, light: int, usual: float) -> float:
     own = (pairs // 256 - 128).double() / STEPS
     best = (pairs % 256 - 128).double() / STEPS
     pixels = _FEW + usual * light
-    low, high = 1e-6, 1e6
-    # The number of hits grows more slowly than the rate that explains it.
+    share = counts * own.sigmoid() / best.sigmoid()
+    # The number of hits grows more slowly than the rate that explains it, so there is one
+    # solution. Newton's steps for the logarithm of the rate, kept between its bounds.
+    low, high = -_FURTHEST, _FURTHEST
+    rate = 0.0
     for _ in range(50):
-        rate = math.sqrt(low * high)
-        hits = _FEW + float((counts * _chance(own, best, rate)).sum())
-        low, high = (rate, high) if hits > rate * pixels else (low, rate)
-    return rate
+        chance = (best + rate).sigmoid()
+        hits = _FEW + float((share * chance).sum())
+        more = math.log(hits / pixels) - rate
+        slope = 1 - float((share * chance * (1 - chance)).sum()) / hits
+        low, high = (rate, high) if more > 0 else (low, rate)
+        step = more / slope
+        if not low <= rate + step <= high:
+            step = (low + high) / 2 - rate
+        rate += step
+        if abs(step) < 1e-9:
+            break
+    return math.exp(rate)
 
 
 def _chance(own: Tensor, best: Tensor, rate: float) -> Tensor:

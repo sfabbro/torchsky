@@ -495,6 +495,46 @@ def test_a_ridge_that_ends_must_stand_out_from_what_is_beside_it(waves, kind):
     assert near == [kind]
 
 
+def test_a_faint_line_needs_light_along_its_whole_chord():
+    shape = (768, 1024)
+    residual = torch.randn(shape, generator=draw(2))
+    residual += (trail(0.3, (0, 200), (1023, 560), 16.0, shape) / NOISE).float()
+    weight, amplifiers = torch.ones(shape), ((0, 1024),)
+    (search,) = find_lines([Search(residual, weight, amplifiers, 4.0)])
+    (line,) = (line for line in search.lines if line.kind == "trail")
+    for ratio, kind in ((line.chord, "trail"), (5.0, "weak")):
+        line = replace(line, chord=ratio)
+        assert _trails.classify(residual, weight, line, amplifiers) == kind
+
+
+@pytest.mark.parametrize("seed", [319, 515])
+def test_a_line_of_a_weave_has_parallels_further_away(seed):
+    """In blue light some thinned detectors show parallels of all strengths. One of them may
+    stand far above those beside it."""
+    shape, width, random = (768, 1024), 20.0, draw(seed)
+    places = torch.arange(-12, 13) + 0.6 * torch.rand(25, generator=random)
+    peaks = 0.13 * torch.rand(25, generator=random)
+    places[12], peaks[12] = 0.0, 0.14
+    away = torch.arange(768.0)[:, None] - 384 - 1.6 * width * places
+    ridges = peaks * torch.exp(-0.5 * (away * 2.35482 / width) ** 2)
+    noise, weight = torch.randn(shape, generator=random), torch.ones(shape)
+    start = Start(0, (0.0, 384.0), (1023.0, 384.0), width)
+    for light, alone in ((ridges.sum(1), False), (ridges[:, 12], True)):
+        residual = noise + (light - light.mean())[:, None]
+        (line,) = fit_lines(
+            residual[None],
+            weight[None],
+            [start],
+            reach=80,
+            segment=64,
+            steps=(0.5, 0.25),
+            exact=True,
+        )
+        assert _trails.prominence(residual, weight, line) > 6
+        line = replace(line, chord=5.8)
+        assert _trails._stands_alone(residual, weight, line) == alone
+
+
 @pytest.mark.parametrize("furthest, real", [(36.0, False), (76.0, True)])
 def test_a_faint_line_that_stays_near_a_border_may_be_a_glow(furthest, real):
     shape, start, end = (2048, 512), (4.0, 0.0), (furthest, 2047.0)
@@ -630,6 +670,34 @@ def test_a_trail_along_an_axis_may_begin_and_end_on_the_detector(
     assert not flagged(found, QualityBit.BAD_PIXEL)[light > 0].any()
     # The light is known by segments of 32 pixels, also where one is lit in part.
     assert abs(float(found.mean().sum() / light.sum()) - 1) < 0.1
+
+
+@pytest.mark.parametrize("lit, trails", [((3700, 3900), 0), ((3600, 3930), 1)])
+@pytest.mark.parametrize("seed", [1, 2])
+def test_a_streak_near_a_border_is_as_long_as_its_light(lit, trails, seed):
+    """A line is drawn up to a border near its end. What is drawn has no light."""
+    image = expose(cut_trail(10.0, 200.3, 1.0, lit, True, (4096, 400)), seed)
+    assert len(find_defects(image, Detector(GAIN, FULL)).trails) == trails
+
+
+def test_a_few_stars_in_a_column_are_no_solid_line():
+    """A short line as wide as a star has few pixels, and is looked at all the same."""
+    y, x = grid(1024, 400)
+    stars_there = sum(star(200.0, row, 3000.0, 3.0, x) for row in (580.0, 610.0, 640.0))
+    streak = 10 * torch.exp(-0.5 * ((x - 200) * 2.35482 / 3) ** 2)
+    streak = streak * ((y >= 550) & (y <= 870))
+    for light, low, high in ((stars_there, -0.1, 0.1), (streak, 0.6, 0.9)):
+        residual = (expose(NOISE * light, 3) - SKY) / NOISE
+        weight = torch.ones_like(residual)
+        (line,) = fit_lines(
+            residual[None],
+            weight[None],
+            [Start(0, (200.0, 550.0), (200.0, 870.0), 5.0)],
+            reach=40,
+            segment=32,
+            steps=(0.5, 0.25),
+        )
+        assert low < _trails.solid(residual, weight, line) < high
 
 
 @pytest.mark.parametrize("steep", [True, False])

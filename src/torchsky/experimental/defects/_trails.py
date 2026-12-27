@@ -110,9 +110,14 @@ _SURE = ("trail", "ray", "spike", "fading", "axis")
 # no source itself. So it is judged on what is left when all sources are out.
 _FAINT = 0.4
 # There it is a trail if it stands so far above the scatter of its parallels and its chord has
-# this ratio, or less far if the chord has a larger one.
+# this ratio, which it needs in the first part too, or less far if the chord has a larger one.
 _BARE_PLAIN, _BARE_CHORD = 6.0, 5.5
 _BARE_LEAST, _BARE_CLEAR = 3.0, 8.5
+# In blue light some thinned detectors show a weave: parallels all over the image, of which one
+# may stand far above those beside it, but not above all within so many widths. This height
+# and the ratio of the chord came to at most 10.3 together there. All but one of the faint
+# trails on 1,905 random detectors have more than 11.
+_BARE_AROUND, _BARE_BOTH = 12, 11.0
 
 
 @dataclass(eq=False)
@@ -535,6 +540,8 @@ def classify(
         Its kind.
     """
     kind = _kind(residual, weight, line, amplifiers, stars, wells)
+    if kind == "trail" and line.peak < _FAINT and line.chord < _BARE_CHORD:
+        return "weak"
     if bare and kind == "trail":
         return kind if _stands_alone(residual, weight, line) else "weak"
     if bare and kind in ("weak", "partial", "peaked", "fading"):
@@ -553,10 +560,13 @@ def classify(
 
 def _stands_alone(residual: Tensor, weight: Tensor, line: Line) -> bool:
     """Whether a line that is fainter than any source has no parallels like it."""
-    if prominence(residual, weight, line) > _BARE_PLAIN:
-        return True
     clear = line.chord > _BARE_CLEAR
-    return clear and prominence(residual, weight, line, others=True) > _BARE_LEAST
+    if clear and prominence(residual, weight, line, others=True) > _BARE_LEAST:
+        return True
+    if prominence(residual, weight, line) <= _BARE_PLAIN:
+        return False
+    around = prominence(residual, weight, line, others=True, times=_BARE_AROUND)
+    return line.chord + around > _BARE_BOTH
 
 
 def _kind(
@@ -864,10 +874,16 @@ def solid(residual: Tensor, weight: Tensor, line: Line, parts: int = 8) -> float
     reach = int(2.5 * width) + 1
     lit = slice(line.path.first, line.path.last + 1)
     values, used = (q[lit] for q in strip(residual, weight, line.path, reach))
-    place = torch.arange(-reach, reach + 1, device=values.device)
-    core = place.abs() <= width / 2
-    right = (place > 1.5 * width) & (place <= 2.5 * width)
-    left = (place < -1.5 * width) & (place >= -2.5 * width)
+    place = torch.arange(-reach, reach + 1)
+    zones = (
+        place.abs() <= width / 2,
+        (place > 1.5 * width) & (place <= 2.5 * width),
+        (place < -1.5 * width) & (place >= -2.5 * width),
+    )
+    # A short and narrow line has fewer parts, so that each has enough pixels.
+    pixels = len(values) * min(int(zone.sum()) for zone in zones)
+    parts = min(parts, max(pixels // (enough + enough // 5), 1))
+    core, right, left = (zone.to(values.device) for zone in zones)
     draw = torch.Generator().manual_seed(1)
 
     def low(part: Tensor, mask: Tensor) -> float:

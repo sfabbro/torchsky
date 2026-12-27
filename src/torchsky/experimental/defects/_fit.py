@@ -35,8 +35,8 @@ _FEWEST = 4
 _SEGMENT, NARROW = 32, 12.0
 # The bins hold bounded votes. A line that is brighter than this, in units of the noise, looks
 # wider on them, because its wings reach the bound too. It is fitted on the pixels, divided so
-# that it is as bright as this.
-_BRIGHT = 10.0
+# that it is as bright as this. No line is that bright if the bins show less than the second.
+_BRIGHT, _FAINT = 10.0, 0.4
 # Signal-to-noise ratio of a segment beyond which more of it does not count when the lit
 # part is found, and the gain or loss of one segment.
 _TYPICAL, _STEP = (0.6, 4.0), 2.0
@@ -723,18 +723,11 @@ class _Asked:
         (p, q), (r, s) = one, (d, e)
         a, c, f, h = a + 1e-3, c + 1e-3, f + 1e-3, h + 1e-3
         first, second, light, moved = terms.unbind(2)
+        x, y = torch.stack((p, q, first)), torch.stack((r, s, second))
         both = a * c - b * b
-
-        def without(x: Tensor, y: Tensor, u: Tensor, v: Tensor) -> Tensor:
-            return (c * x * u - b * (x * v + y * u) + a * y * v) / both
-
-        f, g, h = (
-            f - without(p, r, p, r),
-            g - without(p, r, q, s),
-            h - without(q, s, q, s),
-        )
-        light = light - without(p, r, first, second)
-        moved = moved - without(q, s, first, second)
+        x, y = (c * x - b * y) / both, (a * y - b * x) / both
+        f, g, light = (torch.stack((f, g, light)) - p * x - r * y).unbind()
+        h, moved = (torch.stack((h, moved)) - q * x[1:] - s * y[1:]).unbind()
         left = f * h - g * g
         return [
             (h * light - g * moved) / left,
@@ -760,16 +753,17 @@ def _curve_step(
     ``most``, or if the path is curved already."""
     shift, bend = torch.where(use, shift, 0.0), along**2 * curved[:, None]
     terms = torch.stack((torch.ones_like(along), along, bend, shift), 2)
+    curves = terms[..., :3]
     small = torch.diag(terms.new_tensor([1e-6, 1e-6, 1e-3]))
     trust = torch.where(use, 1 / variance, 0.0)
     noise = torch.where(use, variance, 1.0).sqrt()
 
     def fitted(told: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         """Coefficients, what they give at every segment, and the matrix of the fit."""
-        sums = torch.bmm(terms.mT, terms * told[..., None])
-        normal = sums[:, :3, :3] + small
-        found, _ = torch.linalg.solve_ex(normal, sums[:, :3, 3:])
-        return found[..., 0], torch.bmm(terms[..., :3], found)[..., 0], normal
+        sums = torch.bmm(curves.mT, terms * told[..., None])
+        normal = sums[..., :3] + small
+        found, _ = torch.linalg.solve_ex(normal, sums[..., 3:])
+        return found[..., 0], torch.bmm(curves, found)[..., 0], normal
 
     told = trust
     for _ in range(4):
@@ -1064,16 +1058,18 @@ def fit_candidates(
     fine: list[tuple[int, Start]] = []
     left = dict(enumerate(jobs))
     while left:
-        again: dict[int, Job] = {}
-        for scale in SCALES:
+        # What is fitted again goes to the first scale or to the second one. With the last one
+        # ahead of them, most of it is still in time for these.
+        for scale in (SCALES[-1], *SCALES[:-1]):
             some = {n: j for n, j in left.items() if j.candidate.scale is scale}
+            left = {n: j for n, j in left.items() if n not in some}
             fits = _on_bins(bins, list(some.values()), scale)
             for (n, (image, candidate, sure)), coarse in zip(some.items(), fits):
                 if coarse is None:
                     continue
                 wide = scale.fwhm > NARROW
                 lost = not wide and coarse.fwhm > _bin_reach(scale) * BIN / 2
-                if coarse.fwhm > NARROW:
+                if coarse.fwhm > NARROW and coarse.peak > _FAINT:
                     lines[n] = fit_bright(residual[image], weight[image], coarse)
                     if lines[n] is not None:
                         continue
@@ -1088,7 +1084,7 @@ def fit_candidates(
                         end=coarse.end,
                         scale=SCALES[0 if finest else 1],
                     )
-                    again[n] = Job(image, other, lost or finest)
+                    left[n] = Job(image, other, lost or finest)
                     continue
                 lines[n] = coarse
                 uneven = coarse.contrast > 12 and candidate.steady < 0.35
@@ -1097,7 +1093,6 @@ def fit_candidates(
                 if coarse.fwhm <= scale.reach / 2:
                     width = max(scale.fwhm, min(coarse.fwhm, NARROW))
                     fine.append((n, Start(image, coarse.start, coarse.end, width)))
-        left = again
     # Only lines of the finest scale get here.
     fits = fit_lines(
         residual,

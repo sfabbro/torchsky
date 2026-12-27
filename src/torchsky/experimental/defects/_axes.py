@@ -61,7 +61,9 @@ _STRIPE = 0.5
 _PIECE, _RATIO, _VOTES, _SCORE = 64, 2.0, 2.0, 8.0
 # So many of the best lines are looked at across, on about so many of their rows, and
 # followed in so many groups of them.
-_SEEN, _READ, _GROUPS = 60, 600, 8
+_SEEN, _READ, _GROUPS = 60, 608, 8
+# A part of a trail has at least this share of the light of another one.
+_DIM = 0.4
 
 
 def find_cut_trails(
@@ -378,8 +380,8 @@ def _followed(
     before, after, first, last = torch.tensor(runs).T[..., None]
     middle, climb, size = (before + after) / 2, after - before, last - first
     reach, wide = 3 * box, 6 * box + _CLIMB // 2
-    # The same number of rows of each, fewer of a shorter one.
-    count = size.clamp_max(_READ)
+    # The same number of rows of each, fewer of a shorter one. They fall into equal parts.
+    count = size.clamp_max(_READ) // _PARTS * _PARTS
     step = torch.arange(int(count.max()))
     along = (step * size / count).floor() / size - 0.5
     row = (first + (step * size / count).floor()).long()
@@ -404,7 +406,7 @@ def _followed(
     # Two sigma of the difference between two medians.
     noise = 3.5 / count.sqrt()
     profiles = _profiles(levels, missing < count / 2, box)
-    near = [n for n, p in enumerate(profiles) if _narrow(p, float(noise[n]), box)]
+    near = torch.nonzero(_narrow(profiles, noise[:, 0], box))[:, 0].tolist()
     if not near:
         return []
     sigma = 0.75 * stars / FWHM
@@ -416,22 +418,19 @@ def _followed(
         rows = int(count[n])
         table, way, middles = table[:rows], along[n, :rows], centre[n, :rows]
 
-        def profile(line: tuple[float, float], parts: int = 1) -> Tensor:
-            """The profiles across a line on parts of the rows."""
+        def beside(line: tuple[float, float]) -> Tensor:
+            """``(R, C)`` the values by their distance from a line."""
             place = (line[0] + line[1] * way).round().long() - middles  # noqa: B023
             place = place[:, None] + offset + wide
             values = table.gather(1, place.clamp(0, 2 * wide))  # noqa: B023
             values[(place < 0) | (place > 2 * wide)] = torch.nan
-            some = values.tensor_split(parts)
-            level = torch.stack([v.nanmedian(0).values for v in some])
-            known = torch.stack([2 * v.isnan().sum(0) < len(v) for v in some])
-            return _profiles(level, known, box)
+            return values
 
         line = float(middle[n]), float(climb[n])
         # The sums know the way to a few pixels. Straight through the middle of the light on
         # parts of the rows: the median of all slopes, which a star on some of them does not
         # move.
-        group = F.avg_pool1d(profile(line, _GROUPS)[:, None], 3, 1, 1)[
+        group = F.avg_pool1d(_across(beside(line), _GROUPS, box)[:, None], 3, 1, 1)[
             :, 0, 2 * box : -2 * box
         ]
         light = (group - group.amax(1, keepdim=True) / 2).clamp_min(0)
@@ -440,45 +439,68 @@ def _followed(
         one, other = torch.triu_indices(_GROUPS, _GROUPS, 1)
         turn = float(((at[other] - at[one]) / (part[other] - part[one])).median())
         line = line[0] + float((at - turn * part).median()), line[1] + turn
-        (across,), (straight,) = profile(line), profile((line[0], 0.0))
-        if not _narrow(across, float(noise[n]), box):
+        values = beside(line)
+        across = _across(values, 1, box)
+        if not bool(_narrow(across, noise[n], box)):
             continue
         # What the detector does is sharp right along its columns, and less so along a line
         # that noise has turned a little.
-        both = torch.stack((across, straight))[:, 2 * box : -2 * box]
+        straight = _across(beside((line[0], 0.0)), 1, box)
+        both = torch.cat((across, straight))[:, 2 * box : -2 * box]
         if (
             float(both.diff(dim=1).abs().max())
             > steepest * float(both.max()) + noise[n]
         ):
+            continue
+        # A row of stars is bright in places. A trail has even light, or the fit refuses it.
+        light = _across(values, _PARTS, box)[:, reach - 1 : reach + 2].mean(1)
+        if _share_even(light) * float(size[n]) < 0.8 * SHORTEST:
             continue
         ends = line[0] - line[1] / 2, line[0] + line[1] / 2
         found.append(((ends[0], float(first[n])), (ends[1], float(last[n]))))
     return found
 
 
-def _narrow(profile: Tensor, noise: float, box: int) -> bool:
-    """Whether there is light near the line, and less than half of it a little further."""
-    top = float(profile[2 * box : -2 * box].max())
-    sides = profile[box : box + 3].mean(), profile[-box - 3 : -box].mean()
-    return top > max(_STRIPE / 2, 3 * noise) and max(map(float, sides)) < top / 2
+def _share_even(light: Tensor) -> float:
+    """The largest share of the parts, in one piece, with light like that of one of them."""
+    alike = (light[:, None] > _DIM * light) & (_DIM * light[:, None] < light)
+    votes = torch.where(alike & (light > _DIM * _STRIPE), 1.0, -2.5)
+    _, first, last = best_run(votes[None])
+    return float((last - first).max()) / len(light)
+
+
+def _narrow(profiles: Tensor, noise: Tensor, box: int) -> Tensor:
+    """``(N,)`` whether there is light near each line, and less than half of it a little
+    further."""
+    top = profiles[:, 2 * box : -2 * box].amax(1)
+    left, right = profiles[:, box : box + 3], profiles[:, -box - 3 : -box]
+    beside = torch.maximum(left.mean(1), right.mean(1))
+    return (top > (3 * noise).clamp_min(_STRIPE / 2)) & (beside < top / 2)
+
+
+def _across(values: Tensor, parts: int, box: int) -> Tensor:
+    """``(parts, C)`` profiles across a line, each on one of so many equal parts of it."""
+    some = values.view(parts, -1, values.shape[1])
+    known = 2 * some.isnan().sum(1) < some.shape[1]
+    return _profiles(some.nanmedian(1).values, known, box)
 
 
 def _profiles(levels: Tensor, known: Tensor, box: int) -> Tensor:
     """Medians ``(N, C)`` of the columns over the level on both sides. What is not known, such
     as a dead column, lies between what is beside it."""
-    found = torch.zeros_like(levels)
-    x = torch.arange(levels.shape[1])
-    for level, there, out in zip(levels, known, found, strict=True):
-        places = torch.nonzero(there)[:, 0]
-        if len(places) < len(level) / 2:
+    count = levels.shape[1]
+    found, x = levels.clone(), torch.arange(count)
+    for n in torch.nonzero(~known.all(1))[:, 0].tolist():
+        places = torch.nonzero(known[n])[:, 0]
+        if 2 * len(places) < count:
+            found[n] = 0
             continue
-        if len(places) < len(level):
-            right = torch.searchsorted(places, x).clamp(1, len(places) - 1)
-            left, right = places[right - 1], places[right]
-            share = ((x - left) / (right - left)).clamp(0, 1)
-            level = torch.lerp(level[left], level[right], share)
-        out[:] = level - torch.cat((level[:box], level[-box:])).median()
-    return found
+        right = torch.searchsorted(places, x).clamp(1, len(places) - 1)
+        left, right = places[right - 1], places[right]
+        share = ((x - left) / (right - left)).clamp(0, 1)
+        found[n] = torch.lerp(levels[n][left], levels[n][right], share)
+    sides = torch.cat((found[:, :box], found[:, -box:]), 1)
+    return found - sides.median(1, keepdim=True).values
 
 
 def _at_its_ends(line: Line, across: int, partly: bool = False) -> Line | None:
@@ -513,6 +535,9 @@ def _is_cut(
     does along its rows and columns."""
     shape = (residual.shape[0], residual.shape[1])
     if not line.stops or line.length < SHORTEST or line.snr < 25:
+        return False
+    # A line whose light ends near a border is drawn up to the border. That does not count.
+    if float(line.places[-1] - line.places[0]) + line.path.segment < SHORTEST:
         return False
     if line.support < 0.9 or line.contrast > 3 or line.peak < _STRIPE:
         return False
