@@ -49,7 +49,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import torch
@@ -58,8 +58,9 @@ from torch import Tensor
 
 from ..device import _to
 from ..map.operators.nested_kernel import _fast_len
+from ..spectral_measure import GaussianBeam
 from ..wcs.core import WCS, _sky_wcs
-from .record import Exposure, Response, _knots, _sample
+from .record import Exposure, Response, _degrees, _knots, _sample
 from .render import PSFModes
 
 __all__ = [
@@ -125,6 +126,8 @@ def _prepare_pixel_psf(
     Normalized so that any native-pixel stride-``o_in`` slice of mode 0 sums to 1.0.
     """
     psf = response.psf
+    if isinstance(psf, GaussianBeam):
+        raise TypeError("the beam of a header needs an Exposure: use from_exposure")
     if isinstance(psf, PSFModes):
         table = _to(psf.modes.detach(), device, torch.float64)
         o_in = psf.oversample
@@ -369,10 +372,14 @@ class MatchedExposure:
         svd_tol: float = 1e-4,
     ) -> MatchedExposure:
         """Construct from a :class:`~torchsky.experimental.record.Exposure`."""
+        response = exposure.response
+        if isinstance(response.psf, GaussianBeam):
+            table = response.psf.kernel(_degrees(exposure) / 4)[None]
+            response = replace(response, psf=PSFModes(table, 4, pixel_integrated=True))
         return cls(
             data=exposure.data,
             variance=exposure.variance,
-            response=exposure.response,
+            response=response,
             background=background,
             mask=exposure.mask,
             wcs=exposure.wcs,

@@ -83,6 +83,7 @@ from ..device import _to
 from ..map.image_plane_common import _convert_world_between_wcs
 from ..map.observation import ImageObservation, Target
 from ..map.operators.nested_kernel import _fast_len
+from ..spectral_measure import GaussianBeam
 from ..wcs.core import WCS, _sky_wcs
 from . import _sums
 from .render import PSFModes
@@ -802,9 +803,11 @@ class Response:
 
     Args:
         psf: the tables ``T_q``. Mode 0 is the blur itself, and all are scaled so that it
-            sums to one; the others change its shape. A tensor ``(Q, K, K)`` with ``K`` odd
-            is taken as it is, already on the cells of the target, for a beam that is known
-            on the sky.
+            sums to one; the others change its shape. A
+            :class:`~torchsky.spectral_measure.GaussianBeam` is the beam that the header of
+            a radio image gives. A tensor ``(Q, K, K)`` with ``K`` odd is taken as it is,
+            already on the cells of the target, for any other beam that is known on the sky,
+            such as one of an interferometer, which can sum to nothing.
         weights: the coefficients ``c_q``: ``None`` for one mode; ``(Q,)`` numbers that
             hold over the whole exposure; or a callable from detector pixel positions
             ``(x, y)`` to ``(..., Q)``, for a blur that changes over the detector.
@@ -815,33 +818,51 @@ class Response:
             count it once the light is known: in a record that was gathered about a sky.
     """
 
-    psf: PSFModes | Tensor
+    psf: PSFModes | GaussianBeam | Tensor
     weights: Tensor | Callable[[Tensor, Tensor], Tensor] | None = None
     at: tuple[float, float] | None = None
     error: float = 0.0
 
     def __post_init__(self) -> None:
-        k = self._tables
-        if not isinstance(k, Tensor) or not k.is_floating_point():
-            raise TypeError("psf must be a PSFModes or a floating-point tensor")
-        if k.ndim != 3 or k.shape[1] != k.shape[2] or k.shape[1] % 2 == 0:
-            raise ValueError("psf must have shape (Q, K, K) with K odd")
-        if k.shape[0] == 0 or not bool(torch.isfinite(k).all()):
-            raise ValueError("psf must be nonempty and finite")
-        if self.weights is None and k.shape[0] > 1:
+        if isinstance(self.psf, GaussianBeam):
+            if not self.psf.is_scalar:
+                raise ValueError("an exposure has one beam: select its channel")
+        else:
+            k = self.psf.modes if isinstance(self.psf, PSFModes) else self.psf
+            if not isinstance(k, Tensor) or not k.is_floating_point():
+                raise TypeError(
+                    "psf must be a PSFModes, a GaussianBeam or a floating-point tensor"
+                )
+            if k.ndim != 3 or k.shape[1] != k.shape[2] or k.shape[1] % 2 == 0:
+                raise ValueError("psf must have shape (Q, K, K) with K odd")
+            if k.shape[0] == 0 or not bool(torch.isfinite(k).all()):
+                raise ValueError("psf must be nonempty and finite")
+            rounding = torch.finfo(k.dtype).eps * k[0].numel()
+            if isinstance(self.psf, PSFModes) and not bool(
+                k[0].sum() > rounding * k[0].abs().max()
+            ):
+                raise ValueError(
+                    "the tables cannot be scaled to a blur that sums to one, since theirs "
+                    "sums to nothing: give the beam of an interferometer as a tensor on the "
+                    "cells of the target"
+                )
+        if self.weights is None and self._count > 1:
             raise ValueError("a psf of several modes needs weights")
-        if isinstance(self.weights, Tensor) and self.weights.shape != k.shape[:1]:
+        if isinstance(self.weights, Tensor) and self.weights.shape != (self._count,):
             raise ValueError("weights must be one number per mode, or a callable")
         if not 0 <= self.error < math.inf:
             raise ValueError("the error of a blur must be finite and not negative")
 
     @property
-    def _tables(self) -> Tensor:
-        return self.psf.modes if isinstance(self.psf, PSFModes) else self.psf
+    def _count(self) -> int:
+        """The number of tables."""
+        if isinstance(self.psf, GaussianBeam):
+            return 1
+        return len(self.psf.modes if isinstance(self.psf, PSFModes) else self.psf)
 
     def _coefficients(self, x: Tensor, y: Tensor) -> Tensor:
         """The coefficients ``(..., Q)`` of the tables at detector pixels ``(x, y)``."""
-        shape = (*x.shape, self._tables.shape[0])
+        shape = (*x.shape, self._count)
         if self.weights is None:
             return torch.ones(shape, dtype=x.dtype, device=x.device)
         if isinstance(self.weights, Tensor):
@@ -852,22 +873,60 @@ class Response:
         return c
 
 
-def _cells(exposure: Exposure, target: Target) -> Tensor:
-    """Steps on the target, in cells, of one detector pixel along its rows and columns, ``(2, 2)``."""
+def _steps(
+    exposure: Exposure, place: Callable[[Tensor, Tensor], tuple[Tensor, Tensor]]
+) -> Tensor:
+    """What one detector pixel along its rows and columns adds to ``place``, ``(2, 2)``."""
     like, at = exposure.data, exposure.response.at
     if at is None:
         at = (like.shape[1] - 1) / 2, (like.shape[0] - 1) / 2
     kind = {"dtype": torch.float64, "device": _work_device(like)}
     x, y = (torch.tensor([c - 0.5, c + 0.5, c, c], **kind) for c in at)
-    px, py = _place(_as_wcs(exposure.wcs), target.wcs, x, y[[2, 3, 0, 1]])
-    steps = [torch.stack([p[1] - p[0], p[3] - p[2]]) for p in (px, py)]
-    cells = torch.stack(steps).detach()
-    if not bool(torch.isfinite(cells).all()) or float(cells.det().abs()) == 0.0:
+    steps = [torch.stack([p[1] - p[0], p[3] - p[2]]) for p in place(x, y[[2, 3, 0, 1]])]
+    out = torch.stack(steps).detach()
+    if not bool(torch.isfinite(out).all()) or float(out.det().abs()) == 0.0:
         raise ValueError(
             "the middle of an exposure is not on the projection of the target, or its WCS "
             "is not valid"
         )
-    return cells
+    return out
+
+
+def _cells(exposure: Exposure, target: Target) -> Tensor:
+    """Steps on the target, in cells, of one detector pixel along its rows and columns, ``(2, 2)``."""
+    return _steps(exposure, partial(_place, _as_wcs(exposure.wcs), target.wcs))
+
+
+def _degrees(exposure: Exposure) -> Tensor:
+    """The same steps in degrees on the sky, to the east and to the north."""
+
+    def place(x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
+        lon, lat = _sky_wcs(exposure.wcs).pixel_to_world(x, y)
+        east = torch.remainder(lon - lon[0] + 180, 360) - 180
+        return east * lat.mean().deg2rad().cos(), lat
+
+    return _steps(exposure, place)
+
+
+def _pixels(
+    exposure: Exposure, target: Target, x: Tensor, y: Tensor
+) -> tuple[Tensor, Tensor]:
+    """The columns and rows of an exposure at places on the target, to a hundredth, by steps
+    along a plane. Only the way from the detector to the sky has to be known."""
+    wcs, back = _as_wcs(exposure.wcs), torch.linalg.inv(_cells(exposure, target))
+    x, y, back = x.double(), y.double(), _to(back, x.device)
+    height, width = exposure.data.shape
+    u, v = (torch.full_like(x, (n - 1) / 2) for n in (width, height))
+    for _ in range(_TURNS):
+        before = u, v
+        px, py = _place(wcs, target.wcs, u, v)
+        du, dv = back @ torch.stack([x - px, y - py])
+        # places far off the detector do not count, and its WCS may not hold there
+        u, v = (u + du).clamp(-9, width + 8), (v + dv).clamp(-9, height + 8)
+        went = torch.maximum((u - before[0]).abs(), (v - before[1]).abs())
+        if not bool((went > 0.01).any()):
+            break
+    return u, v
 
 
 def _noise(exposure: Exposure, target: Target) -> Tensor:
@@ -899,6 +958,9 @@ def _kernel(exposure: Exposure, target: Target) -> Tensor:
     psf, like = exposure.response.psf, exposure.data
     if isinstance(psf, Tensor):
         return _to(psf, like.device, like.dtype)
+    if isinstance(psf, GaussianBeam):
+        sky = _degrees(exposure) @ torch.linalg.inv(_cells(exposure, target))
+        return _to(psf.kernel(sky.to(like.dtype))[None], like.device)
     device = _work_device(like)
     table = _to(psf.modes, device, torch.float64)
     table = table * psf.oversample**2 / table[0].sum()
@@ -2818,7 +2880,7 @@ def calibrate(
     exposures: Iterable[Exposure],
     sky: Sky,
     *,
-    pointing_error: float = 0.3,
+    pointing_error: float,
     gain_error: float = math.inf,
     background_error: float = math.inf,
     motion_error: float = 0.0,
@@ -2841,9 +2903,10 @@ def calibrate(
         exposures: read one at a time.
         sky: the sky they are compared with.
         pointing_error: standard deviation of the pointing about the header before the fit,
-            in arcsec along each axis. The fit starts from the best whole cell within three
-            of these. Zero keeps the pointing. A header stays a header and a ``WCS`` a
-            ``WCS``; any other object comes back within one that moves it.
+            in arcsec along each axis. It is the telescope's own, so it has no default. The
+            fit starts from the best whole cell within three of these. Zero keeps the
+            pointing. A header stays a header and a ``WCS`` a ``WCS``; any other object
+            comes back within one that moves it.
         gain_error: standard deviation of the gain about one before the fit; zero keeps it.
         background_error: the same for the background about zero.
         motion_error: how far a star may have moved since the other exposures, as a
@@ -3748,23 +3811,6 @@ class _Jury:
             pull[again] = self._pulls(_Suspects(*(m[again] for m in s)))[0]
         return self._marks(s, ~used & (pull > self.reject))
 
-    def _pixel(self, j: int, x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
-        """The columns and rows of an exposure at places on the target, to a hundredth, by
-        steps along a plane. Only that of the detector to the sky has to be known."""
-        e, back = self.exposures[j], torch.linalg.inv(self.cells[j])
-        height, width = e.data.shape
-        u, v = (torch.full_like(x, (n - 1) / 2) for n in (width, height))
-        for _ in range(_TURNS):
-            before = u, v
-            px, py = _place(e.wcs, self.frame, u, v)
-            du, dv = back @ torch.stack([x - px, y - py])
-            # places far off the detector do not count, and its WCS may not hold there
-            u, v = (u + du).clamp(-9, width + 8), (v + dv).clamp(-9, height + 8)
-            went = torch.maximum((u - before[0]).abs(), (v - before[1]).abs())
-            if not bool((went > 0.01).any()):
-                break
-        return u, v
-
     def _suspects(self, maps: Sequence[Tensor]) -> _Suspects:
         """The values that the maps mark, one per exposure, with those around them."""
         who, at, places = [], [], []
@@ -3784,7 +3830,7 @@ class _Jury:
         for j, (e, used) in enumerate(zip(self.exposures, self.used, strict=True)):
             height, width = e.data.shape
             some = torch.nonzero(who != j)[:, 0]
-            u, v = self._pixel(j, x[some], y[some])
+            u, v = _pixels(e, self.target, x[some], y[some])
             on = (u > -2) & (u < width + 1) & (v > -2) & (v < height + 1)
             some, u, v = some[on], u[on].round(), v[on].round()
             # the pixels around it lie on a plane, to a thousandth of a cell
@@ -4334,7 +4380,7 @@ def _of_a_point(
         left, weight, blur = (
             _to(m, device, light.dtype) for m in (r.left, r.alone, r.blur)
         )
-        u, v = _place(target.wcs, _as_wcs(e.wcs), x, y)
+        u, v = _pixels(e, target, x, y)
         on = _inside(u, v, shape)
         # The next of the points for which the blur is known. What lies between is far less
         # than a blur.

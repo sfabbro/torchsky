@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 from torch import Tensor
@@ -48,6 +49,30 @@ class SpectralMoments:
         return torch.sqrt(self.variance)
 
 
+def _footprint(pixel_to_tangent_deg: Tensor) -> Tensor:
+    if (
+        pixel_to_tangent_deg.shape != (2, 2)
+        or not pixel_to_tangent_deg.is_floating_point()
+    ):
+        raise ValueError("pixel_to_tangent_deg must be a floating 2x2 Jacobian")
+    if not bool(torch.isfinite(pixel_to_tangent_deg).all()):
+        raise ValueError("pixel_to_tangent_deg must be finite")
+    return torch.linalg.inv(pixel_to_tangent_deg)
+
+
+def _gaussian(covariance: Tensor, radius: int) -> tuple[Tensor, Tensor, Tensor]:
+    """A Gaussian of peak one at the pixels up to ``radius`` from its middle, and their
+    offsets ``x`` and ``y``."""
+    coordinates = torch.arange(
+        -radius, radius + 1, dtype=covariance.dtype, device=covariance.device
+    )
+    y, x = torch.meshgrid(coordinates, coordinates, indexing="ij")
+    positions = torch.stack((x, y), dim=-1)
+    inverse = torch.linalg.inv(covariance)
+    exponent = torch.einsum("yxi,...ij,yxj->...yx", positions, inverse, positions)
+    return torch.exp(-0.5 * exponent), x, y
+
+
 @dataclass(frozen=True, slots=True)
 class GaussianBeam:
     """Scalar or per-channel restoring beam described by its FITS angles.
@@ -59,6 +84,18 @@ class GaussianBeam:
     major_deg: Tensor
     minor_deg: Tensor
     position_angle_deg: Tensor
+
+    @classmethod
+    def from_header(cls, header: Mapping[str, Any]) -> GaussianBeam:
+        """The beam that ``BMAJ``, ``BMIN`` and ``BPA`` of an image header give."""
+        if "BMAJ" not in header or "BMIN" not in header:
+            raise ValueError("the header has no restoring beam (BMAJ and BMIN)")
+        return cls(
+            *(
+                torch.tensor(float(header.get(key, 0)), dtype=torch.float64)
+                for key in ("BMAJ", "BMIN", "BPA")
+            )
+        )
 
     @property
     def is_scalar(self) -> bool:
@@ -114,14 +151,7 @@ class GaussianBeam:
         """
         if type(radius) is not int or radius < 0:
             raise ValueError("radius must be a nonnegative integer")
-        if (
-            pixel_to_tangent_deg.shape != (2, 2)
-            or not pixel_to_tangent_deg.is_floating_point()
-        ):
-            raise ValueError("pixel_to_tangent_deg must be a floating 2x2 Jacobian")
-        if not bool(torch.isfinite(pixel_to_tangent_deg).all()):
-            raise ValueError("pixel_to_tangent_deg must be finite")
-        footprint = torch.linalg.inv(pixel_to_tangent_deg)
+        footprint = _footprint(pixel_to_tangent_deg)
         source = self._sky_covariance(pixel_to_tangent_deg)
         destination = target._sky_covariance(pixel_to_tangent_deg)
         difference = destination - source
@@ -136,15 +166,25 @@ class GaussianBeam:
             )
         if radius == 0 and not bool(no_change.all()):
             raise ValueError("a broader target beam requires nonzero kernel radius")
-        inverse = torch.linalg.inv(broaden)
-        coordinates = torch.arange(
-            -radius, radius + 1, dtype=broaden.dtype, device=broaden.device
-        )
-        y, x = torch.meshgrid(coordinates, coordinates, indexing="ij")
-        positions = torch.stack((x, y), dim=-1)
-        exponent = torch.einsum("yxi,...ij,yxj->...yx", positions, inverse, positions)
-        kernel = torch.exp(-0.5 * exponent)
+        kernel, x, y = _gaussian(broaden, radius)
         kernel = torch.where(no_change[..., None, None], (x == 0) & (y == 0), kernel)
+        return kernel / kernel.sum(dim=(-1, -2), keepdim=True)
+
+    def kernel(self, pixel_to_tangent_deg: Tensor) -> Tensor:
+        """Sample the beam itself on pixels, as a kernel that sums to one.
+
+        The Jacobian and the output are those of :meth:`matching_kernel`. The kernel ends
+        where the Gaussian falls below the rounding error of its peak.
+        """
+        footprint = _footprint(pixel_to_tangent_deg)
+        covariance = (
+            footprint @ self._sky_covariance(pixel_to_tangent_deg) @ footprint.mT
+        )
+        width = float(torch.linalg.eigvalsh(covariance).max()) ** 0.5
+        rounding = torch.finfo(covariance.dtype).eps
+        kernel, _, _ = _gaussian(
+            covariance, math.ceil(width * math.sqrt(-2 * math.log(rounding)))
+        )
         return kernel / kernel.sum(dim=(-1, -2), keepdim=True)
 
     def _sky_covariance(self, like: Tensor) -> Tensor:
