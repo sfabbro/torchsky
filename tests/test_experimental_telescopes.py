@@ -179,6 +179,7 @@ def euclid(folder: Path, visible: bool) -> Made:
     for k, stem in enumerate(("1-1.E", "1-1.F") if visible else ("DET11", "DET31")):
         data = scene(level, share, blank - share * level, k)
         noise = (blank + share * (data - level)).clamp(min=1.0).sqrt()
+        noise[80, 90] = 1e-3  # as the archive says of some bad values
         about = {"FLXSCALE": 1e-3, "GAIN": 4.0} if visible else {"ZPAB": 30.0}
         # hit by a cosmic ray, on an object too, bad, saturated and hit, and a flag that
         # spoils nothing
@@ -230,6 +231,7 @@ def wise(folder: Path) -> Made:
     level, blank, share, frame = 30.0, 25.0, 1 / 3.2, header(2.75)
     data = scene(level, share, blank - share * level)
     noise = (blank + share * (data - level)).clamp(min=1.0).sqrt()
+    noise[20, 30] = noise[40, 50] = 1e-3  # as the archive says of a few values
     about = {"TELESCOP": "WISE", "BAND": 1, "MAGZP": 20.5, "MJD_OBS": 55300.5}
     about |= frame | {"EQUINOX": 2000.0, "RADECSYS": "FK5"}
     marked = flags((20, 30, 1), (21, 31, 8))
@@ -276,6 +278,8 @@ def test_the_exposures_of_every_camera_mean_the_same(make, tmp_path):
         ratio = e.variance[e.keep] / noise**2
         assert float(ratio.mean()) == pytest.approx(1, rel=0.03)
         assert float(ratio.std()) < 0.03
+        # and where the archive states next to none
+        assert float(e.variance.min()) > 0.4 * noise**2
         assert e.photon == pytest.approx(made.share * made.unit, rel=1e-3)
         assert e.time_mjd == made.time
         # what a prior and calibrate want to know of the instrument
