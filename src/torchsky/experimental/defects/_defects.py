@@ -18,7 +18,6 @@ from ._background import (
     Amplifiers,
     Background,
     check_image,
-    measure_sky,
     usable_pixels,
 )
 from ._crosstalk import CrosstalkLight
@@ -38,10 +37,12 @@ from ._fill import predict
 from ._fit import NARROW, Line
 from ._network import STEPS, CompiledNetwork, DefectNetwork, packed
 from ._noise import at_own_rate, without_tails
+from ._sky import measure_sky
 from ._trails import (
     DIM,
     VOTE,
     Search,
+    Shadows,
     fills_wells,
     find_full_trails,
     find_lines,
@@ -492,6 +493,7 @@ def _steps(
     # bad ones, and the offsets of the rows would take the light of one that follows them.
     # So such trails go first.
     lines: list[Line] = []
+    shadows = Shadows(background)
     apart = torch.ones_like(good)  # but not near a trail that fills the wells
     bent = bounded(residual, VOTE)
     if trails:
@@ -501,12 +503,14 @@ def _steps(
             take_out(line, weight, apart)
         known = weight.masked_fill(dead, 0.0)
         along = find_column_trails(residual, bent, known, stars=fwhm, wells=wells)
+        along = shadows.told(along)
         for line in along:
             take_out(line, weight, known)
         lines += along
         along = find_cut_trails(
             residual, bent, known, amplifiers, columns=True, stars=fwhm, wells=wells
         )
+        along = shadows.told(along)
         for line in along:
             take_out(line, weight)
         lines += along
@@ -515,12 +519,14 @@ def _steps(
     if trails:
         known = weight.masked_fill(off | dead, 0.0)
         along = find_row_trails(residual, bent, known, stars=fwhm, wells=wells)
+        along = shadows.told(along)
         for line in along:
             take_out(line, weight, known)
         lines += along
         along = find_cut_trails(
             residual, bent, known, amplifiers, columns=False, stars=fwhm, wells=wells
         )
+        along = shadows.told(along)
         for line in along:
             take_out(line, weight)
         lines += along
@@ -535,12 +541,13 @@ def _steps(
     # Cosmic rays and single pixels.
     if network is None:
         network = _package_network(data.device)
-    even = without_tails(residual, good & ~off, electrons)
+    sound = good & ~off
+    even = without_tails(residual, sound, electrons)
     odds = packed(network, even, electrons, fwhm)
-    judged = good & ~(bleeds | off)
+    judged = sound & ~bleeds
     odds = at_own_rate(odds, judged & (residual > 0), network.usual_rate)
     hits = (odds > STEPS * math.log(threshold / (1 - threshold))) & judged
-    hits = sharper_than_stars(residual, hits, width)
+    hits = sharper_than_stars(residual, hits, sound, width)
     # Too little light is no cosmic ray.
     bits |= (hits & (residual > 0)).to(torch.uint8) * int(QualityBit.COSMIC_RAY)
     bits |= (hits & (residual <= 0)).to(torch.uint8) * int(QualityBit.BAD_PIXEL)
@@ -556,7 +563,7 @@ def _steps(
             return residual
 
         residual = levelled(residual)
-        lines = yield Search(residual, weight, amplifiers, fwhm, wells, lines)
+        lines = yield Search(residual, weight, amplifiers, fwhm, wells, lines, shadows)
         # A flare may fill the wells on a short part of the chord.
         flares = [line.kind == "trail" and fills_wells(wells, line) for line in lines]
         if any(flares):

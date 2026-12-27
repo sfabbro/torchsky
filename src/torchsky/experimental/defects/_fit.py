@@ -178,7 +178,8 @@ class Path:
 #: * ``"spike"``: the diffraction spike of a star.
 #: * ``"fading"``: bright at the border of the detector and lost further in: the spike of a
 #:   star that is not on it, or a satellite that enters the shadow of the Earth.
-#: * ``"axis"``: a row, a column, or the border of the detector or of an amplifier.
+#: * ``"axis"``: a row, a column, the border of the detector or of an amplifier, or the straight
+#:   edge of a shadow.
 #: * ``"band"``: wider than any source above the weather can be; the sky or the detector.
 #: * ``"blob"``: too short for its width: an arc, a halo, a galaxy.
 #: * ``"peaked"``: most of the light is in a few places, as for a row of stars.

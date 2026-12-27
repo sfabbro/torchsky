@@ -456,16 +456,20 @@ def narrower_than_stars(three: Tensor, level: Tensor, fwhm: float) -> Tensor:
     return 2 * top - before - after > most + 2 * math.sqrt(6)
 
 
-def sharper_than_stars(residual: Tensor, hits: Tensor, fwhm: float) -> Tensor:
+def sharper_than_stars(
+    residual: Tensor, hits: Tensor, good: Tensor, fwhm: float
+) -> Tensor:
     """The hits that no star could make.
 
     The brightest pixel of a hit must fall off faster than a star of three quarters of the
     width would, in at least one direction and with one standard deviation of noise allowed
-    for. Light that came through the air and the telescope cannot do that.
+    for. Light that came through the air and the telescope cannot do that. A direction tells
+    nothing where it leaves the image or meets a bad pixel, for a star may be cut there.
 
     Args:
         residual: ``(H, W)`` data minus sky, in units of the noise.
         hits: ``(H, W)`` Boolean.
+        good: ``(H, W)`` Boolean, ``True`` for the values to use.
         fwhm: width of the stars in pixels.
 
     Returns:
@@ -499,7 +503,8 @@ def sharper_than_stars(residual: Tensor, hits: Tensor, fwhm: float) -> Tensor:
     # The last four neighbours, and those on the opposite side of the pixel.
     after, before = light[5:], light[:4].flip(0)
     away = light.new_tensor([1.0, 2.0, 1.0, 2.0])[:, None]  # distances squared
-    falls = (2 * top - after - before) / away
+    known = F.pad(good, (1, 1, 1, 1)).reshape(-1)[around]
+    falls = (2 * top - after - before) / away * (known[5:] & known[:4].flip(0))
     star = 8 * math.log(2) / (0.75 * fwhm) ** 2
     sharp = (falls.amax(0) > star) | (value <= 0)
     kept = torch.zeros_like(hits)

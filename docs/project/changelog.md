@@ -15,7 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   log odds of every pixel, and the light that trails and faint columns add with its
   variance, so that a fit can leave pixels out, let them count less, or model what lies on
   them. What differs from camera to camera is read from the image: the value at which wells
-  are full, how often the noise throws a high value, and how many pixels are hit.
+  are full, how often the noise throws a high value, and how many pixels are hit. The sky
+  follows the light to a vignetted rim, into a shadow, and through the halo of a very bright
+  star.
   `find_defects_many` does the same for all detectors of an exposure, and on a GPU it
   searches several of them for trails side by side.
   `link_trails` follows trails across the detectors of a camera, and `trail_light` draws

@@ -18,8 +18,10 @@ from ...device import _to
 STEPS = 16
 
 _WEIGHTS = Path(__file__).resolve().parents[2] / "_data" / "defect_network.npz"
-# Rows and columns are padded to a multiple of this, because of the three halvings.
+# The network needs a multiple of so many rows and columns, because of the three halvings.
 _MULTIPLE = 8
+# It sees so many more on each side, made up from those next to the border.
+_BEYOND = 8
 
 
 def pack(log_odds: Tensor) -> Tensor:
@@ -39,11 +41,18 @@ def stabilised(residual: Tensor, electrons: Tensor | float) -> Tensor:
 
 
 def _views(residual: Tensor, electrons: Tensor | float) -> Tensor:
-    """What the network sees of a residual ``(H, W)``: two maps ``(2, H, W)``. The first one
-    keeps the order of the brightest pixels, the second one spreads out those near the noise.
+    """What the network sees of a residual ``(H, W)``: three maps ``(3, H, W)``. The first one
+    keeps the order of the brightest pixels, the second one spreads out those near the noise,
+    and the third one has what stands out from the light round it, however bright that is.
     """
     even = stabilised(residual, electrons)
-    return torch.stack((torch.asinh(even), (even / 4).clamp(-2, 2)))
+    # The mean of 5 by 5 pixels, in a form that takes half the time once it is compiled.
+    near = F.pad(even[None], (2, 2, 2, 2), mode="replicate")[0]
+    near = near[4:] + near[3:-1] + near[2:-2] + near[1:-3] + near[:-4]
+    near = near[:, 4:] + near[:, 3:-1] + near[:, 2:-2] + near[:, 1:-3] + near[:, :-4]
+    return torch.stack(
+        (torch.asinh(even), (even / 4).clamp(-2, 2), torch.asinh(even - near / 25))
+    )
 
 
 def _layer(inputs: int, outputs: int, stride: int = 1, dilation: int = 1):
@@ -54,11 +63,13 @@ def _layer(inputs: int, outputs: int, stride: int = 1, dilation: int = 1):
 class DefectNetwork(nn.Module):
     """A small U-Net at half resolution: residual in, log odds of a sharp defect out.
 
-    The weights that come with the package learned from cosmic rays of thin and of thick
-    detectors, laid on simulated and real skies of every sharpness: those of 115 dark frames
-    of MegaCam and 15 of GMOS, and of 70 exposures from the telescopes of Las Cumbres. They
-    say how likely a pixel is a cosmic ray or a bad pixel. Stars of a sharper camera than any
-    in the training can fool the network, which is why :func:`find_defects` checks its hits
+    The weights that come with the package are the mean of two networks. The first one learned
+    from cosmic rays of thin and of thick detectors, laid on simulated and real skies of every
+    sharpness: those of 115 dark frames of MegaCam and 15 of GMOS, and of 210 images from
+    the telescopes of Las Cumbres. The second one went on from there with real exposures of
+    six cameras, on which the hits that are beyond doubt were dimmed or given more noise. The
+    network says how likely a pixel is a cosmic ray or a bad pixel. Stars of a sharper camera
+    than any in the training can fool it, which is why :func:`find_defects` checks its hits
     against the width of the stars.
 
     Args:
@@ -74,7 +85,7 @@ class DefectNetwork(nn.Module):
         super().__init__()
         self.slope, self.offset, self.usual_rate = slope, offset, usual_rate
         fine, middle, coarse = 32, 48, 64
-        self.read = _layer(2 * 4, fine)
+        self.read = _layer(3 * 4, fine)
         self.fine = _layer(fine, fine)
         self.halve = _layer(fine, middle, stride=2)
         self.middle = _layer(middle, middle)
@@ -144,10 +155,13 @@ class DefectNetwork(nn.Module):
         self, residual: Tensor, electrons: Tensor | float, width: Tensor
     ) -> Tensor:
         rows, columns = residual.shape
-        room = (0, -columns % _MULTIPLE, 0, -rows % _MULTIPLE)
+        # A mirror beyond the borders: zeros would give a star that they cut a sharp edge.
+        room = (_BEYOND, _BEYOND + -columns % _MULTIPLE)
+        room += (_BEYOND, _BEYOND + -rows % _MULTIPLE)
+        residual = F.pad(residual[None], room, mode="reflect")[0]
         if isinstance(electrons, Tensor) and electrons.ndim == 2:
-            electrons = F.pad(electrons, room, value=1.0)
-        maps = _views(F.pad(residual, room), electrons)[None]
+            electrons = F.pad(electrons[None], room, mode="reflect")[0]
+        maps = _views(residual, electrons)[None]
         maps = maps.to(self.write.weight.dtype)
         maps = maps.contiguous(memory_format=torch.channels_last)
         fine = self.read(F.pixel_unshuffle(maps, 2))
@@ -161,8 +175,8 @@ class DefectNetwork(nn.Module):
         middle = middle + self.join_middle(middle)
         fine = fine + F.interpolate(self.to_fine(middle), scale_factor=2)
         fine = fine + self.join_fine(fine)
-        out = F.pixel_shuffle(self.write(fine), 2)[0, 0, :rows, :columns]
-        return out.float() * self.slope + self.offset
+        out = F.pixel_shuffle(self.write(fine), 2)[0, 0, _BEYOND:, _BEYOND:]
+        return out[:rows, :columns].float() * self.slope + self.offset
 
     def compiled(self, shape: tuple[int, int], path: str | Path) -> CompiledNetwork:
         """The same network, compiled ahead of time for detectors of one shape.

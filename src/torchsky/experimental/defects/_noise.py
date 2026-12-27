@@ -30,7 +30,7 @@ _ADDED = 1.0
 _LEAST = 1e-4
 # What the network makes of a lone pixel: the chance of a hit is one half at the first value,
 # and the log odds rise by the second number per unit of the noise. A test holds it to this.
-_HALF, _RISE = 4.8, 4.7
+_HALF, _RISE = 4.45, 5.5
 # From these log odds of a hit up a value stays, because noise is as good as ruled out. A hit
 # with a dimmer core would look like a star. The second number is how fast that sets in.
 _SURE, _SETS = 5.0, 2.0
