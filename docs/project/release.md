@@ -58,8 +58,9 @@ can sit between the two.
 ### Current range
 
 torchsky 0.7.0 requires `torch >= 2.13` (no upper bound) and
-`torchfits >= 1.3.3`. torchfits 1.3.3 is the first torch-free torchfits
-release, and it supports `torch >= 2.12`. Pixi's `test-torch-min` environment
+`torchfits >= 1.4.1`. torchfits is torch-free since 1.3.3 and supports
+`torch >= 2.12`, but in 1.3.3 the first reads of a process can hang when several
+threads make them. Pixi's `test-torch-min` environment
 resolves `pytorch 2.13.*`; the other test environments resolve conda-forge
 `pytorch 2.14.1`, and the newest-tested lane installs PyPI `torch 2.16.*`.
 

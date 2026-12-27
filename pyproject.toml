@@ -38,7 +38,7 @@ requires-python = ">=3.12"
 dependencies = [
     "torch>=2.13",
     "numpy>=2.0",  # Core numerical operations (np.trapezoid needs 2.0)
-    "torchfits>=1.3.3",
+    "torchfits>=1.4.1",
 ]
 
 [project.urls]

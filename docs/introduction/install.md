@@ -30,7 +30,7 @@ pip install "torchsky @ file:///path/to/torchsky-0.7.0-*.whl"   # a wheel you bu
 | PyTorch | 2.13 or newer (`>=2.13`, no upper bound; tested up to 2.16) |
 | GPU | Any CUDA build of a supported PyTorch, Apple MPS (float64-only paths raise) |
 | OS / architecture | Linux x86_64 (manylinux_2_28), macOS 14+ arm64 |
-| torchfits | 1.3.3 or newer |
+| torchfits | 1.4.1 or newer |
 
 The native extension is CPU-only C++ that neither includes nor links libtorch:
 tensors cross into it through DLPack without a copy, and its operators are
@@ -42,7 +42,7 @@ PyTorch. Other platforms build from the sdist.
 Release wheels target Linux x86_64 (manylinux_2_28) and macOS arm64 (macOS 14.0
 or newer); building from source works on the platforms in `pyproject.toml`.
 Package metadata requires Python >=3.12, [PyTorch](https://pytorch.org/) >=2.13
-and torchfits 1.3.3 or newer. CI tests the floor (pixi environment
+and torchfits 1.4.1 or newer. CI tests the floor (pixi environment
 `test-torch-min`) and the newest PyTorch available; `scripts/torch_support.json`
 records both.
 
