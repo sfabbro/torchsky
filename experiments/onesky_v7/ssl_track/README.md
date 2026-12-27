@@ -252,7 +252,7 @@ Embedding port and probes (labels enter only here, after training):
   and, apart, set 1 (tune cells) with `probe-z --fit-where/--score-where`.
   `specz --photoz name=...,path=...,z=COL[,lo=COL,hi=COL]` attaches published photo-z as
   references, never inputs: only those columns are read (torchfits, or Parquet), only rows
-  near the spec-z objects are kept, and xmatcher matches them (`sky`, best counterpart per
+  near the spec-z objects are kept, and xmatcher matches them (angular separation, best counterpart per
   spec-z object, left join, 1" by default as in the existing CLAUDS spec-z match on /arc),
   giving `pz_<name>` (NaN when unmatched or not a redshift, such as -99), its 68 % interval
   and the separation. The report gives the matched share, separation quantiles and the

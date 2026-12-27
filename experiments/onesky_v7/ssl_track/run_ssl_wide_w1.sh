@@ -347,8 +347,8 @@ if [ -z "$PY" ]; then
     "$PY" -m pip install -q transformers || { echo "transformers install failed"; exit 1; }
   fi
   if [ "$PROBES" = 1 ] && [ "${#PZA[@]}" -gt 0 ]; then
-    # The photo-z match is xmatcher's (0.7.2: Python 3.12 to 3.14, hats below 0.12).
-    "$PY" -m pip install -q "xmatcher>=0.7.2" \
+    # The photo-z match is xmatcher's (0.8.0: Python 3.12 to 3.14, torchsky 0.7.0 or later).
+    "$PY" -m pip install -q "xmatcher>=0.8.0" \
       || { echo "xmatcher install failed (PHOTOZ=none runs without the photo-z references)"; exit 1; }
   fi
 fi

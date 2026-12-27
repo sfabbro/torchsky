@@ -15,7 +15,7 @@ surveys: the probe fits on one set and scores the other as an independent test.
 
 Published photometric redshifts (e.g. the CLAUDS LePhare and Phosphoros catalogues) can be
 attached to those objects as references for the probe, never as inputs. The match is
-xmatcher's (`sky` matcher, best counterpart per spec-z object, left join, its exact
+xmatcher's (angular separation, best counterpart per spec-z object, left join, its exact
 declination-zone engine): the catalogue row nearest each spec-z position within the radius
 gives `pz_<name>` and, when the catalogue has them, `pz_<name>_lo`/`_hi` (its 68 % interval)
 and `pz_<name>_sep`. Only the asked columns of the catalogue are read (torchfits), and only
@@ -338,14 +338,14 @@ def xmatch_best(
     radius_arcsec: float,
 ) -> tuple[np.ndarray, np.ndarray]:
     """For each row of catalogue 1, the row of catalogue 2 nearest within `radius_arcsec`
-    (-1 where none) and the separation [arcsec] (inf where none), by xmatcher: `sky`
-    matcher, `find="best"` (per row of catalogue 1), left join, `fast` engine."""
+    (-1 where none) and the separation [arcsec] (inf where none), by xmatcher: angular
+    separation, `matches="best"` (per row of catalogue 1), every row of catalogue 1 kept, `fast` engine."""
     try:
         import polars as pl
         from xmatcher import CrossMatch
     except ImportError as e:  # fail closed: the match is xmatcher's
         raise RuntimeError(
-            f"photo-z matching needs xmatcher (pip install xmatcher): {e}"
+            f"photo-z matching needs xmatcher (pip install 'xmatcher>=0.8.0'): {e}"
         )
     left = pl.DataFrame(
         {
@@ -365,9 +365,9 @@ def xmatch_best(
         left,
         right,
         radius_arcsec=radius_arcsec,
-        matcher="sky",
-        find="best",
-        join_type="all1",
+        match_method="angular-separation",
+        matches="best",
+        keep_rows="all-from-1",
         engine="fast",
         ra_column_1="_ra1",
         dec_column_1="_dec1",
