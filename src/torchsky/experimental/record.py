@@ -46,9 +46,11 @@ one target add and subtract.
 
 **Conventions.** Pixel centres are 0-indexed, ``x`` along columns and ``y`` along
 rows. Exposures of one band share one unit of surface brightness (for example
-MJy/sr), and fluxes are in that unit times arcsec^2. Every array lives on the
-device of the exposures' tensors and in their dtype; positions are computed in
-float64.
+MJy/sr), and fluxes are in that unit times arcsec^2. Values per beam become surface
+brightness when they are divided by the solid angle of the beam; the noise of such an
+image is alike as far as the beam reaches, so its variance needs two thirds of the
+beam's area in pixels as a factor. Every array lives on the device of the exposures'
+tensors and in their dtype; positions are computed in float64.
 
 **Accuracy.** A sky is read between its cells by quintic splines. With three cells
 across the blur a read is right to about 0.05%; :meth:`Record.read_error` gives the
@@ -1084,17 +1086,17 @@ class Exposure:
         wcs: a FITS-style header, a :class:`~torchsky.wcs.WCS`, or any object with a
             ``pixel_to_world(x, y)`` that gives degrees in the frame of the target.
         response: the blur of the instrument.
-        band: name of the filter.
+        band: name of the filter, or of the range of energy or frequency.
         mask: ``(H, W)`` Boolean, ``True`` for the values to use. Values that are not
             finite or have no positive variance are never used.
         time_mjd: when it was taken, for the caller's own selections.
         photon: the variance that one unit of light adds to a value, a number or
             ``(H, W)``. It counts wherever a sky says how much light there is, never the
             values themselves, which would bias faint fluxes low.
-        doubt: ``(H, W)`` Boolean, ``True`` for values that a cosmic ray may have hit, as
-            far as an archive can tell. They are not used until :func:`calibrate` finds
-            that they hold no more light than a sky does.
-        passband: pivot wavelength and width of the filter, in micron, for a prior that
+        doubt: ``(H, W)`` Boolean, ``True`` for values that something may have spoilt, such
+            as a cosmic ray, as far as an archive can tell. They are not used until
+            :func:`calibrate` finds that they hold no more light than a sky does.
+        passband: pivot wavelength and width of the band, in micron, for a prior that
             compares bands. The width is the integral of the transmission over its largest
             value.
         pointing_error: how far off ``wcs`` may be, in arcsec along each axis, and
@@ -1171,7 +1173,7 @@ class Sky:
 
     Args:
         target: the grid.
-        bands: names of the filters.
+        bands: their names.
         mean: ``(B, Q, H, W)``, one map per kernel of the blur, in the data's unit. Every
             cell needs a value: one hole would reach the whole map through the blur.
         variance: ``(B, H, W)``, of mode 0, or ``None`` if it is not known.
@@ -1247,7 +1249,7 @@ class Sky:
         is that of one sum, whose weight is the derivative of the function.
 
         Args:
-            band: the filter.
+            band: the name of a band.
             ra_deg: ``(N,)`` positions in the frame of the target.
             dec_deg: ``(N,)`` positions.
             weight: gives the weight at so many arcsec east and north of a position, for two
@@ -1399,7 +1401,7 @@ class Record:
 
     Args:
         target: the grid.
-        bands: names of the filters.
+        bands: their names.
         data: ``(B, Q, H, W)``, the sums ``D_q``.
         weight: ``(B, Q, Q, H, W)``, the sums ``W_qp``.
         kernel: ``(B, Q, K, K)``, the blur.
@@ -1413,7 +1415,7 @@ class Record:
             sums hold only the difference from it with the error of sharing.
         misplaced: ``(B, H, W)``, the variance that errors of the blurs add to the flux of a
             point source on every cell. ``None`` stands for zeros.
-        passband: pivot wavelength and width of the filter of each band, in micron, or
+        passband: pivot wavelength and width of each band, in micron, or
             ``None`` where the exposures do not say it.
         grain: ``(B, 1, H, W)``, what one photon adds to the sums of a cell, in a record
             whose weights count the photons of a sky already (see :meth:`residual`). A
@@ -1497,7 +1499,7 @@ class Record:
 
     def _light(self, sky: Sky | None, listed: Tensor | None = None) -> Tensor | None:
         """The light ``(B, Q, H, W)`` that the exposures saw: of the sky that the record was
-        gathered about, or else of ``sky`` and of sources ``listed`` beside it, as an image
+        gathered about, or else of ``sky`` and of ``listed`` sources beside it, as an image
         ``(H, W)``. ``None`` if none is known."""
         if self.about is not None or (sky is None and listed is None):
             return self.about
@@ -1537,8 +1539,10 @@ class Record:
 
     def _weighed(self, sky: Sky | None, listed: Tensor | None = None) -> Record:
         """The record with the photon noise of the light, and with what the errors of the
-        blurs make of it, once and for all."""
-        r, light = self._lit(sky, listed), self._light(sky, listed)
+        blurs make of it, once and for all. Of sources that are ``listed``, ``(2, H, W)``,
+        the second image is for the errors of the blurs."""
+        everything, known = (None, None) if listed is None else listed
+        r, light = self._lit(sky, everything), self._light(sky, known)
         noise = self._noise_or_zeros()
         if light is None or not bool((noise[:, 2] > 0).any()):
             return r
@@ -1559,7 +1563,7 @@ class Record:
 
     def _beyond(self, sky: Sky | None, listed: Tensor | None = None) -> Record:
         """What ``sky`` leaves of one band, or all of its light, as if no sky had held any.
-        The light of sources ``listed`` stays, and is in the noise.
+        The light of ``listed`` sources stays, and is in the noise.
 
         The sums blur the light that no sky held (see :func:`_softened`). Through a blur two
         cells wide, a point would lack 2% of its light and a shift 7% of its length. So the
@@ -1701,7 +1705,7 @@ class Record:
         :meth:`measure`.
 
         Args:
-            band: the filter.
+            band: the name of a band.
             snr: smallest signal-to-noise ratio.
             negative: look for sources that are missing instead (see :meth:`change`).
             beside: whether each source has to reach ``snr`` beside the others too, all
@@ -1777,7 +1781,7 @@ class Record:
         more of them fell by chance, and every source lacks up to half an error of its light.
 
         Args:
-            band: the filter.
+            band: the name of a band.
             ra_deg: ``(N,)`` positions in the frame of the target.
             dec_deg: ``(N,)`` positions.
             sky: a model of everything that is not in the list. The fluxes are then
@@ -1813,10 +1817,17 @@ class Record:
         flux, error, pairs, values = field.solved()
         said = self._noise_or_zeros()[_index(self.bands, band), 1:]
         if self.about is None and about is None and bool((said > 0).any()):
+            # The errors of the blurs carry light far. A source that the exposures did not
+            # see may have any flux, and would spoil the errors of all others. So only the
+            # light counts there that is known. Noise alone brings none of N values further
+            # than this many errors.
+            least = math.sqrt(2 * math.log(max(1, len(flux))))
             # What a wrong weight does to a flux is of second order. After two rounds it is
             # a hundredth of an error, also for a few photons.
             for _ in range(2):
-                field = fit(field.light(flux))
+                noise = (error**2 - field.wrong).sqrt()
+                known = flux.where(flux.abs() > least * noise, 0)
+                field = fit(torch.stack([field.light(f) for f in (flux, known)]))
                 flux, error, pairs, values = field.solved()
         if about is not None:
             kernel = self.kernel[_index(self.bands, band)][:1]
@@ -1845,7 +1856,7 @@ class Record:
         listed: Tensor | None = None,
     ) -> _Field:
         """The sums of a band with some sources in them (see :meth:`measure`). The light of
-        the sources ``listed`` ``(H, W)`` is in their noise."""
+        ``listed`` sources is in their noise (see :meth:`_weighed`)."""
         if background not in (True, False, "own"):
             raise ValueError(f"background is True, False or 'own', not {background!r}")
         r = self._select(band)._beyond(sky, listed)
@@ -1905,7 +1916,7 @@ class Record:
         pointing are not in here, but in the table of :func:`calibrate`.
 
         Args:
-            band: the filter.
+            band: the name of a band.
             ra_deg: ``(N,)`` positions in the frame of the target.
             dec_deg: ``(N,)`` positions.
             sky: one sky for all dates.
@@ -4449,7 +4460,9 @@ def whiten(exposures: Iterable[Exposure], sky: Sky) -> tuple[list[Exposure], Ten
 
     One is common to neighbours, and nothing else tells it. The light of a point then
     scatters more from one exposure to the next than its values say. The variances of a
-    band grow by as much.
+    band grow by as much. One exposure alone has no next one: what its neighbours share
+    then passes for light, and its variance comes out too small. State this noise in the
+    variance, and do not call ``whiten``.
 
     Exposures that share nothing leave each other as they are, and nothing is taken from
     rows, columns or neighbours that is not certain by three times the error of white

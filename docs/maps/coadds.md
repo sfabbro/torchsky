@@ -279,8 +279,8 @@ strongly varying weight map means too few dithers for that `pixfrac`.
 ### Coadd the files of a telescope
 
 [`open_exposures`](../models/records.md#open-real-exposures) reads the calibrated files of
-JWST, Hubble, Euclid and WISE, with their units, flags, backgrounds and noise. The
-functions of this page take what it gives, and weight each pixel by its inverse variance:
+JWST, Hubble, Euclid, ZTF and other cameras, with their units, flags, backgrounds and noise.
+The functions of this page take what it gives, and weight each pixel by its inverse variance:
 
 ```python
 # fragment: `files` are calibrated exposures, "blurs" the folder of the blur tables

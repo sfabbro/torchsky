@@ -456,6 +456,7 @@ background = "sky / exposure"
 blank = "sky / exposure**2"
 electrons = "exposure"
 filter = ["DSVAL4"]
+frame = "ICRS"  # the header says FK5, which is the same to 0.03 arcsec
 time = "DATE_OBS"
 pointing_error = 1
 gain_error = 0.05

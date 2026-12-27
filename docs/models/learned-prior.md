@@ -158,7 +158,7 @@ rays. The second one is made about the first, because the galaxies here are brig
 ```python
 # fragment: `given` holds the exposures that `open_exposures` opened
 sky = infer(gather(given, target), Learned())
-given, moved = calibrate(given, sky, gain_error=0.01, reject=8.0)
+given, moved = calibrate(given, sky, reject=8.0)
 sky = infer(gather(given, target, sky=sky), Learned())
 ```
 
@@ -313,14 +313,15 @@ The stated variance was 1.2 to 3.1 times the real squared error in the median.
 
 ### A Filter That It Does Not Know
 
-`FILTERS` holds the filters of the telescopes in the campaign. For any other one, tell the
-pivot wavelength and the width, in micron.
+The prior reads the pivot wavelength and the width of a filter, in micron, from the
+exposures. `open_exposures` writes them there. For exposures of your own, say them yourself,
+unless `FILTERS` holds the band by its name.
 
 ```python
-# fragment: as above
-from torchsky.experimental.learned import FILTERS, Learned
+# fragment: `data`, `variance`, `header` and `blur` are those of an exposure
+from torchsky.experimental.record import Exposure
 
-sky = infer(record, Learned({**FILTERS, "HSC-G": (0.477, 0.139)}))
+exposure = Exposure(data, variance, header, blur, "HSC-G", passband=(0.477, 0.139))
 ```
 
 ### A Large Sky
@@ -357,6 +358,9 @@ exposures differ.
 ## What It Needs
 
 - **One unit for all filters.** Values are in MJy/sr, because the prior compares filters.
+- **Wavelengths from 0.3 to 22 micron.** The networks were taught on these. The prior takes
+  a band beyond them for the nearest one that it knows, so hold its sky against an exposure
+  that it has not seen before you trust its errors.
 - **A background of about zero.** Take it out before you gather.
 - **The photon noise.** Set `photon`, the variance that a unit of light adds, and give the
   variance without the light of the sources.

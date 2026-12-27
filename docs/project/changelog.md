@@ -25,9 +25,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `QualityBit.CROSSTALK` (64), for pixels that show light of another amplifier. It is one of
   `DEFAULT_ZERO_WEIGHT_BITS`, so `build_weight_product` gives such pixels no weight.
 - `torchsky.experimental.telescopes` (experimental): `open_exposures` opens the calibrated
-  exposures of JWST NIRCam, Hubble ACS and WFC3, Euclid and WISE, all alike: light in MJy/sr,
-  noise, the pixels to use, pointing and blur. `blur_files` names the public blur tables that
-  they need. Guide: [Open Real Exposures](../models/records.md#open-real-exposures).
+  exposures of any camera that has an entry in torchsky's table of instruments, all alike:
+  light in MJy/sr, noise, the pixels to use, pointing, wavelength and blur. The table has
+  JWST NIRCam, Hubble ACS and WFC3, Euclid, WISE, GALEX, XMM-Newton and ZTF. Another camera
+  needs a few lines in a table of your own, and no code. `blur_files` names the public blur
+  tables that they need. In their place you can give a function that measures the blur of
+  each exposure from its stars, which `StarField.of` finds on it. Guides: [Open Real
+  Exposures](../models/records.md#open-real-exposures), [Add an
+  Instrument](../models/records.md#add-an-instrument).
+- `Exposure(passband=, pointing_error=, gain_error=)` (experimental): the wavelength of a
+  band, for `Learned`, and how far off pointing and scale may be, for `calibrate`. So neither
+  needs numbers of its own for a telescope.
+- `GaussianBeam.from_header` reads the restoring beam of a radio image, and
+  `GaussianBeam.kernel` puts it on pixels. `Response` (experimental) takes such a beam. Guide:
+  [Radio Images](../models/records.md#radio-images).
 - `Sky.sum` (experimental): the light in an aperture, or in any other weighted sum over a
   sky, with an error that counts what neighbouring cells share. `Sky.draw` gives another sky
   that is as likely. Guide:
@@ -40,7 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and how much brighter it is, with the errors of both. Guide:
   [Measure How Stars Move](../models/records.md#measure-how-stars-move).
 - `calibrate` (experimental): `pointing_error` says how well the pointing is known, of any
-  kind and not only of a FITS header. `motion_error` lets single stars move by themselves.
+  kind and not only of a FITS header. It has no default. `motion_error` lets single stars
+  move by themselves.
   Values in `Exposure.doubt`, which an archive only suspects, come back where the sky or the
   other exposures explain them.
 - Example `jwst_supernova.py`: a supernova in GOODS-South, found and measured in twelve
@@ -60,6 +72,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `coadd`, `coadd_image_plane`, `coadd_healpix`, `resample`, `blot`, `match_sky`,
   `detect_outliers` and `aperture_uncertainty` take the exposures of
   `torchsky.experimental.record` as they are, with their inverse variance as weight.
+- `Record.detect` (experimental) judges a source by how rarely a sky without it shows as
+  much light. With few photons, as in X-rays, empty fields gave up to 3,800 false sources
+  above a ratio of five on four million cells. They now give as many as normal noise does.
+  The source's own photons do not count as noise, so faint ones are no longer lost in a
+  record that was gathered about their sky. Guide: [Few
+  Photons](../models/records.md#few-photons).
+- `Record.measure` (experimental) counts the photons of the sources in its list where the
+  record was gathered without a sky. Fluxes and errors are those of the exact fit to the
+  counts. The errors of bright sources over a dark sky were up to 100 times too small.
+- `Learned` (experimental) has no argument for filters. It reads their wavelengths from the
+  exposures, or from `FILTERS` by the name of the band.
+- `torchsky map --method field` takes no camera for granted. With
+  `--field-spectral-source svo` it needs `--svo-facility` and `--svo-instrument`, which were
+  those of JWST's NIRCam. `builtin` knows the bands of all cameras in the table of
+  instruments. Its wavelengths for NIRCam are newer, up to 0.5% from the old ones.
 - `whiten` (experimental) also takes out the noise that the values of a detector's row or
   column share, and raises the variances where neighbours share noise, so that the stated
   error of a point's light is right. One call takes detectors of different shapes. Guide:
@@ -90,12 +117,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- `torchsky.map.exposure_fit`, `torchsky.experimental.exposure_fit` and
+  `torchsky.experimental.scene_fit`, the two older fits of one sky to many exposures. Gather
+  a [record](../models/records.md) instead: it takes any camera and needs no catalogue, and
+  its fits cost the same for any number of exposures. torchsky 0.7.0 is the last version that
+  has them.
+- `torchsky.instrument`, which described the cameras of the exposure fit: the bits of their
+  flags, their filters and their times. The table of instruments does this for all cameras.
 - `calibrate` (experimental) has no `reach_arcsec`: it searches within three of the
   `pointing_error`. The distance at which values count less, `clip` of `calibrate` and
   `whiten`, is always four standard deviations, and the `wide` of `whiten` always 33 pixels.
 
 ### Fixed
 
+- Maps, records and scenes take headers with more than two axes, such as those of radio
+  images with a frequency and a Stokes parameter, and use their sky axes. `WCS` refuses a
+  wrong number of coordinates; two for a header of four axes gave wrong positions in silence.
+- `WCS.celestial` keeps the polynomial of `TPV` and an affine correction.
+- `Record.measure` (experimental) with one level for each part of the field, its default, let
+  the light of a bright source just outside a part into this level. All fluxes of the part
+  were then too low, some of them below zero.
+- `Response` (experimental) refuses tables that sum to nothing, which it cannot scale, and
+  says how to give the dirty beam of an interferometer.
+- `whiten` (experimental) takes a pointing that only goes from pixels to the sky.
 - `plan` puts an image in galactic or ecliptic coordinates on a grid around it. It took its
   outline for one in ICRS, so the grid was elsewhere, or an error said that the image
   crosses the horizon. Only the default projection and frame were concerned.

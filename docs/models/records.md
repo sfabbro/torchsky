@@ -49,7 +49,7 @@ flowchart LR
 
 | Name | What it is |
 |---|---|
-| [`Exposure`](../reference/experimental-record.md#torchsky.experimental.record.Exposure) | Calibrated values, their variance, where they point, the filter, and the blur |
+| [`Exposure`](../reference/experimental-record.md#torchsky.experimental.record.Exposure) | Calibrated values, their variance, where they point, the band (a filter, or a range of energy or frequency), and the blur |
 | [`Response`](../reference/experimental-record.md#torchsky.experimental.record.Response) | The blur, in the instrument's own pixels |
 | [`Record`](../reference/experimental-record.md#torchsky.experimental.record.Record) | The sums of many exposures, per filter |
 | [`Sky`](../reference/experimental-record.md#torchsky.experimental.record.Sky) | An estimate of the sky as the telescope passes it, with its variance, and with [sums over it](learned-prior.md#measure-an-aperture-or-a-shape) |
@@ -131,9 +131,11 @@ one exposure in memory, however many there are.
 ## Open Real Exposures
 
 [`open_exposures`](../reference/experimental-telescopes.md#torchsky.experimental.telescopes.open_exposures)
-opens the calibrated exposures of JWST's NIRCam, Hubble's ACS and WFC3, Euclid and WISE.
-Every archive has its own units, flags, noise and frame, and here they all come out alike.
-The blur comes from the public tables of each telescope, which
+opens the calibrated exposures of every camera in torchsky's table of instruments: JWST's
+NIRCam, Hubble's ACS and WFC3, Euclid, WISE, GALEX in the ultraviolet, XMM-Newton in X-rays,
+and ZTF on the ground. You can [add others](#add-an-instrument). Every archive has its own
+units, flags, noise and frame, and here they all come out alike. The blur comes from the
+public tables of each telescope, which
 [`blur_files`](../reference/experimental-telescopes.md#torchsky.experimental.telescopes.blur_files)
 finds for you.
 
@@ -162,19 +164,161 @@ record = gather(exposures, target)
 - **The classical way too:** [`coadd`](../maps/coadds.md) and the other functions of
   `torchsky.map` take these exposures as they are. `coadd(exposures, target,
   kernel="drizzle_square")` drizzles what `gather(exposures, target)` gathers.
-- **A blur of your own:** give a `Response` in place of the folder, for example one
-  [measured from the stars](measure-psf.md). Do this for bright stars in Euclid's visible
-  camera, and plan cells of 0.06 arcseconds. Its public table has one value per pixel, and
-  puts 5% too much of a star's light within 0.3 arcseconds.
-
-For any other instrument make the `Exposure` yourself, from tensors and a header. Its
-variance is that of a pixel without a source, and `photon` is what each unit of light adds
-to it. A prior that knows a sky, and `calibrate`, count this photon noise from the sky.
-Never take it from the value itself: one that happens to be low would get a small variance,
-and faint fluxes would come out too low.
+- **A blur of your own:** give a `Response` in place of the folder, or a function that
+  returns one for each exposure. From the ground, let this function
+  [measure the blur from the stars](measure-psf.md#exposures-from-the-ground). Do the same
+  for bright stars in Euclid's visible camera, and plan cells of 0.06 arcseconds. Its public
+  table has one value per pixel, and puts 5% too much of a star's light within 0.3
+  arcseconds.
 
 [An example](../published-examples/jwst_learned_sky.py) fetches nine exposures of SMACS 0723
 in three filters, and turns them into one sky.
+
+### Add an Instrument
+
+Another camera needs a few lines in a table, and no code. They say in the words of its files
+what a value is:
+
+\[
+\text{value} = \text{light} + \text{background} + \text{noise}, \qquad
+\text{variance} = \text{that of a blank sky} + \frac{\text{light}}{\text{electrons per unit}} .
+\]
+
+| What the lines tell | Their names |
+|---|---|
+| Which files are its own, and the images in them | `match`, `images`, `absent`, `none` |
+| What one unit of a value is worth, and the background in it | `data`, `unit`, `jansky`, `area`, `background` |
+| The noise of a blank sky, and that of the light itself | `variance` or `blank`, `electrons` |
+| Values that count, that do not, and that are in doubt | `spoil`, `fine`, `doubt`, `grow`, `linear` |
+| The band, its wavelength and its width | `filter`, `filters`, `band` |
+| Where and when it looked, and how far off the place and the scale may be | `frame`, `corner`, `time`, `pointing_error`, `gain_error` |
+| The blur, as public tables or as a formula | `blur` |
+
+What you leave out is found from the image where it can be. Without a background, the darkest
+parts of the detector tell it, and without a variance their scatter does. Here is a camera on
+the ground that sees a star of magnitude 20:
+
+<!-- docs: run -->
+```python
+import math
+import tempfile
+from pathlib import Path
+
+import torch
+import torchfits
+
+from torchsky.experimental.record import gather
+from torchsky.experimental.telescopes import open_exposures
+from torchsky.map import plan
+
+ENTRY = """
+["My camera"]
+match = {INSTRUME = "MYCAM"}          # words of the header that tell its files
+images = {data = "", flags = ["sci", "msk"]}  # the file itself, and the one beside it
+jansky = "3631 * 10**(-0.4 * MAGZP)"  # what one unit of the data is worth
+electrons = "GAIN"                    # that one unit stands for
+linear = "0.8 * SATURATE"             # values above it do not count
+band = "my r"
+filters.r = [0.64, 0.14]              # pivot wavelength and width, in micron
+time = "MJD_OBS"
+pointing_error = 0.1                  # in arcsec
+gain_error = 0.02
+blur = {profile = "(1 + (r / 1.1)**2)**-3", radius = 8, error = 0.02}  # r in arcsec
+"""
+
+N, PIXEL, GAIN = 200, 0.5, 4.0  # pixels, arcsec, electrons per count
+header = {
+    "INSTRUME": "MYCAM", "MAGZP": 27.0, "GAIN": GAIN, "SATURATE": 6e4, "MJD-OBS": 61400.0,
+    "CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN", "CRVAL1": 150.0, "CRVAL2": 2.0,
+    "CRPIX1": (N + 1) / 2, "CRPIX2": (N + 1) / 2,
+    "CD1_1": -PIXEL / 3600, "CD1_2": 0.0, "CD2_1": 0.0, "CD2_2": PIXEL / 3600,
+}
+fine = (torch.arange(5 * N) - (5 * N - 1) / 2) * PIXEL / 5  # five places along a pixel
+star = (1 + (fine[:, None] ** 2 + fine**2) / 1.1**2) ** -3.0
+star = torch.nn.functional.avg_pool2d(star[None], 5)[0]
+light = 100.0 + star / star.sum() * 10 ** (0.4 * (27.0 - 20.0))  # counts, on a bright night
+data = torch.poisson(light * GAIN, generator=torch.Generator().manual_seed(0)) / GAIN
+
+with tempfile.TemporaryDirectory() as folder:
+    (Path(folder) / "mine.toml").write_text(ENTRY)
+    torchfits.write(f"{folder}/a_sci.fits", data, header=header)
+    torchfits.write(f"{folder}/a_msk.fits", torch.zeros(N, N, dtype=torch.int16))
+    [e] = open_exposures(f"{folder}/a_sci.fits", instruments=f"{folder}/mine.toml")
+
+found = gather([e], plan([e], pixel_scale_arcsec=0.4)).measure("my r", [150.0], [2.0])
+microjansky = 1e12 * math.radians(1 / 3600) ** 2  # in one MJy/sr times arcsec^2
+flux, error = (float(m[0]) * microjansky for m in (found.flux, found.error))
+want = 3631e6 * 10 ** (-0.4 * 20.0)  # 36 microjansky
+assert abs(flux - want) < 3 * error < 0.2 * want
+```
+
+- **The table explains itself.** Every line is described at the top of
+  `torchsky/_data/instruments.toml` in the installed package, and the entries below it are
+  examples. A line that no reader knows is an error.
+- **Try an entry on real files before you trust it.** Every camera so far had something that
+  its documents do not say. Look whether the light at empty places scatters as much as its
+  error says, whether stars lie where Gaia has them, and whether their light is that of a
+  catalogue.
+
+Without a file, make the `Exposure` yourself, from tensors and a header. Its variance is that
+of a pixel without a source, and `photon` is what each unit of light adds to it. A record
+about a sky, and `calibrate`, count this photon noise from the sky. Never take it from the
+value itself: one that happens to be low would get a small variance, and faint fluxes would
+come out too low.
+
+### Radio Images
+
+The blur of an image from an interferometer is its beam, and its values are in jansky per
+beam. [`GaussianBeam.from_header`](../reference/spectral-measure.md#torchsky.spectral_measure.GaussianBeam)
+reads the beam. The noise of neighbouring pixels is alike, as far as the beam reaches, and
+a record takes it for new in every pixel. With two thirds of the beam's area in pixels as a
+factor on the variance, the light of a point scatters as its error says:
+
+```python
+# fragment: `image` and `rms` are tensors in jansky per beam, `header` is that of the image
+import math
+
+from torchsky.experimental.record import Exposure, Response, gather
+from torchsky.spectral_measure import GaussianBeam
+
+beam = GaussianBeam.from_header(header)
+area = float(beam.solid_angle())  # in steradian
+unit = 1e-6 / area  # MJy/sr in one jansky per beam
+pixels = area / math.radians(header["CDELT2"]) ** 2  # in the area of the beam
+variance = (rms * unit) ** 2 * 2 / 3 * pixels
+exposure = Exposure(image * unit, variance, header, Response(beam), "3 GHz")
+record = gather([exposure], target)
+```
+
+With two or more epochs, leave the factor out and call
+[`whiten`](#noise-that-rows-columns-and-neighbours-share), which finds what neighbours share.
+One image alone has nothing to compare itself with, and `whiten` would take this noise for
+light. One field of the VLA Sky Survey, 13 arcmin wide at 3 GHz, shows what this is worth:
+
+| Images | Sources above five sigma | Negative ones |
+|---|---|---|
+| One epoch, each pixel taken by itself | 1,317 to 1,883 | 1,328 to 1,856 |
+| One epoch, with the factor | 3 or 4 | 0 or 1 |
+| Three epochs, each pixel taken by itself | 1,826 | 1,867 |
+| Three epochs after `whiten` | 7 | 1 |
+
+An image that was not cleaned has a beam with lobes that sums to nothing. Give it as a tensor
+on the cells of the target, and search it with `detect(..., beside=True)`.
+
+### Few Photons
+
+In X-rays and in the far ultraviolet, the background may put less than one photon into the
+area of the blur. The entry of such a camera gives each value the noise of the background
+alone, and what one photon adds to it. A record then holds all that the counts say.
+
+- **Search.** The ratio of `detect` tells how rarely a sky without the source shows as much:
+  as rarely as normal noise reaches it. So an empty field gives as many false sources
+  with 0.2 photons in a blur as with 2,000, and a faint source needs more light than `snr`
+  times its error.
+- **Fluxes.** Measure on a record that was gathered without a sky. `measure` counts the
+  photons of the sources in your list, and gives the fluxes of the exact fit to the counts. A
+  sky that was fitted to the same few photons takes a part of each source for noise, and up to
+  half an error of its light is lost.
 
 ## Recipes
 
@@ -252,15 +396,17 @@ along both axes, the gain, and the background. It can also leave out wrong value
 # fragment: `exposures`, `target`, `sky` and its `prior` as above
 from torchsky.experimental.record import calibrate, gather, infer
 
-exposures, table = calibrate(exposures, sky, gain_error=0.02, reject=5)
+exposures, table = calibrate(exposures, sky, reject=5)
 print(table["dx_arcsec"], table["dx_arcsec_error"], table["rejected"])
 sky = infer(gather(exposures, target), prior)
 record = gather(exposures, target, sky=sky)
 ```
 
 - **Say what you know.** `pointing_error`, `gain_error` and `background_error` are the
-  standard deviations of what the header states, and zero keeps it. Many surveys have already
-  placed their exposures by the stars. Euclid's are right to about 0.01 arcseconds.
+  standard deviations of what an exposure states, and zero keeps it. `open_exposures` writes
+  the first two on every exposure: Euclid's are right to about 0.01 arcseconds, XMM's to one.
+  For exposures of your own, give them to `Exposure` or to the call. The pointing has no
+  default.
 - **The mean gain of a band stays at one.** A sky follows a part of the noise of its own
   exposures, so all of them look a little too bright beside it. Say `reference=True` if the
   sky was made without them and has the right brightness.
@@ -577,6 +723,7 @@ for tile, some in where.items():
 |---|---|---|
 | Reading a sky between cells | 0.05% with three cells across the blur; [`read_error`](../reference/experimental-record.md#torchsky.experimental.record.Record.read_error) gives it for yours | Plan smaller cells |
 | Sharing values between cells, which blurs the light a little | A sky lacks 2% of the light in the middle of a star with 2.2 cells across the blur, 0.8% with 3 | Gather a second time with `sky=`; the error then acts only on the difference from this sky. `detect`, `measure` and `motion` allow for it |
+| The same, for a single exposure whose blur is under two pixels wide | The light of a star changes with its place in a pixel: by 3% (root mean square) for a blur of 1.2 pixels on cells of half a pixel, 0.5% for 1.6 pixels, less than 0.1% for 2 | Gather a second time with `sky=`, or dither |
 | Adding variances that hold the photon noise of a bright source, which change fast from pixel to pixel | The stated error of its flux is up to 7% too small with 3.2 cells across the blur, 2% with 4.5 | Tell this noise as `photon`, or plan smaller cells |
 | Writing blurs with shared kernels | At most 0.1% (root sum of squares) | None |
 | Turning and scaling the blur at one point of the detector | The change of pixel scale over the detector, often below 1% | Add tables with coefficients |
@@ -611,11 +758,27 @@ The error of the blur counts here. Without it the last column would be 3.47, 2.5
 1.38. In VIS some sources did change: stars [moved](#measure-how-stars-move) by up to 25
 milliarcseconds, and active nuclei became brighter or fainter.
 
+The entries for the ultraviolet, the ground and X-rays were tried on one field each:
+
+| Camera | Files | Scatter of the empty sky over its stated error | Places | Light |
+|---|---|---|---|---|
+| GALEX | The sum of 73 visits, far and near ultraviolet | 1.00 | Within 0.5 arcsec of Gaia's | 0.98 and 1.04 times that of the archive's catalogue, for lone stars |
+| ZTF | Four exposures of one field in r | 0.98 to 1.02 | Within 0.06 arcsec of Gaia's | The same in all four, to 1% |
+| XMM-Newton | 134 kiloseconds, three cameras, three bands of energy | 0.98 to 1.08 | Within 0.8 arcsec of ESA's catalogue | With pn 0.98, 0.90 and 1.00 times that with MOS |
+
+From 1 to 2 keV, `detect` with `beside=True` finds 58 sources above five sigma with XMM's two
+MOS cameras, and 61 with pn. ESA's catalogue of all observations of the field, which is
+deeper, has 56 and 60 of them. `measure` at the places of the whole catalogue gives fluxes
+that differ from one camera to the next by 0.86 to 0.95 of what their errors say. In the far
+ultraviolet, two single visits of GALEX show 1,108 and 1,223 sources. All but 14 and 13 are
+in the sum of the 73 visits.
+
 ## Pitfalls
 
 - **Raw values only.** The noise must be independent between values. Gather
   calibrated exposures, not images that were resampled before. For noise that stays on the
-  pixels of the detector there is [`whiten`](#take-out-noise-that-stays-on-the-detector).
+  pixels of the detector there is [`whiten`](#take-out-noise-that-stays-on-the-detector), and
+  [radio images](#radio-images) need a factor.
 - **Leave room.** Values near the border of the target are left out. Plan a target
   that reaches beyond your area by half the width of the blur.
 - **A coadd is for looking.** [`Record.coadd`](../reference/experimental-record.md#torchsky.experimental.record.Record.coadd)
@@ -626,8 +789,7 @@ milliarcseconds, and active nuclei became brighter or fainter.
 
 ## See Also
 
-- [Scenes](scenes.md): operators, and a sky of points and Gaussians fitted to many
-  exposures.
+- [Scenes](scenes.md): operators between a sky and its exposures.
 - [PSF conventions](psf-conventions.md): how blur tables are oriented and normalised.
 - [Coadds](../maps/coadds.md): weighted images from resampled exposures.
 - Reference: [`torchsky.experimental.record`](../reference/experimental-record.md).

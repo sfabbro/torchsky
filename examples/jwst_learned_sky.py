@@ -61,8 +61,6 @@ GIVEN, KEPT = (1, 2, 3), (4,)  # exposures of each filter
 CELL, SIZE = 0.03, 540  # arcsec; cells along a side
 STEPS = (40, 160, 640)  # of three fits that know only that the sky is not negative
 RAY = 8.0  # noises: what is further from every sky is a cosmic ray
-# how far the header may be off, in arcsec, and the calibration, as a share of the light
-KNOWN = {"pointing_error": 0.3, "gain_error": 0.01}
 
 
 def leftover(skies: dict[str, Sky], exposure: Exposure) -> dict[str, float]:
@@ -73,7 +71,7 @@ def leftover(skies: dict[str, Sky], exposure: Exposure) -> dict[str, float]:
     shown = bright / (exposure.variance + exposure.photon * bright.clamp(min=0)).sqrt()
     squares = []
     for sky in skies.values():
-        [e], _ = calibrate([exposure], sky, **KNOWN, reference=True)
+        [e], _ = calibrate([exposure], sky, reference=True)
         model = predict(sky, e)
         squares.append(
             (e.data - model).square() / (e.variance + e.photon * model.clamp(min=0))
@@ -126,7 +124,7 @@ def main() -> None:
     # The whole analysis: a first sky, the exposures corrected with it, and the final sky
     # in two passes, because the first one still holds a part of every cosmic ray.
     sky = infer(gather(given, target), Learned())
-    given, moved = calibrate(given, sky, **KNOWN, reject=RAY)
+    given, moved = calibrate(given, sky, reject=RAY)
     sky = infer(gather(given, target), Learned())
     record = gather(given, target, sky=sky)
     sky = infer(record, Learned())

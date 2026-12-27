@@ -1504,6 +1504,15 @@ def test_the_error_of_a_flux_counts_the_error_of_the_blur():
         found = blind.measure(BAND, *at, sky=sky)
         assert torch.allclose(found.error, after.error, rtol=0.03)
 
+    # but not at places beyond the edge, where any flux fits
+    seen = torch.ones(GRID.shape)
+    seen[:, :190] = 0
+    half = replace(blind, data=blind.data * seen, weight=blind.weight * seen)
+    dark = GRID.wcs.pixel_to_world(*torch.tensor([[177.0, 177], [90, 150]]).double())
+    more = [torch.cat(pair) for pair in zip(at, dark, strict=True)]
+    alone, beside = (half.measure(BAND, *places).error[1] for places in (at, more))
+    assert float(beside / alone) == pytest.approx(1, abs=0.02)
+
 
 def test_a_blur_that_says_how_wrong_it_is_makes_no_changes():
     """Two dates with one stated blur, and true ones that are 0.7% and 0.2% off it."""
