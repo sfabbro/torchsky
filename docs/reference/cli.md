@@ -212,16 +212,17 @@ options:
   --field-spectral-source {svo,builtin,file,gaussian}
                         How to set FieldObservation spectral metadata:
                         svo=astroquery SVO FPS (default; needs pip install
-                        astroquery), builtin=small JWST table in torchsky,
-                        file=two-column wavelength transmission table,
-                        gaussian=effective wavelength + min/max (Gaussian
-                        sigma from width or --field-gaussian-sigma)
+                        astroquery), builtin=torchsky's table of instruments,
+                        by its names of the bands, file=two-column wavelength
+                        transmission table, gaussian=effective wavelength +
+                        min/max (Gaussian sigma from width or --field-
+                        gaussian-sigma)
   --svo-facility SVO_FACILITY
-                        SVO get_filter_list facility (--field-spectral-
-                        source=svo)
+                        SVO get_filter_list facility, e.g. JWST (--field-
+                        spectral-source=svo)
   --svo-instrument SVO_INSTRUMENT
-                        SVO get_filter_list instrument (--field-spectral-
-                        source=svo)
+                        SVO get_filter_list instrument, e.g. NIRCam (--field-
+                        spectral-source=svo)
   --svo-filter-id ID    Exact SVO filterID (e.g. JWST/NIRCam.F277W); if set,
                         transmission is downloaded for this ID (--field-band
                         still labels band_name)

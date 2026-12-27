@@ -91,6 +91,30 @@ exposure = Exposure(data, variance, header, psf.response, "r")
 record = gather([exposure], target)
 ```
 
+### Exposures From the Ground
+
+[`open_exposures`](records.md#open-real-exposures) takes a function that returns the blur of
+an exposure. It gets the whole detector, also where a target keeps only a part of it. With a
+list of stars, such as Gaia's at the date of the exposures, that function is one line:
+
+```python
+# fragment: `files` are exposures of one camera; `ra` and `dec` are the places of stars
+from torchsky.experimental.psf import StarField, measure_psf
+from torchsky.experimental.telescopes import open_exposures
+
+
+def blur(exposure):
+    return measure_psf(StarField.of(exposure, ra, dec), radius=12, max_order=1).response
+
+
+exposures = open_exposures(files, blur, target=target)
+```
+
+A hundred stars are enough where the blur changes slowly over the detector, and take about a
+minute on a CPU. On four exposures of ZTF, the blur from 120 stars leaves 3 to 4% of a star
+unexplained. The picture of the blur that the archive puts beside each exposure leaves 9 to
+12%.
+
 ### Undersampled Exposures From Space
 
 Where the blur holds from one exposure to the next, measure it on all of them together.
