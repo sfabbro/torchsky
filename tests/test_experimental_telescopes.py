@@ -349,6 +349,7 @@ linear = "0.8 * SATURATE"
 filters.r = [0.64, 0.14]
 band = "Mine r"
 time = "OBSTIME / 86400 + 40587"
+pointing_error = {WCSNAME = {"*GAIA*" = 0.02, "*" = 0.5}}
 """
 
 
@@ -358,7 +359,7 @@ def test_an_entry_of_your_own_opens_another_camera(tmp_path):
     level, gain, read = 200.0, 5.0, 4.0
     data = scene(level, 1 / gain, read)
     about = {"INSTRUME": "MINE", "MAGZP": 26.0, "GAIN": gain, "SATURATE": 400.0}
-    about |= header(1.0) | {"OBSTIME": 86400.0}
+    about |= header(1.0) | {"OBSTIME": 86400.0, "WCSNAME": "Fit to Gaia"}
     path = write(tmp_path / "a_sci.fits", (data, about))
     marked = torch.zeros(SHAPE[0] // 8, SHAPE[1] // 8, dtype=torch.int32)
     marked[2, 3] = 1  # one flag stands for eight pixels along each side
@@ -378,6 +379,7 @@ def test_an_entry_of_your_own_opens_another_camera(tmp_path):
     e, cut = opened
     assert seen == [SHAPE] and cut.data.shape[0] < SHAPE[0] and cut.response == BLUR
     assert (e.band, e.time_mjd, e.passband) == ("Mine r", 40588.0, (0.64, 0.14))
+    assert (e.pointing_error, e.gain_error) == (0.02, None)
     unit = 3631 * 10 ** (-0.4 * 26.0) / 1e6 / math.radians(1 / 3600) ** 2
     noise = (read + level / gain) * unit**2
     assert float(e.variance[0, 0]) == pytest.approx(noise, rel=0.05)

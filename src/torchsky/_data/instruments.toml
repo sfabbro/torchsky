@@ -7,6 +7,7 @@
 #
 # An entry says this in the words of its files. A text with a sign in it is a formula of numbers,
 # of words of the headers (in capitals, "_" for "-") and of the images of the file, as named in `images`.
+# There may be one for each filter, or for what a word of the headers says: {WORD = {"*GAIA*" = 1, "*" = 2}}.
 #
 #   like            another entry, whose lines hold here too, unless this one has its own
 #   match           words of the header that tell such a file, with * and ? for any letters
@@ -126,7 +127,7 @@ F480M = [4.834, 0.303]
 # ---------------------------------------------------------------- Hubble
 ["HST"]
 images = {data = "SCI", noise = "ERR", flags = "DQ"}
-absent = {EXTVER = 1, LTV1 = 0, LTV2 = 0}
+absent = {EXTVER = 1, LTV1 = 0, LTV2 = 0, WCSNAME = ""}
 unit = "ELECTRONS"
 # Its chips share one sensitivity, PHOTFLAM. PHOTFNU of the lower one does not know that.
 jansky = "3.33564095e4 * PHOTFLAM * PHOTPLAM**2 / EXPTIME"
@@ -137,7 +138,9 @@ fine = 64  # warm pixels, whose dark current was taken out
 doubt = [4096, 8192]  # what differs between the exposures of the archive
 frame = "ICRS"  # of the guide stars or of Gaia, also where the header still names the one before
 time = "EXPSTART"
-pointing_error = 0.3
+# WCSNAME tells which exposures the archive has lined up with Gaia, to 0.01 arcsec. Others stand as well as
+# the positions of their guide stars, of which the oldest are half an arcsec off.
+pointing_error = {WCSNAME = {"*GAIA*" = 0.02, "*" = 0.5}}
 gain_error = 0.01
 
 ["HST ACS"]
