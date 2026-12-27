@@ -45,7 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [Measure an Aperture or a Shape](../models/learned-prior.md#measure-an-aperture-or-a-shape).
 - `Response(error=...)` (experimental): the share of a source's light that a blur gets wrong.
   Fluxes, changes, detections, `calibrate` and `whiten` count it, so their errors hold for
-  bright sources too. `open_exposures` states what real exposures show. Guide:
+  bright sources too. `open_exposures` states what real exposures show and how much the
+  public tables change over the detector, and `measure_psf` what its stars show. Guide:
   [State the Error of a Blur](../models/records.md#state-the-error-of-a-blur).
 - `Record.motion` (experimental): how far a source lies from where a sky has it on one date,
   and how much brighter it is, with the errors of both. Guide:
@@ -156,6 +157,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Record.motion` (experimental) counts all cells of a source alike, and only its errors
   hold the photon noise. Weights that fell in the middle of a bright star held it back: its
   shift came out 4% too short where the sky had its shape a little wrong.
+- `calibrate` (experimental) lets only light that stands out of the noise of an exposure say
+  where it points and how bright it is. Before, noise that the sky had taken from the
+  exposures had a vote as well. With `Positive` skies, which hold it, the scales of three
+  exposures of JWST and of Hubble moved by 2 to 7% in every round, an exposure in a nearly
+  empty field stayed 0.25 arcsec off, and the errors were up to three times too small. Skies
+  of `Learned` hold hardly any noise, and their results stay the same.
 - `whiten` (experimental) allows for the noise that a sky follows in its own exposures. The
   variances it stated were 8 to 28% too small for two or three of them. A side of 65, 129 or
   another multiple of 64 pixels and one more no longer ends in an error.

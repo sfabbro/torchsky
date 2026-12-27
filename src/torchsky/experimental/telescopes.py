@@ -519,12 +519,13 @@ def blur_files(
 
 
 def _response(tables: _Tables, modes: int, error: float = 0.0) -> Response:
-    """The blur of some tables: their mean, and the ``modes - 1`` strongest ways to differ."""
+    """The blur of some tables: their mean, and the ``modes - 1`` strongest ways to differ.
+    To the ``error`` of the tables comes what this leaves of how they differ."""
     if modes < 1:
         raise ValueError("modes must be one or more")
     values = tables.values.double()
     mean, count = values.mean(0), len(values)
-    kept = mean[None]
+    kept, made = mean[None], mean.expand_as(values)
     weights = None
     if modes > 1 and count > 1:
         u, s, v = torch.linalg.svd((values - mean).flatten(1), full_matrices=False)
@@ -537,6 +538,10 @@ def _response(tables: _Tables, modes: int, error: float = 0.0) -> Response:
         shares = torch.cat([torch.ones_like(u[:, :1]), u[:, :n] * math.sqrt(count)], 1)
         shares = shares.view(len(tables.y), len(tables.x), -1).float()
         weights = _Between(shares, tables.x, tables.y)
+        made = (mean.flatten() + (u[:, :n] * s[:n]) @ v[:n]).view_as(values)
+    # the light of a star with the blur of each table, through the blur that is taken there
+    light = (values * made).sum((1, 2)) / made.square().sum((1, 2))
+    error = math.hypot(error, float((light - 1).square().mean().sqrt()))
     # in units of the light of a source per pixel
     psf = PSFModes(
         (kept * tables.fine**2).float(), oversample=tables.fine, pixel_integrated=True
@@ -609,7 +614,7 @@ def _read_tables(path: Path, fine: int, turned: str = "") -> _Tables:
         raise FileNotFoundError(f"no such file: {path}")
     x = y = torch.zeros(1)
     if path.name.endswith((".tar.gz", ".tgz", ".tar")):
-        values = _read_wise(path)
+        values, x, y = _read_wise(path)
     else:
         count = torchfits.read_num_hdus(str(path))
         last = dict(torchfits.read_header(str(path), count - 1))
@@ -679,9 +684,10 @@ def _read_nisp(path: Path, count: int, turned: str) -> Tensor:
     return torch.stack(tables).mean(0, keepdim=True)
 
 
-def _read_wise(path: Path) -> Tensor:
-    """WISE: the mean over 81 places of the detector."""
-    tables = []
+def _read_wise(path: Path) -> tuple[Tensor, Tensor, Tensor]:
+    """WISE: a table for each of 9 by 9 parts of the detector, from an archive of files. The
+    header of each names the pixels at the edges of its part, from one on."""
+    tables = {}
     with tarfile.open(path) as tar, tempfile.TemporaryDirectory() as folder:
         one = Path(folder) / "one.fits"
         for entry in tar:
@@ -692,10 +698,16 @@ def _read_wise(path: Path) -> Tensor:
             assert member is not None
             one.write_bytes(member.read())
             torchfits.clear_file_cache()
-            tables.append(torchfits.read(str(one)).double())
-    if len(tables) != 81:
-        raise ValueError(f"{path.name} holds {len(tables)} tables of a blur, not 81")
-    return torch.stack(tables).mean(0, keepdim=True)
+            head = dict(torchfits.read_header(str(one), 0))
+            x, y = (float(head[f"{k}LO"] + head[f"{k}HI"]) / 2 - 1 for k in "XY")
+            tables[y, x] = torchfits.read(str(one)).double()
+    y, x = (sorted(set(k)) for k in zip(*tables, strict=True)) if tables else ((), ())
+    if not len(tables) == len(x) * len(y) == 81:
+        raise ValueError(
+            f"{path.name} holds {len(tables)} tables of a blur, not 9 by 9"
+        )
+    values = torch.stack([tables[k] for k in sorted(tables)])
+    return values, torch.tensor(x), torch.tensor(y)
 
 
 def _finer(table: Tensor, times: int) -> Tensor:
@@ -838,8 +850,9 @@ def open_exposures(
     Args:
         files: one file or several, of any of these cameras.
         blur: the folder with the public blur tables that :func:`blur_files` names. Each
-            blur then states its error, 0.5% to 5% of the flux of a source. XMM needs no
-            folder, since its blur is a formula. Or a
+            blur then states its error, 0.5% to 5% of the flux of a source: what exposures
+            of two dates show, and what the ``modes`` leave of its change over the detector.
+            XMM needs no folder, since its blur is a formula. Or a
             :class:`~torchsky.experimental.record.Response` for all of them. Or a function
             that gives the response of an exposure. It gets the whole detector, so that it
             can measure the blur from the stars on it, as exposures from the ground need:
@@ -847,10 +860,10 @@ def open_exposures(
         target: a grid. Only the detectors that see it are read, and only the part of each
             that shows it is kept. The background still comes from the whole detector, and
             the blur takes the shape that the pixels have in the middle of the part.
-        modes: 1 takes the mean of the public tables over the detector. Those of JWST and
-            Hubble hold the blur at many places, and more modes follow its change from one
-            to the next. That matters for shapes, and where exposures see a source at
-            different places of the detector. With three modes stars of ACS F606W differ
+        modes: 1 takes the mean of the public tables over the detector. Those of JWST,
+            Hubble and WISE hold the blur at many places, and more modes follow its change
+            from one to the next. That matters for shapes, and where exposures see a source
+            at different places of the detector. With three modes stars of ACS F606W differ
             from their blur by 3% instead of 8%, while those of F814W gain nothing. The
             record then holds that many kernels, and takes longer.
         device: where the values go. ``None`` is the CPU. On ``"meta"`` the exposures have a

@@ -12,6 +12,7 @@ import math
 import tarfile
 from collections.abc import Sequence
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 from typing import NamedTuple
 
@@ -628,21 +629,36 @@ def test_the_blur_of_euclids_visible_camera_gets_the_values_between(tmp_path):
     torch.testing.assert_close(kept / kept.sum(), many, atol=2e-5, rtol=0)
 
 
-def test_the_blur_of_wise_is_the_mean_over_its_places(tmp_path):
+def test_the_blur_of_wise_follows_its_81_places(tmp_path):
     files = wise(tmp_path).files
     [name] = blur_files(files)
     assert name == "pass2_w1_psf.tar.gz"
-    widths = torch.linspace(2.0, 3.0, 81).tolist()
+    tables = [bell(w, half=32, fine=8) for w in torch.linspace(2.0, 3.0, 9).tolist()]
     with tarfile.open(tmp_path / name, "w:gz") as tar:
-        for k, w in enumerate(widths):
-            i, j = divmod(k, 9)
+        for i, j in product(range(9), repeat=2):  # it grows wider from column to column
             path = tmp_path / f"wise-w1-psf-wpro-09x09-{i + 1:02d}x{j + 1:02d}.fits"
-            write(path, (7.0 * bell(w, half=32, fine=8).float(), {}))
+            edges = {"XLO": 114 * i + 1.0, "XHI": 114 * i + 114.0}
+            edges |= {"YLO": 114 * j + 1.0, "YHI": 114 * j + 114.0}
+            write(path, (7.0 * tables[i].float(), edges))
             entry = tarfile.TarInfo(f"psf/{path.name}")
             entry.size = path.stat().st_size
             tar.addfile(entry, io.BytesIO(path.read_bytes()))
-    [e] = open_exposures(files, tmp_path)
-    assert isinstance(e.response.psf, PSFModes) and e.response.psf.oversample == 8
-    kept = e.response.psf.modes[0].double()
-    mean = sum(bell(w, half=32, fine=8) for w in widths) / 81
-    torch.testing.assert_close(kept / kept.sum(), mean, atol=1e-6, rtol=0)
+    mean = sum(tables) / 9
+    [one], [four] = (open_exposures(files, tmp_path, modes=n) for n in (1, 4))
+    for blur in (one.response, four.response):
+        assert isinstance(blur.psf, PSFModes) and blur.psf.oversample == 8
+        kept = blur.psf.modes[0].double()
+        torch.testing.assert_close(kept / kept.sum(), mean, atol=1e-6, rtol=0)
+    # through the mean the light of stars differs from place to place
+    light = [float((t * mean).sum() / mean.square().sum()) - 1 for t in tables]
+    spread = math.sqrt(sum(v**2 for v in light) / 9)
+    assert spread > 0.1
+    assert one.response.error == pytest.approx(math.hypot(0.005, spread), rel=1e-5)
+    # but not where the blur follows them
+    assert four.response.error == pytest.approx(0.005, rel=1e-2)
+    x = torch.tensor([56.5, 512 - 0.5, 1000.0])
+    found = torch.einsum(
+        "nq,qij->nij", four.response.weights(x, x), four.response.psf.modes / 64
+    )
+    for table, k in zip(found.double(), (0, 4, 8), strict=True):
+        torch.testing.assert_close(table, tables[k], atol=2e-5, rtol=0)

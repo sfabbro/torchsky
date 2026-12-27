@@ -48,7 +48,8 @@
 #   blur.url        where its public tables are, with words of the header, {filter}, {detector} and {table}
 #   blur.tables     the filters that have one, and its name. Three values: before, the day (MJD), and since
 #   blur.fine       values of a table along one pixel
-#   blur.error      share of the flux of a point source that one date gets wrong with these tables
+#   blur.error      share of the flux of a point source that one date gets wrong with these tables. If one
+#                   blur stands for the whole detector, what the tables say of its change comes on top
 #   blur.between    the same for a filter that takes the tables of its neighbours
 #   blur.turned     detectors that are mounted upside down
 
@@ -360,7 +361,7 @@ filter = ["BAND"]
 band = "WISE W{filter}"
 frame = "ICRS"  # that of 2MASS, which is the same to a tenth of an arcsec
 time = "MJD_OBS"
-pointing_error = 0.1
+pointing_error = 0.15
 gain_error = 0.01
 # Explanatory supplement of the all-sky release, sections IV.4.h and IV.4.a: jansky at magnitude zero,
 # and electrons per unit of the data

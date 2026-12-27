@@ -75,6 +75,8 @@ def test_a_blur_that_changes_over_the_detector_is_found():
         assert error(psf, x, y, 1.4, 0.12) < 0.02
     assert error(psf, 200, 200, 1.4, 0.0) > 0.05  # the change is a real one
     assert psf.error < 0.02
+    # over the light of a star, and not over its brightest pixel, as seen for a Gaussian
+    assert psf.response.error == pytest.approx(math.sqrt(2) * psf.error, rel=0.05)
 
 
 def test_one_blur_for_all_places_stays_one():
