@@ -94,8 +94,14 @@ _MOVES = 2.0
 SHORTEST = 300
 # But one that cuts off a corner of the detector, with the same light from border to border,
 # may be as short as a fit can be, if it is this many times as long as wide. Its chord needs
-# a higher score, and it must stand out from what is beside it by this much.
-_CORNER, _CORNER_CHORD, _CORNER_PLAIN = 15, 7.0, 8.0
+# a higher score, it must stand out from what is beside it by this much, and its brightest
+# tenth may be so many times as bright as the rest. Two stars with nothing between them reach
+# 34.
+_CORNER, _CORNER_CHORD, _CORNER_PLAIN, _CORNER_EVEN = 15, 7.0, 8.0, 5.0
+# Some detectors glow along their borders. A line that is faint or short, and never further
+# from a border than so many times its width, may be that. On 1,905 random detectors such a
+# glow reached 3.2, and the trails of satellites began at 4.4.
+_GLOW = 4.0
 # A wide faint line that drifts from the rows by less than so many times its width.
 _LEVEL = 2.0
 # The kinds that are taken out of the image before the next round.
@@ -536,9 +542,10 @@ def classify(
         # whole chord. The fit may have lost it on the way.
         even = line.steady > 0.9 and line.support > 0.7 and line.chord > _BARE_CHORD
         # Stray light makes wide bands, and some detectors glow along their borders.
-        axis = aligned(line.start, line.end, line.fwhm) or _levelled(line)
-        other = axis or line.fwhm > _WIDEST or follows_step(line, amplifiers)
-        if even and not other:
+        shape = (residual.shape[0], residual.shape[1])
+        glow = line.fwhm > _WIDEST or _levelled(line) or _may_be_glow(line, shape)
+        axis = aligned(line.start, line.end, line.fwhm)
+        if even and not (glow or axis or follows_step(line, amplifiers)):
             alone = _stands_alone(residual, weight, line)
             return "trail" if alone and solid(residual, weight, line) > 0.5 else kind
     return kind
@@ -572,14 +579,16 @@ def _kind(
         kind = "spike" if star else "trail"
     if kind != "trail":
         return kind
-    if follows_step(line, amplifiers):
+    if follows_step(line, amplifiers) or _may_be_glow(line, shape):
         return "axis"
     if _fades_from_border(line, shape) and not _cut_off(weight, line):
         return "fading"
     wide = line.fwhm > NARROW
     if solid(residual, weight, line) < (0.5 if wide else 0.35):
         return "peaked"
-    if line.peak < 2 and prominence(residual, weight, line, others=True) < 4:
+    # The halo of a very bright star has ridges, and they end anywhere.
+    unsure = line.peak < 2 or line.stops > 0
+    if unsure and prominence(residual, weight, line, others=True) < 4:
         return "peaked"
     if line.length < SHORTEST and prominence(residual, weight, line) < _CORNER_PLAIN:
         return "blob"
@@ -631,18 +640,18 @@ def _levelled(line: Line) -> bool:
 def _cuts_corner(line: Line) -> bool:
     """It is short, but the whole chord has the same light. Sources near a corner do not
     reach that far, and the spikes of a star fade."""
-    even = line.steady > 0.9 and line.support > 0.75 and line.chord > _CORNER_CHORD
+    even = line.steady > 0.9 and line.support > 0.75 and line.contrast < _CORNER_EVEN
     long = line.fwhm <= NARROW and line.length > _CORNER * line.fwhm
-    return line.stops == 0 and even and long
+    return line.stops == 0 and line.chord > _CORNER_CHORD and even and long
 
 
 def _crosses(line: Line) -> bool:
     """It runs from border to border, and its light is even enough."""
-    least = 0.45 if line.chord > _UNEVEN_CHORD else 0.7
+    high = line.chord > _UNEVEN_CHORD
     even = (
-        (line.contrast < 3.2 and line.steady > least)
+        (line.contrast < 3.2 and line.steady > (0.45 if high else 0.7))
         or (line.contrast < 5 and line.steady > 0.7 and line.support > 0.8)
-        or (line.steady > 0.9 and line.length > 1000)
+        or (high and line.steady > 0.9 and line.length > 1000)
     )
     # A line that is very bright and wide fills the votes beside it, and its chord tells
     # nothing.
@@ -713,11 +722,21 @@ def _cut_off(weight: Tensor, line: Line) -> bool:
 
 def hugs_border(line: Line, shape: tuple[int, int]) -> bool:
     """It runs along the border of the detector, never further from it than its width."""
+    return _from_border(line, shape) < max(2 * line.fwhm, 16)
+
+
+def _may_be_glow(line: Line, shape: tuple[int, int]) -> bool:
+    """It is faint or short, and stays near the border of the detector."""
+    unsure = line.peak < DIM or line.length < SHORTEST
+    return unsure and _from_border(line, shape) < _GLOW * line.fwhm
+
+
+def _from_border(line: Line, shape: tuple[int, int]) -> float:
+    """How far a line gets from the border of the detector."""
     rows, columns = shape
     (xa, ya), (xb, yb) = line.start, line.end
     places = ((xa + k / 8 * (xb - xa), ya + k / 8 * (yb - ya)) for k in range(9))
-    furthest = max(min(x, columns - 1 - x, y, rows - 1 - y) for x, y in places)
-    return furthest < max(2 * line.fwhm, 16)
+    return max(min(x, columns - 1 - x, y, rows - 1 - y) for x, y in places)
 
 
 def follows_step(line: Line, amplifiers: Amplifiers) -> bool:

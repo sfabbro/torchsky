@@ -481,6 +481,28 @@ def test_a_wide_glow_along_a_border_is_no_trail(climb, real):
         assert off_line(line, start, end) < 4 and abs(line.peak / 0.4 - 1) < 0.15
 
 
+@pytest.mark.parametrize("waves, kind", [(0.0, "trail"), (0.8, "peaked")])
+def test_a_ridge_that_ends_must_stand_out_from_what_is_beside_it(waves, kind):
+    """The halo of a very bright star has many ridges, and they end anywhere."""
+    shape, start, end = (768, 1024), (300.0, 373.4), (1023.0, 409.55)
+    y, x = grid(*shape)
+    away = y - 384 - 0.05 * (x - 512)
+    light = 2.6 * torch.exp(-0.5 * (away * 2.35482 / 9) ** 2) * (x > 300)
+    light += waves * torch.sin(2 * math.pi * away / 61) * (away.abs() < 250) * (x > 250)
+    image = torch.randn(shape, generator=draw(1)) + light.float()
+    (search,) = find_lines([Search(image, torch.ones(shape), ((0, shape[1]),), 4.0)])
+    near = [line.kind for line in search.lines if off_line(line, start, end) < 4]
+    assert near == [kind]
+
+
+@pytest.mark.parametrize("furthest, real", [(36.0, False), (76.0, True)])
+def test_a_faint_line_that_stays_near_a_border_may_be_a_glow(furthest, real):
+    shape, start, end = (2048, 512), (4.0, 0.0), (furthest, 2047.0)
+    light = trail(0.25, start, end, 11.0, shape) + stars(40, 47, 4.0, *shape)
+    found = find_defects(expose(light, 47), Detector(GAIN, FULL))
+    assert len(found.trails) == real
+
+
 @pytest.mark.parametrize("amplifiers", [((0, 1024),), ((0, 512), (512, 1024))])
 def test_light_along_the_step_between_amplifiers_is_no_trail(amplifiers):
     shape = (2048, 1024)
@@ -1129,6 +1151,10 @@ def measured(ends, fwhm, snr, support, contrast, chord, steady, stops) -> Line:
         ("blob", (98, 3303, 2046, 2479), 151.0, 39.6, 0.97, 1.63, 16.2, 1.00, 0),
         # Stars of a crowded field that happen to lie on a line across a corner.
         ("partial", (1609, 4611, 2047, 4522), 10.8, 6.3, 0.83, 1.97, 4.7, 0.46, 0),
+        # Two bright stars in a corner, with nothing between them.
+        ("blob", (0, 4580, 205, 4611), 10.9, 45.0, 0.86, 33.8, 13.4, 1.00, 0),
+        # A few faint sources, and nothing on the detectors next to it.
+        ("peaked", (0, 2427, 2047, 1877), 7.7, 6.6, 0.73, 4.62, 5.3, 0.95, 0),
     ],
 )
 def test_lines_of_real_detectors_get_their_kind(
