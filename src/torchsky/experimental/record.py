@@ -4188,6 +4188,7 @@ def _on_pixels(e: Exposure, target: Target) -> Tensor:
     """The blur of an exposure on its own pixels, ``(4, K, K)``, for a point on the middle
     of a pixel and half a pixel further along the rows, along the columns, and along both."""
     kernel = _to(_kernel(e, target)[:1], _work_device(e.data), torch.float64)
+    kernel = _grow(kernel, kernel.shape[-1] + _NODES)  # room to read its border
     cells, middle = _cells(e, target), kernel.shape[-1] // 2
     half = int((middle - 2) / float(torch.linalg.matrix_norm(cells, math.inf)) - 0.5)
     o = torch.arange(-half, half + 1, dtype=cells.dtype, device=cells.device)

@@ -279,7 +279,9 @@ record = gather(exposures, target, sky=sky)
   pointing, gain and background keeps these as they are.
 - **One call for each date.** A source that the sky does not know yet stays, because the
   other exposures show it too. So the exposures of a call must see the same sky, and those of
-  [another date](#find-what-changed) may not.
+  [another date](#find-what-changed) may not. Where they do not agree, the majority decides,
+  and a source that only a few of them show goes out with the cosmic rays. For light that
+  changes within days, make one call for each day.
 - **Values in doubt.** Some archives mark what may be a cosmic ray, in `Exposure.doubt`. These
   values are left out until the sky or the other exposures explain them.
 

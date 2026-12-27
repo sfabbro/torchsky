@@ -2440,6 +2440,15 @@ def test_whiten_leaves_alone_what_is_not_shared():
         assert float((a.variance / b.variance).median()) == pytest.approx(1, abs=0.05)
 
 
+@pytest.mark.parametrize("cells", [1, 5])
+def test_whiten_takes_a_blur_of_a_few_cells(cells):
+    kernel = torch.full((1, cells, cells), cells**-2.0)
+    dark = Sky(GRID, (BAND,), torch.zeros(1, 1, N, N), kernel=kernel[None])
+    plain = observe(dark, kernel, n=2)
+    for a, b in zip(whiten(plain, dark)[0], plain, strict=True):
+        assert float((a.variance / b.variance).median()) == pytest.approx(1, abs=0.05)
+
+
 def stripes(rows: int, columns: int, seed: int, *spread: float) -> torch.Tensor:
     """Levels for whole rows, for the halves of each, and so on, with these standard
     deviations."""
