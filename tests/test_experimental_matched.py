@@ -399,3 +399,32 @@ def test_read_and_summarize_exposures_leave_one_out():
     pix_sum = M.summarize_pixels(exposures[:4], px, py, groups=[0, 0, 1, 1])
     assert pix_sum.count.shape == (2, 3)
     assert bool((pix_sum.count == 2).all())
+
+
+def test_subregion_bounds_parity_with_full_frame():
+    """prepare(bounds=...) matches full-frame prepare() to < 1e-6 with spatially varying PSF."""
+    torch.manual_seed(321)
+    h, w = 200, 220
+    psf = PSFModes.gaussian(
+        1.5, oversample=4, half_width=8, shape_modes=True, dtype=torch.float64
+    )
+    resp = Response(psf, weights=_spatial_weights(h, w))
+    data = torch.randn((h, w), dtype=torch.float64)
+    var = 10.0 + 5.0 * torch.rand((h, w), dtype=torch.float64)
+    mask = torch.rand((h, w)) > 0.03
+
+    me_full = M.MatchedExposure(data, var, resp, mask=mask).prepare()
+    me_sub = M.MatchedExposure(data, var, resp, mask=mask)
+
+    x = 60.0 + 50.0 * torch.rand(100, dtype=torch.float64)
+    y = 70.0 + 40.0 * torch.rand(100, dtype=torch.float64)
+    mv_full = me_full.at(x, y, mode="map")
+    mv_sub = me_sub.at(x, y, mode="map")  # automatically uses sub-region bounds
+
+    assert me_sub._map_bounds is not None and me_sub._map_bounds != (0, h, 0, w)
+    assert (
+        float((mv_full.psi - mv_sub.psi).abs().max() / mv_full.psi.abs().max()) < 1e-6
+    )
+    assert (
+        float((mv_full.phi - mv_sub.phi).abs().max() / mv_full.phi.abs().max()) < 1e-6
+    )

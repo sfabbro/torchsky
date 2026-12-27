@@ -292,7 +292,7 @@ class MatchedExposure:
         mask: Tensor | None = None,
         wcs: Any = None,
         oversample: int | None = None,
-        svd_tol: float = 1e-6,
+        svd_tol: float = 1e-4,
     ) -> None:
         if data.ndim != 2 or not data.is_floating_point():
             raise ValueError("data must be a floating-point tensor of shape (H, W)")
@@ -357,6 +357,7 @@ class MatchedExposure:
         # boundary filter (decay ~0.43 per cell) rings below 1e-5 even at x = 0 or W - 1.
         self._border_px = math.ceil(14 / self.oversample)
         self._map_knots: Tensor | None = None
+        self._map_bounds: tuple[int, int, int, int] | None = None
 
     @classmethod
     def from_exposure(
@@ -365,7 +366,7 @@ class MatchedExposure:
         *,
         background: Tensor | float = 0.0,
         oversample: int | None = None,
-        svd_tol: float = 1e-6,
+        svd_tol: float = 1e-4,
     ) -> MatchedExposure:
         """Construct from a :class:`~torchsky.experimental.record.Exposure`."""
         return cls(
@@ -387,29 +388,82 @@ class MatchedExposure:
     def release_maps(self) -> None:
         """Free cached matched-filter maps while keeping raw weighted images and PSF."""
         self._map_knots = None
+        self._map_bounds = None
 
     def _coeffs(self, x: Tensor, y: Tensor) -> Tensor:
         if self._constant_psf:
             return torch.ones((*x.shape, 1), dtype=torch.float64, device=x.device)
         return self.response._coefficients(x.to(torch.float64), y.to(torch.float64))
 
-    def prepare(self) -> MatchedExposure:
-        """Precompute the oversampled ``(psi, phi)`` spline maps for fast repeated queries."""
-        if self._map_knots is not None:
-            return self
+    def _slice_padded(
+        self,
+        img: Tensor,
+        y_lo: int,
+        y_hi: int,
+        x_lo: int,
+        x_hi: int,
+        hp: int,
+        wp: int,
+        dtype: torch.dtype,
+    ) -> Tensor:
+        """Extract ``img[y_lo:y_hi, x_lo:x_hi]`` with zero padding out-of-bounds into ``(hp, wp)``."""
+        h, w = img.shape
+        out = torch.zeros((hp, wp), dtype=dtype, device=img.device)
+        sy0 = max(0, y_lo)
+        sy1 = min(h, y_hi)
+        sx0 = max(0, x_lo)
+        sx1 = min(w, x_hi)
+        if sy1 > sy0 and sx1 > sx0:
+            dy0 = sy0 - y_lo
+            dx0 = sx0 - x_lo
+            out[dy0 : dy0 + (sy1 - sy0), dx0 : dx0 + (sx1 - sx0)] = img[
+                sy0:sy1, sx0:sx1
+            ].to(dtype)
+        return out
+
+    def prepare(
+        self, *, bounds: tuple[int, int, int, int] | None = None
+    ) -> MatchedExposure:
+        """Precompute the oversampled ``(psi, phi)`` spline maps for fast repeated queries.
+
+        Args:
+            bounds: optional ``(y0, y1, x0, x1)`` native-pixel box to cover (exact to
+                full-frame results inside that box, avoiding FFTs over unqueried detector
+                regions). ``None`` prepares the full detector ``(0, H, 0, W)``.
+        """
         h, w = self.shape
+        if bounds is None:
+            y0, y1, x0, x1 = 0, h, 0, w
+        else:
+            y0 = max(0, int(bounds[0]))
+            y1 = min(h, int(bounds[1]))
+            x0 = max(0, int(bounds[2]))
+            x1 = min(w, int(bounds[3]))
+            if y1 <= y0 or x1 <= x0:
+                y0, y1, x0, x1 = 0, h, 0, w
+        if self._map_knots is not None and self._map_bounds is not None:
+            by0, by1, bx0, bx1 = self._map_bounds
+            if by0 <= y0 and by1 >= y1 and bx0 <= x0 and bx1 >= x1:
+                return self
+
+        sub_h = y1 - y0
+        sub_w = x1 - x0
         o = self.oversample
         half = self._half_nat
         bp = self._border_px
         pad = half + bp
-        h_ext = h + 2 * bp
-        w_ext = w + 2 * bp
-        hp = _fast_len(h + 2 * pad)
-        wp = _fast_len(w + 2 * pad)
+        h_ext = sub_h + 2 * bp
+        w_ext = sub_w + 2 * bp
+        hp = _fast_len(sub_h + 2 * pad)
+        wp = _fast_len(sub_w + 2 * pad)
 
         work_dtype = torch.float64 if self.dtype == torch.float64 else torch.float32
-        r_pad = F.pad(self._r.to(work_dtype), (pad, wp - w - pad, pad, hp - h - pad))
-        w_pad = F.pad(self._w.to(work_dtype), (pad, wp - w - pad, pad, hp - h - pad))
+        r_pad = self._slice_padded(
+            self._r, y0 - pad, y1 + pad, x0 - pad, x1 + pad, hp, wp, work_dtype
+        )
+        w_pad = self._slice_padded(
+            self._w, y0 - pad, y1 + pad, x0 - pad, x1 + pad, hp, wp, work_dtype
+        )
         fr = torch.fft.rfft2(r_pad)
         fw = torch.fft.rfft2(w_pad)
 
@@ -450,8 +504,13 @@ class MatchedExposure:
             (o * h_ext, o * w_ext), dtype=work_dtype, device=self.device
         )
 
-        ys_base = torch.arange(-bp, h + bp, dtype=torch.float64, device=self.device)
-        xs_base = torch.arange(-bp, w + bp, dtype=torch.float64, device=self.device)
+        # Global detector coordinates for evaluating spatially varying PSF mode weights
+        ys_base = torch.arange(
+            y0 - bp, y1 + bp, dtype=torch.float64, device=self.device
+        )
+        xs_base = torch.arange(
+            x0 - bp, x1 + bp, dtype=torch.float64, device=self.device
+        )
 
         def _corr_one(f_img: Tensor, kernel: Tensor) -> Tensor:
             buf = torch.zeros((hp, wp), dtype=work_dtype, device=self.device)
@@ -498,13 +557,23 @@ class MatchedExposure:
                 phi_map[sy::o, sx::o] = phi_phase
 
         self._map_knots = _knots(torch.stack([psi_map, phi_map], dim=0))
+        self._map_bounds = (y0, y1, x0, x1)
         return self
 
     def _eval_map(self, x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
-        self.prepare()
-        assert self._map_knots is not None
-        gx = (x + float(self._border_px)) * float(self.oversample)
-        gy = (y + float(self._border_px)) * float(self.oversample)
+        h, w = self.shape
+        x_lo = max(0, int(math.floor(float(x.detach().min().item()))))
+        x_hi = min(w, int(math.ceil(float(x.detach().max().item()))) + 1)
+        y_lo = max(0, int(math.floor(float(y.detach().min().item()))))
+        y_hi = min(h, int(math.ceil(float(y.detach().max().item()))) + 1)
+        if (y_hi - y_lo) * (x_hi - x_lo) < 0.65 * h * w:
+            self.prepare(bounds=(y_lo, y_hi, x_lo, x_hi))
+        else:
+            self.prepare()
+        assert self._map_knots is not None and self._map_bounds is not None
+        by0, _, bx0, _ = self._map_bounds
+        gx = (x - float(bx0) + float(self._border_px)) * float(self.oversample)
+        gy = (y - float(by0) + float(self._border_px)) * float(self.oversample)
         vals = _sample(self._map_knots, gx, gy)
         return vals[0].to(self.dtype), vals[1].to(self.dtype).clamp(min=0.0)
 
