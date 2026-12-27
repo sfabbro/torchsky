@@ -721,6 +721,16 @@ def test_what_the_detector_does_along_an_axis_is_no_trail(steep):
         assert not find_defects(image, Detector(GAIN, FULL)).trails
 
 
+@pytest.mark.parametrize("seed", [1, 2])
+def test_a_larger_star_does_not_hide_the_one_of_a_spike(seed):
+    """Both stand on the same column. The spike belongs to the star in its middle."""
+    y, x = grid(1536, 400)
+    spike = 8 * NOISE * (1 - (y - 700).abs() / 240).clamp_min(0)
+    spike = spike * torch.exp(-0.5 * ((x - 200) * 2.35482 / 6) ** 2)
+    light = spike + star(200.0, 700.0, 3e5, 3.9, x) + star(200.0, 1300.0, 3e8, 3.9, x)
+    assert not find_defects(expose(light, seed), Detector(GAIN, FULL)).trails
+
+
 # ------------------------------------------------------------------ many and bright trails
 def test_a_train_of_satellites_is_found():
     """Parallel trails, closer to one another than a fit reads."""
