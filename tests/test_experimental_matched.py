@@ -428,3 +428,140 @@ def test_subregion_bounds_parity_with_full_frame():
     assert (
         float((mv_full.phi - mv_sub.phi).abs().max() / mv_full.phi.abs().max()) < 1e-6
     )
+
+
+def test_matched_regression_summary_joint_seeing_colour_parity():
+    """Streaming float64 (FWHM^2, ln lambda) regression matches brute-force weighted ridge to <1e-10."""
+    torch.manual_seed(2026)
+    n_exp = 14
+    shape = (4, 5)
+    # Realistic multi-band Rubin/CFHT covariates: seeing area u (arcsec^2) and ln(lambda/640nm)
+    u_vals = 0.35 + 0.90 * torch.rand(n_exp, dtype=torch.float64)
+    wls = torch.tensor(
+        [
+            480.0,
+            480.0,
+            480.0,
+            620.0,
+            620.0,
+            620.0,
+            620.0,
+            750.0,
+            750.0,
+            750.0,
+            750.0,
+            870.0,
+            870.0,
+            870.0,
+        ],
+        dtype=torch.float64,
+    )
+    c_vals = torch.log(wls / 640.0)
+    covs = torch.stack([u_vals, c_vals], dim=-1)  # (E, 2)
+
+    # True underlying spatially varying star/galaxy fluxes: f_i = f0 + b_u * u_i + b_c * c_i
+    true_c0 = 10.0 + 30.0 * torch.rand(shape, dtype=torch.float64)
+    true_bu = -4.0 + 12.0 * torch.rand(shape, dtype=torch.float64)
+    true_bc = -25.0 + 50.0 * torch.rand(shape, dtype=torch.float64)
+
+    phi_all = 0.5 + 2.0 * torch.rand((n_exp, *shape), dtype=torch.float64)
+    valid_all = torch.rand((n_exp, *shape)) > 0.10
+    valid_all[:, 0, 0] = True  # ensure at least one fully valid cell
+    noise = torch.randn((n_exp, *shape), dtype=torch.float64)
+    f_true = (
+        true_c0[None]
+        + true_bu[None] * u_vals[:, None, None]
+        + true_bc[None] * c_vals[:, None, None]
+    )
+    psi_all = f_true * phi_all + torch.sqrt(phi_all) * noise
+
+    # Accumulate streaming summary
+    reg = M.MatchedRegressionSummary.zeros(shape, n_covariates=2)
+    mvs = []
+    for i in range(n_exp):
+        mv_i = M.MatchedValues(psi=psi_all[i], phi=phi_all[i], inside=valid_all[i])
+        mvs.append(mv_i)
+        reg.accumulate_(mv_i, covs[i])
+
+    # Leave exposure e_test strictly out and compare against independent brute-force solve!
+    e_test = 5
+    reg_loo = reg.without(mvs[e_test], covs[e_test])
+    reg_direct = M.MatchedRegressionSummary.zeros(shape, n_covariates=2)
+    for i in range(n_exp):
+        if i != e_test:
+            reg_direct.accumulate_(mvs[i], covs[i])
+    assert float((reg_loo.sum_phi - reg_direct.sum_phi).abs().max()) < 1e-12
+    assert float((reg_loo.sum_phi_xx - reg_direct.sum_phi_xx).abs().max()) < 1e-12
+
+    ridge = 0.002
+    scales_in = torch.tensor([1.0, 1.0], dtype=torch.float64)
+    sp_e = torch.sqrt(phi_all[e_test])
+    pred = reg_loo.predict(
+        covs[e_test],
+        sp_e,
+        ridge=ridge,
+        min_count_for_slopes=5,
+        feature_scales=scales_in,
+    )
+
+    # Independent brute-force check at pixel (0, 0)
+    mask_idx = [i for i in range(n_exp) if i != e_test and bool(valid_all[i, 0, 0])]
+    ph = torch.tensor([float(phi_all[i, 0, 0]) for i in mask_idx], dtype=torch.float64)
+    ps = torch.tensor([float(psi_all[i, 0, 0]) for i in mask_idx], dtype=torch.float64)
+    X = covs[mask_idx]  # (M, 2)
+    f0_ref = ps.sum() / ph.sum()
+    xbar_ref = (ph[:, None] * X).sum(dim=0) / ph.sum()
+    Xc = X - xbar_ref[None, :]
+    C_ref = (Xc * ph[:, None]).T @ Xc
+    d_ref = ((ps - f0_ref * ph)[:, None] * Xc).sum(dim=0)
+    lam_ref = ridge * ph.sum() * torch.eye(2, dtype=torch.float64)
+    beta_ref = torch.linalg.solve(C_ref + lam_ref, d_ref)
+    dx_ref = covs[e_test] - xbar_ref
+    f_pred_ref = f0_ref + (beta_ref * dx_ref).sum()
+    f_hat_i = f0_ref + Xc @ beta_ref
+    rss_ref = (ph * (ps / ph - f_hat_i).square()).sum()
+    chi_ref = torch.sqrt(rss_ref / (len(mask_idx) - 3) + 1e-6)
+    var_lev_ref = (sp_e[0, 0] ** 2) * (
+        dx_ref @ torch.linalg.solve(C_ref + lam_ref, dx_ref)
+    )
+
+    assert abs(float(pred.flux[0, 0] - f_pred_ref)) < 1e-10
+    assert float((pred.slopes[0, 0] - beta_ref).abs().max()) < 1e-10
+    assert abs(float(pred.chi[0, 0] - chi_ref)) < 1e-10
+    assert abs(float(pred.var_leverage[0, 0] - var_lev_ref)) < 1e-10
+
+
+def test_matched_regression_single_band_and_small_count_limits():
+    """Single-band constant wavelength yields exact zero colour slope; small count disables slopes."""
+    torch.manual_seed(9)
+    n_exp = 8
+    shape = (3, 3)
+    u_vals = 0.4 + 0.6 * torch.rand(n_exp, dtype=torch.float64)
+    c_const = torch.zeros(n_exp, dtype=torch.float64)  # single band!
+
+    reg_2d = M.MatchedRegressionSummary.zeros(shape, n_covariates=2)
+    reg_1d = M.MatchedRegressionSummary.zeros(shape, n_covariates=1)
+    for i in range(n_exp):
+        phi = 1.0 + torch.rand(shape, dtype=torch.float64)
+        psi = (5.0 + 3.0 * u_vals[i]) * phi + torch.sqrt(phi) * torch.randn(
+            shape, dtype=torch.float64
+        )
+        mv = M.MatchedValues(
+            psi=psi, phi=phi, inside=torch.ones(shape, dtype=torch.bool)
+        )
+        reg_2d.accumulate_(mv, [float(u_vals[i]), float(c_const[i])])
+        reg_1d.accumulate_(mv, [float(u_vals[i])])
+
+    sp_e = torch.ones(shape, dtype=torch.float64)
+    p2 = reg_2d.predict([0.75, 0.0], sp_e, ridge=0.002, min_count_for_slopes=5)
+    p1 = reg_1d.predict([0.75], sp_e, ridge=0.002, min_count_for_slopes=5)
+
+    # Constant colour covariate must receive exact 0 slope and match 1D seeing regression!
+    assert float(p2.slopes[..., 1].abs().max()) < 1e-14
+    assert float((p2.flux - p1.flux).abs().max()) < 1e-12
+
+    # Small count (< min_count_for_slopes) disables all slopes and matches inverse-variance mean f0
+    p_small = reg_2d.predict([0.75, 0.2], sp_e, min_count_for_slopes=10)
+    assert float(p_small.slopes.abs().max()) == 0.0
+    assert float((p_small.flux - p_small.intercept).abs().max()) < 1e-14
+    assert float(p_small.var_leverage.abs().max()) == 0.0

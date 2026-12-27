@@ -160,6 +160,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   variances it stated were 8 to 28% too small for two or three of them. A side of 65, 129 or
   another multiple of 64 pixels and one more no longer ends in an error.
 
+### Changed
+
+- The example `applications/catalogue_photoz.py` reads the observation releases that
+  xmatcher 0.8.0 writes (`xmatch.observations.release.v2`). It refuses older ones: publish
+  them again with xmatcher 0.8.0.
+
 ### Security
 
 - The run-time C kernels (`TORCHSKY_NATIVE=1`) no longer load a shared object that
