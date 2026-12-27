@@ -64,6 +64,8 @@ from .render import PSFModes
 
 __all__ = [
     "MatchedExposure",
+    "MatchedRegressionPrediction",
+    "MatchedRegressionSummary",
     "MatchedSummary",
     "MatchedValues",
     "matched_values",
@@ -258,6 +260,292 @@ class MatchedSummary:
         sum_z2[group] = (sum_z2[group] - z2_64).clamp(min=0.0)
         count[group] = (count[group] - cnt).clamp(min=0)
         return MatchedSummary(sum_psi, sum_phi, sum_z2, count)
+
+
+@dataclass(frozen=True, eq=False)
+class MatchedRegressionPrediction:
+    """Leave-one-out weighted multi-linear regression prediction at target covariates.
+
+    Args:
+        flux: ``(*S)`` predicted flux ``f_0 + (x_e - x_bar) . beta``.
+        snr: ``(*S)`` predicted matched-filter S/N ``flux * sqrt_phi_e``.
+        intercept: ``(*S)`` inverse-variance weighted mean flux ``sum_psi / sum_phi``.
+        slopes: ``(*S, D)`` fitted covariate slopes ``beta`` (zeros where ``count < min_count``).
+        chi: ``(*S)`` exact algebraic reduced residual RMS ``sqrt(RSS / dof)``.
+        var_loo: ``(*S)`` analytical intercept estimation variance ``phi_e / sum_phi``.
+        var_leverage: ``(*S)`` analytical covariate leverage variance at ``x_e``.
+        mean_covariates: ``(*S, D)`` precision-weighted mean covariates ``x_bar``.
+        count: ``(*S)`` int64 valid contributing exposure count.
+    """
+
+    flux: Tensor
+    snr: Tensor
+    intercept: Tensor
+    slopes: Tensor
+    chi: Tensor
+    var_loo: Tensor
+    var_leverage: Tensor
+    mean_covariates: Tensor
+    count: Tensor
+
+
+@dataclass(frozen=True, eq=False)
+class MatchedRegressionSummary:
+    """Streaming float64 weighted linear regression over matched exposures with exact LOO.
+
+    Accumulates exact normal-equation sufficient statistics for ``f_i = c + beta . x_i``
+    with precision weights ``phi_i`` (e.g. ``x_i = [FWHM_i^2, ln(lambda_i / lambda_ref)]``
+    to jointly model extended seeing halos and multi-filter stellar/galaxy colours without
+    storing individual exposures or subtracting any static sky).
+
+    Args:
+        sum_phi: ``(*S)`` float64 sum of ``phi_i``.
+        sum_psi: ``(*S)`` float64 sum of ``psi_i``.
+        sum_z2: ``(*S)`` float64 sum of ``z_i^2 = psi_i^2 / phi_i``.
+        sum_phi_x: ``(*S, D)`` float64 sum of ``phi_i * x_i``.
+        sum_phi_xx: ``(*S, D, D)`` float64 sum of ``phi_i * x_i x_i^T``.
+        sum_psi_x: ``(*S, D)`` float64 sum of ``psi_i * x_i``.
+        count: ``(*S)`` int64 number of valid contributing exposures.
+    """
+
+    sum_phi: Tensor
+    sum_psi: Tensor
+    sum_z2: Tensor
+    sum_phi_x: Tensor
+    sum_phi_xx: Tensor
+    sum_psi_x: Tensor
+    count: Tensor
+
+    @property
+    def n_covariates(self) -> int:
+        return int(self.sum_phi_x.shape[-1])
+
+    @classmethod
+    def zeros(
+        cls,
+        shape: tuple[int, ...],
+        n_covariates: int,
+        *,
+        device: torch.device | str | None = None,
+    ) -> MatchedRegressionSummary:
+        """Create an empty float64 regression accumulator for spatial ``shape`` and ``D`` covariates."""
+        if (
+            isinstance(n_covariates, bool)
+            or not isinstance(n_covariates, int)
+            or n_covariates < 1
+        ):
+            raise ValueError("n_covariates must be a positive integer")
+        dev = torch.device(device) if device is not None else torch.device("cpu")
+        return cls(
+            sum_phi=torch.zeros(shape, dtype=torch.float64, device=dev),
+            sum_psi=torch.zeros(shape, dtype=torch.float64, device=dev),
+            sum_z2=torch.zeros(shape, dtype=torch.float64, device=dev),
+            sum_phi_x=torch.zeros(
+                (*shape, n_covariates), dtype=torch.float64, device=dev
+            ),
+            sum_phi_xx=torch.zeros(
+                (*shape, n_covariates, n_covariates), dtype=torch.float64, device=dev
+            ),
+            sum_psi_x=torch.zeros(
+                (*shape, n_covariates), dtype=torch.float64, device=dev
+            ),
+            count=torch.zeros(shape, dtype=torch.int64, device=dev),
+        )
+
+    def _as_cov_vec(self, covariates: Tensor | Sequence[float]) -> Tensor:
+        x = torch.as_tensor(covariates, dtype=torch.float64, device=self.sum_phi.device)
+        if x.ndim == 0:
+            x = x.unsqueeze(0)
+        if x.shape[-1] != self.n_covariates:
+            raise ValueError(
+                f"covariates last dim must be {self.n_covariates}, got {x.shape[-1]}"
+            )
+        return x
+
+    def accumulate_(
+        self, values: MatchedValues, covariates: Tensor | Sequence[float]
+    ) -> MatchedRegressionSummary:
+        """In-place streaming update adding one exposure's ``MatchedValues`` at ``covariates``."""
+        x = self._as_cov_vec(covariates)
+        ok = values.valid.to(device=self.sum_phi.device)
+        if not bool(ok.any()):
+            return self
+        psi64 = torch.where(
+            ok, values.psi.to(device=self.sum_phi.device, dtype=torch.float64), 0.0
+        )
+        phi64 = torch.where(
+            ok, values.phi.to(device=self.sum_phi.device, dtype=torch.float64), 0.0
+        )
+        z2_64 = torch.where(
+            ok,
+            values.snr.to(device=self.sum_phi.device, dtype=torch.float64).square(),
+            0.0,
+        )
+        self.sum_phi.add_(phi64)
+        self.sum_psi.add_(psi64)
+        self.sum_z2.add_(z2_64)
+        self.sum_phi_x.add_(phi64[..., None] * x)
+        self.sum_phi_xx.add_(
+            phi64[..., None, None] * (x[..., :, None] * x[..., None, :])
+        )
+        self.sum_psi_x.add_(psi64[..., None] * x)
+        self.count.add_(ok.to(torch.int64))
+        return self
+
+    def add(
+        self, values: MatchedValues, covariates: Tensor | Sequence[float]
+    ) -> MatchedRegressionSummary:
+        """Return a new summary with ``values`` added at ``covariates``."""
+        out = MatchedRegressionSummary(
+            sum_phi=self.sum_phi.clone(),
+            sum_psi=self.sum_psi.clone(),
+            sum_z2=self.sum_z2.clone(),
+            sum_phi_x=self.sum_phi_x.clone(),
+            sum_phi_xx=self.sum_phi_xx.clone(),
+            sum_psi_x=self.sum_psi_x.clone(),
+            count=self.count.clone(),
+        )
+        return out.accumulate_(values, covariates)
+
+    def without(
+        self, values: MatchedValues, covariates: Tensor | Sequence[float]
+    ) -> MatchedRegressionSummary:
+        """Return a new summary with one exposure's ``values`` at ``covariates`` removed (exact LOO)."""
+        x = self._as_cov_vec(covariates)
+        ok = values.valid.to(device=self.sum_phi.device)
+        psi64 = torch.where(
+            ok, values.psi.to(device=self.sum_phi.device, dtype=torch.float64), 0.0
+        )
+        phi64 = torch.where(
+            ok, values.phi.to(device=self.sum_phi.device, dtype=torch.float64), 0.0
+        )
+        z2_64 = torch.where(
+            ok,
+            values.snr.to(device=self.sum_phi.device, dtype=torch.float64).square(),
+            0.0,
+        )
+        return MatchedRegressionSummary(
+            sum_phi=(self.sum_phi - phi64).clamp(min=0.0),
+            sum_psi=self.sum_psi - psi64,
+            sum_z2=(self.sum_z2 - z2_64).clamp(min=0.0),
+            sum_phi_x=self.sum_phi_x - phi64[..., None] * x,
+            sum_phi_xx=self.sum_phi_xx
+            - phi64[..., None, None] * (x[..., :, None] * x[..., None, :]),
+            sum_psi_x=self.sum_psi_x - psi64[..., None] * x,
+            count=(self.count - ok.to(torch.int64)).clamp(min=0),
+        )
+
+    def predict(
+        self,
+        covariates_e: Tensor | Sequence[float],
+        sqrt_phi_e: Tensor,
+        *,
+        ridge: float | Sequence[float] = 0.002,
+        min_count_for_slopes: int = 5,
+        feature_scales: Tensor | Sequence[float] | None = None,
+        var_loo_cap: float = 10.0,
+        var_leverage_cap: float = 25.0,
+    ) -> MatchedRegressionPrediction:
+        """Predict flux, S/N, reduced chi, and analytical leverage variance at ``covariates_e``.
+
+        Uses a centered ridge solve on the non-intercept slopes ``beta`` so the intercept
+        ``f_0`` is never shrunk and any constant covariate (e.g. single-band exposures with
+        zero wavelength spread) automatically receives an exact zero slope.
+        """
+        dev = self.sum_phi.device
+        d_cov = self.n_covariates
+        xe = self._as_cov_vec(covariates_e)
+        sp_e = sqrt_phi_e.to(device=dev, dtype=torch.float64)
+
+        has = (self.count > 0) & (self.sum_phi > _PHI_EPS)
+        sphi = torch.where(has, self.sum_phi, torch.ones_like(self.sum_phi))
+        f0 = torch.where(has, self.sum_psi / sphi, torch.zeros_like(self.sum_psi))
+
+        xe_b = xe.expand((*self.sum_phi.shape, d_cov))
+        x_bar = torch.where(has[..., None], self.sum_phi_x / sphi[..., None], xe_b)
+
+        # Centered weighted Gram matrix C = sum phi (x - x_bar)(x - x_bar)^T and rhs d = sum psi (x - x_bar)
+        cov_xx = self.sum_phi_xx - sphi[..., None, None] * (
+            x_bar[..., :, None] * x_bar[..., None, :]
+        )
+        # Symmetrize tiny float64 rounding asymmetry and ensure nonnegative diagonal
+        cov_xx = 0.5 * (cov_xx + cov_xx.transpose(-1, -2))
+        rhs = self.sum_psi_x - f0[..., None] * self.sum_phi_x
+
+        ridge_t = torch.as_tensor(ridge, dtype=torch.float64, device=dev)
+        if ridge_t.ndim == 0:
+            ridge_t = ridge_t.expand(d_cov)
+        if feature_scales is None:
+            # Default scale: max(|x_bar|, 1.0) so positive (FWHM^2) and zero-centered (ln lambda) both stay well-scaled
+            scales = torch.maximum(x_bar.abs(), torch.ones_like(x_bar))
+        else:
+            sc_t = torch.as_tensor(feature_scales, dtype=torch.float64, device=dev)
+            if sc_t.ndim == 0:
+                sc_t = sc_t.expand(d_cov)
+            scales = sc_t.expand_as(x_bar).clamp(min=1e-6)
+
+        diag_reg = (ridge_t * sphi[..., None] * (scales * scales)).clamp(min=_PHI_EPS)
+        mat = cov_xx + torch.diag_embed(diag_reg)
+
+        has_slopes = has & (self.count >= int(min_count_for_slopes))
+        # Solve (C + Lambda) beta = rhs where valid; fallback to identity where invalid
+        eye = torch.eye(d_cov, dtype=torch.float64, device=dev).expand_as(mat)
+        mat_safe = torch.where(has_slopes[..., None, None], mat, eye)
+        rhs_safe = torch.where(has_slopes[..., None], rhs, torch.zeros_like(rhs))
+        beta = torch.linalg.solve(mat_safe, rhs_safe[..., None]).squeeze(-1)
+        beta = torch.where(has_slopes[..., None], beta, torch.zeros_like(beta))
+
+        dx = xe_b - x_bar
+        f_pred = f0 + (beta * dx).sum(dim=-1)
+        z_pred = f_pred * sp_e
+
+        # Exact algebraic RSS around f_i_hat = c + beta . x_i where c = f0 - beta . x_bar:
+        # sum phi_i (f_i - c - beta.x_i)^2 = sum z^2 - 2 c sum psi - 2 beta.sum(psi x)
+        #                                    + c^2 sum phi + 2 c beta.sum(phi x) + beta^T (sum phi x x^T) beta
+        c_int = f0 - (beta * x_bar).sum(dim=-1)
+        beta_xx_beta = (
+            (beta[..., None, :] @ self.sum_phi_xx @ beta[..., :, None])
+            .squeeze(-1)
+            .squeeze(-1)
+        )
+        rss = (
+            self.sum_z2
+            - 2.0 * c_int * self.sum_psi
+            - 2.0 * (beta * self.sum_psi_x).sum(dim=-1)
+            + (c_int * c_int) * self.sum_phi
+            + 2.0 * c_int * (beta * self.sum_phi_x).sum(dim=-1)
+            + beta_xx_beta
+        ).clamp(min=0.0)
+        dof = torch.where(
+            has_slopes,
+            (self.count - (1 + d_cov)).clamp(min=1).to(torch.float64),
+            (self.count - 1).clamp(min=1).to(torch.float64),
+        )
+        chi = torch.where(
+            self.count >= 2, torch.sqrt(rss / dof + 1e-6), torch.ones_like(rss)
+        )
+
+        phi_e = sp_e * sp_e
+        var_loo = torch.where(has, phi_e / sphi, torch.ones_like(phi_e)).clamp(
+            0.0, float(var_loo_cap)
+        )
+        inv_dx = torch.linalg.solve(mat_safe, dx[..., None]).squeeze(-1)
+        lev_quad = (dx * inv_dx).sum(dim=-1).clamp(min=0.0)
+        var_lev = torch.where(
+            has_slopes, phi_e * lev_quad, torch.zeros_like(phi_e)
+        ).clamp(0.0, float(var_leverage_cap))
+
+        return MatchedRegressionPrediction(
+            flux=f_pred,
+            snr=z_pred,
+            intercept=f0,
+            slopes=beta,
+            chi=chi,
+            var_loo=var_loo,
+            var_leverage=var_lev,
+            mean_covariates=x_bar,
+            count=self.count,
+        )
 
 
 class MatchedExposure:
