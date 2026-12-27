@@ -37,7 +37,7 @@ export PIP_CACHE_DIR=/scratch/pip-cache TMPDIR=/scratch/tmp PYTHONUNBUFFERED=1 P
 mkdir -p "$PIP_CACHE_DIR" "$TMPDIR"
 python3 -m venv /scratch/venvS2learn3
 /scratch/venvS2learn3/bin/pip install -q "torch==2.14.0" --index-url https://download.pytorch.org/whl/cu126
-/scratch/venvS2learn3/bin/pip install -q "numpy>=2.0" scipy matplotlib polars "torchfits>=1.3.3" "torchsky>=0.6.0" "xmatcher>=0.7.2"
+/scratch/venvS2learn3/bin/pip install -q "numpy>=2.0" scipy matplotlib polars "torchfits>=1.3.3" "torchsky>=0.6.0" "xmatcher>=0.8.0"
 PY=/scratch/venvS2learn3/bin/python
 "$PY" -c "import torch, torchfits, torchsky, xmatcher; print('versions:', torch.__version__, torchfits.__version__, torchsky.__version__, xmatcher.__version__, 'gpu:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'NONE')"
 
