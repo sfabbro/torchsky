@@ -13,28 +13,41 @@
 #   files           how its files are called, for the reader of this table
 #   images          where the images are: the name of an extension, with * for that of the detector, "" for
 #                   the first image, or two texts, of which the second takes the place of the first in the
-#                   file's name
+#                   file's name. In the first of them * and ? stand for any letters. The first image tells
+#                   the positions
+#   none            what an image holds where it has no value. Such a pixel is not used
 #   absent          what a word means where a header leaves it out
 #   unit            what BUNIT has to say
 #   jansky          what one unit of the data is worth in a pixel. Without it BUNIT tells
 #   area            arcsec^2 of such a pixel. Without it the header's coordinates tell
+#   data            the values, where they are not the image `data` as it stands: "counts / exposure"
+#   background      of the values, in their unit. Without it the darkest parts of the detector tell
 #   variance        of a value, as the archive states it: with the photons of the value itself
-#   electrons       that one unit of the data stands for. Without it the variances of bright values tell
-#   spoil           flags that spoil a value. Without it all but those in `fine` and `doubt` do
+#   blank           that of a value without a source, in place of `variance`. Without both the scatter in the
+#                   darkest parts tells
+#   electrons       that one unit of the data stands for, a number or an image. Without it the variances of
+#                   bright values tell
+#   linear          the largest value that is still in proportion to the light. Those above are not used
+#   spoil           flags that spoil a value. Without it all but those in `fine` and `doubt` do. An image
+#                   of flags may have larger pixels
 #   fine            flags that spoil nothing
 #   doubt           flags of cosmic rays, some of which are the middles of stars
 #   grow            pixels around these that are in doubt too
 #   filter          words that name what is in the wheels. Light passes all, so the narrowest filter counts
 #   filters         its filters: pivot wavelength and width, in micron. The width is the integral of the
 #                   transmission over its largest value, and both are those of the SVO filter service
-#   band            how torchsky calls a filter
+#   band            how torchsky calls a filter. A text for all, with {filter} in it, or one for each
 #   frame           of the positions, where the header names an older one
 #   corner          (x, y) of the first pixel on the whole detector
+#   time            when the exposure was taken, in days (MJD) or as a date such as 2009-07-29T04:07:27
 #   pointing_error  how far off the positions of one exposure may be, in arcsec along each axis
 #   gain_error      how far the scale of one exposure may be from that of the others, as a share of it
-#   blur.url        where the public tables of the blur are, with words of the header, {filter}, {detector}
-#                   and {table}
+#   blur            of a camera whose blur is always the same. Without it the stars on an exposure tell
+#   blur.profile    a formula of r, the distance from the middle in arcsec. No table is needed then
+#   blur.radius     within which all of its light is taken to be, in arcsec
+#   blur.url        where its public tables are, with words of the header, {filter}, {detector} and {table}
 #   blur.tables     the filters that have one, and its name. Three values: before, the day (MJD), and since
+#   blur.fine       values of a table along one pixel
 #   blur.error      share of the flux of a point source that one date gets wrong with these tables
 #   blur.between    the same for a filter that takes the tables of its neighbours
 #   blur.turned     detectors that are mounted upside down
@@ -48,6 +61,7 @@ spoil = 1  # "do not use"
 filter = ["FILTER", "PUPIL"]
 band = "{filter}"
 corner = ["SUBSTRT1 - 1", "SUBSTRT2 - 1"]
+time = "EXPSTART"
 pointing_error = 0.3
 gain_error = 0.01
 
@@ -58,6 +72,7 @@ files = "jw*_nrc[ab][1-4]_cal.fits"
 
 ["JWST NIRCam short".blur]
 url = "https://www.stsci.edu/~jayander/JWST1PASS/LIB/PSFs/STDPSFs/NIRCam/SWC/{table}/STDPSF_{DETECTOR}_{table}.fits"
+fine = 4
 tables = ["F070W", "F090W", "F115W", "F140M", "F150W", "F182M", "F200W", "F210M", "F212N"]
 error = 0.019
 between = 0.040
@@ -84,6 +99,7 @@ files = "jw*_nrc[ab]long_cal.fits"
 
 ["JWST NIRCam long".blur]
 url = "https://www.stsci.edu/~jayander/JWST1PASS/LIB/PSFs/STDPSFs/NIRCam/LWC/STDPSF_{DETECTOR:.5}_{table}.fits"
+fine = 4
 tables = ["F250M", "F277W", "F356W", "F360M", "F410M", "F444W", "F480M"]
 error = 0.019
 between = 0.040
@@ -119,6 +135,7 @@ electrons = 1
 fine = 64  # warm pixels, whose dark current was taken out
 doubt = [4096, 8192]  # what differs between the exposures of the archive
 frame = "ICRS"  # of the guide stars or of Gaia, also where the header still names the one before
+time = "EXPSTART"
 pointing_error = 0.3
 gain_error = 0.01
 
@@ -132,6 +149,7 @@ corner = ["-LTV1", "2048 * (EXTVER - 1) - LTV2"]  # the second image is the uppe
 
 ["HST ACS".blur]
 url = "https://www.stsci.edu/~jayander/HST1PASS/LIB/PSFs/STDPSFs/ACSWFC/STDPSF_ACSWFC_{table}.fits"
+fine = 4
 error = 0.023
 between = 0.040
 
@@ -169,6 +187,7 @@ corner = ["-LTV1", "2051 * (EXTVER - 1) - LTV2"]
 
 ["HST WFC3 UVIS".blur]
 url = "https://www.stsci.edu/~jayander/HST1PASS/LIB/PSFs/STDPSFs/WFC3UV/STDPSF_WFC3UV_{table}.fits"
+fine = 4
 error = 0.025
 between = 0.040
 
@@ -242,6 +261,7 @@ corner = ["-LTV1", "-LTV2"]
 
 ["HST WFC3 IR".blur]
 url = "https://www.stsci.edu/~jayander/HST1PASS/LIB/PSFs/STDPSFs/WFC3IR/STDPSF_WFC3IR_{table}.fits"
+fine = 4
 error = 0.013
 between = 0.040
 
@@ -277,6 +297,7 @@ F167N = [1.664, 0.021]
 ["Euclid"]
 variance = "noise**2"
 spoil = 1  # set where any of the flags that spoil a value is
+time = "MJD_OBS"
 pointing_error = 0.01
 gain_error = 0.01
 
@@ -298,6 +319,7 @@ band = "Euclid VIS"
 ["Euclid VIS".blur]
 url = "https://nasa-irsa-euclid-dr1.s3.us-east-1.amazonaws.com/dr1/calproductsDR1/VIS/{table}"
 tables = {VIS = "EUC_VIS_MDL-PSF-000-000000-0000000__20240322T192915.424318Z.psf"}
+fine = 1
 error = 0.011
 
 ["Euclid VIS".filters]
@@ -314,6 +336,7 @@ band = "Euclid {filter}"
 
 ["Euclid NISP".blur]
 url = "https://nasa-irsa-euclid-dr1.s3.us-east-1.amazonaws.com/dr1/NIR/100/EUC_NIR_W-CAL-PSF-I_{table}Z.fits"
+fine = 6
 error = 0.008
 turned = "DET[34]*"
 
@@ -336,6 +359,7 @@ variance = "noise**2"
 filter = ["BAND"]
 band = "WISE W{filter}"
 frame = "ICRS"  # that of 2MASS, which is the same to a tenth of an arcsec
+time = "MJD_OBS"
 pointing_error = 0.1
 gain_error = 0.01
 # Explanatory supplement of the all-sky release, sections IV.4.h and IV.4.a: jansky at magnitude zero,
@@ -349,6 +373,7 @@ electrons = {1 = 3.20, 2 = 3.83, 3 = 6.83, 4 = 24.50}
 ["WISE".blur]
 url = "https://irsa.ipac.caltech.edu/data/WISE/docs/release/All-Sky/expsup/data/psf/pass2_w{table}_psf.tar.gz"
 tables = ["1", "2", "3", "4"]
+fine = 8
 error = 0.005
 
 ["WISE".filters]
@@ -356,6 +381,108 @@ error = 0.005
 2 = [4.618, 1.042]
 3 = [12.07, 5.51]
 4 = [22.19, 4.1]
+
+# ---------------------------------------------------------------- ZTF
+["ZTF"]  # a quadrant of a detector, from the ground. Gain and read noise of the header give 4 to 13% too little noise
+match = {INSTRUME = "ZTF/MOSAIC"}
+files = "ztf_*_sciimg.fits, with mskimg beside it"
+images = {data = "", flags = ["sciimg", "mskimg"]}
+jansky = "3631 * 10**(-0.4 * MAGZP)"
+electrons = "GAIN"
+linear = "0.8 * SATURATE"  # where the sky is dark, stars grow wider from there on, with no flag
+fine = [2, 2048]  # the places of sources
+filter = ["FILTER"]
+band = "{filter}"
+time = "OBSMJD"
+pointing_error = 0.1
+gain_error = 0.03
+
+["ZTF".filters]
+ZTF_g = [0.478, 0.120]
+ZTF_r = [0.642, 0.142]
+ZTF_i = [0.787, 0.132]
+
+# ---------------------------------------------------------------- GALEX
+["GALEX"]  # counts of photons, also the sum of many visits
+images = {counts = "", exposure = ["-cnt", "-rrhr"], sky = ["-cnt", "-skybg"], flags = ["-cnt", "-flags"]}
+data = "counts / exposure"
+background = "sky"
+blank = "sky / exposure"
+electrons = "exposure"
+# Reflections and ghosts. What masks the hot spots of the detectors is taken out of the exposure, and lies
+# over most of a sum of visits.
+spoil = [2, 4, 64, 512]
+time = "EXPSTART / 86400 + 40587"  # it counts seconds from 1970
+pointing_error = 0.5
+gain_error = 0.05
+
+["GALEX NUV"]
+like = "GALEX"
+match = {MPSTYPE = "?*", BAND = 1}
+files = "*-nd-cnt.fits.gz, with rrhr, skybg and flags beside it"
+jansky = "3631 * 10**(-0.4 * 20.08)"
+band = "GALEX NUV"
+filters.NUV = [0.230, 0.077]
+
+["GALEX NUV".blur]
+url = "https://www.galex.caltech.edu/researcher/files/{table}.fits"
+tables = {NUV = "PSFnuv_faint"}
+fine = 1
+error = 0.02
+
+["GALEX FUV"]
+like = "GALEX"
+match = {MPSTYPE = "?*", BAND = 2}
+files = "*-fd-cnt.fits.gz, with rrhr, skybg and flags beside it"
+jansky = "3631 * 10**(-0.4 * 18.82)"
+band = "GALEX FUV"
+filters.FUV = [0.154, 0.027]
+
+["GALEX FUV".blur]
+url = "https://www.galex.caltech.edu/researcher/files/{table}.fits"
+tables = {FUV = "PSFfuv"}
+fine = 1
+error = 0.05
+
+# ---------------------------------------------------------------- XMM-Newton
+# Images of the counts of one exposure in one band of energy. The filters stand for these, as the headers
+# write them in eV. Their wavelengths are those of a telescope with the same area at all energies.
+["XMM"]
+files = "P*IMAGE_?000.FTZ of the pipeline, with EXPMAP and BKGMAP beside it"
+images = {counts = "", exposure = ["IMAGE_", "EXPMAP"], sky = ["????IMAGE_", "X000BKGMAP"]}
+none = {sky = 1e-5}  # along the edges of the chips
+data = "counts / exposure"
+background = "sky / exposure"
+blank = "sky / exposure**2"
+electrons = "exposure"
+filter = ["DSVAL4"]
+time = "DATE_OBS"
+pointing_error = 1
+gain_error = 0.05
+
+["XMM".filters]
+"(500:1000" = [0.001824, 0.00124]
+"(1000:2000" = [0.000912, 0.00062]
+"(2000:4500" = [0.000436, 0.000344]
+
+# One count per second over an area of 1509.19 cm^2, summed over the logarithm of the energy, is one
+# jansky. The areas are those of the catalogue's conversion factors, for the thin filter. pn loses 6.3% of
+# them in this mode: the photons that come while it is read out. The blurs are the King profiles of the
+# calibration files XRT3_XPSF_0018 and XRT1_XPSF_0016 for 1.5 keV on the axis, 5% and 15% wider, as the
+# sources of one long exposure ask for. The light of these sources in the three cameras agrees to a tenth
+["XMM pn"]
+like = "XMM"
+match = {TELESCOP = "XMM", INSTRUME = "EPN", SUBMODE = "PrimeFullWindow", CONTENT = "EPIC IMAGE", FILTER = "Thin*"}
+jansky = {"(500:1000" = "1 / (1509.19 * 594)", "(1000:2000" = "1 / (1509.19 * 857)", "(2000:4500" = "1 / (1509.19 * 714)"}
+band = {"(500:1000" = "XMM pn 0.5-1 keV", "(1000:2000" = "XMM pn 1-2 keV", "(2000:4500" = "XMM pn 2-4.5 keV"}
+blur = {profile = "(1 + (r / 5.7)**2)**-1.57", radius = 300, error = 0.1}
+
+["XMM MOS"]
+like = "XMM"
+match = {TELESCOP = "XMM", INSTRUME = "EMOS?", CONTENT = "EPIC IMAGE", FILTER = "Thin*"}
+jansky = {"(500:1000" = "1 / (1509.19 * 133)", "(1000:2000" = "1 / (1509.19 * 316)", "(2000:4500" = "1 / (1509.19 * 305)"}
+band = {"(500:1000" = "XMM MOS 0.5-1 keV", "(1000:2000" = "XMM MOS 1-2 keV", "(2000:4500" = "XMM MOS 2-4.5 keV"}
+blur = {profile = "(1 + (r / 4.9)**2)**-1.42", radius = 300, error = 0.1}
 
 # ---------------------------------------------------------------- CFHT
 ["CFHT MegaCam"]  # its filters only: every exposure from the ground needs a blur of its own

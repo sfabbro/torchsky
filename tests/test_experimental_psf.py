@@ -187,6 +187,33 @@ def test_a_record_measures_with_the_blur():
     torch.testing.assert_close(got, flux, rtol=0.03, atol=0)
 
 
+def test_an_exposure_and_a_list_of_stars_are_enough():
+    """The stars are given on the sky, and some of them are not on the exposure."""
+    x, y, flux = places(30, 14)
+    field = expose(x, y, flux, 14)
+    header = {"CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN", "CRVAL1": 30.0, "CRVAL2": 5.0}
+    header |= {"CRPIX1": 100.0, "CRPIX2": 90.0, "CDELT1": -1e-4, "CDELT2": 1e-4}
+    far = torch.tensor([-300.0, SIDE + 5.0], dtype=F64)
+    sky = exposure_wcs(header).pixel_to_world(
+        torch.cat([far, field.x]), torch.cat([far, field.y])
+    )
+    unit = 1e-3  # the light in another unit, and what a photon adds as an image
+    exposure = Exposure(
+        *(
+            field.data * unit,
+            field.variance * unit**2,
+            header,
+            Response(torch.ones(1, 1, 1)),
+        ),
+        "r",
+        photon=torch.full_like(field.data, unit),
+    )
+    got = measure_psf(StarField.of(exposure, *sky), RADIUS, order=0)
+    want = measure_psf(field, RADIUS, order=0)
+    torch.testing.assert_close(got.at(9, 9), want.at(9, 9), atol=1e-6, rtol=0)
+    assert torch.equal(got.stars.source, want.stars.source)
+
+
 def exposure_wcs(header: dict):
     from torchsky.wcs import WCS
 
