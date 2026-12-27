@@ -3172,6 +3172,11 @@ def calibrate(
     distance (Huber). The photon noise of the sky, its stated variance and the light
     that a wrong blur moves add to the noise of a value.
 
+    Only light that stands out of the noise of the exposure says where it points and how
+    bright it is. Of the rest nobody knows how much is noise that the sky took from the
+    exposures. Such noise would hold each of them where it stands, and one with more noise
+    than it states would look brighter in every round.
+
     With a blur that may be wrong (:attr:`Response.error`), the exposure is what most patches
     of the sky agree on. Each patch is as wide as the kernel of the blur, and has a gain and a
     level of its own beside those of the exposure. So neither a source that has changed nor
@@ -3307,8 +3312,15 @@ def _calibrate(
     nothing = f"an exposure of {e.band} has no values on the sky's target"
     if int(sure.sum()) < 8:
         raise ValueError(nothing)
+    weight = noise.new_zeros(target.shape)
+    weight = weight.index_put(_nearest(x, y, target.shape), 1 / noise, True)
+    each, grain, _ = _to(_noise(e, target), device, dtype)
+    light, blur = (_to(m[0], device, dtype) for m in (maps, kernel))
+    clear = _clear(light, blur, weight, grain / each)
     points, reach = known[0] > 0, int(min(3 * known[0] / pitch, max(target.shape)))
-    first = _coarse_shift(e, sky, maps, reach) if reach else (0.0, 0.0)
+    first = (0.0, 0.0)
+    if reach:
+        first = _coarse_shift(e, sky, maps * _to(clear, maps.device), reach)
     known = (known[0] / pitch, known[0] / pitch, *known[1:])
     free = torch.tensor([s != 0 for s in known], device=device)
     prior = torch.tensor([1 / s**2 if s else 0.0 for s in known], dtype=dtype)
@@ -3328,7 +3340,7 @@ def _calibrate(
         on = _inside(at_x, at_y, target.shape)
         mine, at_x, at_y = mine[on], at_x[on], at_y[on]
         read = _read_slopes(layers, modes, at_x, at_y, 2)
-        light, some = seen.light.clone(), seen.c[:, mine]
+        light, some = seen.light.clone(), seen.c[:, mine] * seen.clear[mine]
         for i, m in enumerate(read):
             light[i, mine] = (_to(m[:modes], device, dtype) * some).sum(0)
         more = _to(read[0][modes:], device, dtype)
@@ -3410,7 +3422,8 @@ def _calibrate(
                 f = patches.agree(normal, curve, right, own, stray, about, prior, some)
                 if f is None:
                     raise ValueError(
-                        f"the sky of {e.band} has nothing to calibrate against"
+                        f"the sky of {e.band} has nothing to calibrate against: no light "
+                        "in it stands out of the noise of an exposure without a gain_error"
                     )
                 if not bool(_moves(f.p - last[0], f.covariance.diagonal().sqrt())):
                     break
@@ -3490,6 +3503,7 @@ def _calibrate(
         usual = patches.motion**2 * torch.eye(2, dtype=dtype, device=device)
         alone = alone.where(~led[..., None], usual)
         t = f.p + F.pad(away, (0, 2))
+        seen = seen._replace(data=d, noise=noise, clear=torch.ones_like(d))
         seen = look(seen, t, torch.ones_like(led[:, 0]))
         seen = seen.judged(f.p[2], torch.ones_like(seen.weight))[0]
         values = seen.at(t)
@@ -3515,6 +3529,7 @@ def _calibrate(
     seen = look(seen, p + own, torch.ones(len(own), dtype=torch.bool, device=device))
     if not bool((seen.share > 0).any()):
         raise ValueError(nothing)
+    seen = seen.without(clear[_nearest(x + p[0], y + p[1], target.shape)])
     (f, seen), left = fit(p, own, seen, sure), None
     if reject is not None:
         left = beside(f, seen, reject)
@@ -3618,6 +3633,7 @@ class _Seen(NamedTuple):
     data: Tensor
     noise: Tensor
     photon: Tensor
+    clear: Tensor  # one where the light stands out of the noise, and zero elsewhere
     unsure: Tensor  # variance of the light that the sky states
     wrong: Tensor  # and the one that a wrong blur adds
     # (6, N) the light, its slopes along x and y, and the second ones along xx, xy and yy
@@ -3635,8 +3651,20 @@ class _Seen(NamedTuple):
         data = known[3]
         zero, light = torch.zeros_like(data), data.new_zeros(6, len(data))
         place = data.new_zeros(patches.count, 4)
-        rest = zero, zero, light, zero, zero, zero, place
+        rest = zero + 1, zero, zero, light, zero, zero, zero, place
         return cls._make([patches.index, *known, *rest])
+
+    def without(self, clear: Tensor) -> _Seen:
+        """The same with no other light than where it is ``clear`` ``(N,)``. The rest is taken
+        from the data as it is here, and says nothing about the numbers."""
+        clear = _to(clear, self.data.device, self.data.dtype)
+        rest = self.light[0] * (1 - clear)
+        return self._replace(
+            data=self.data - rest,
+            noise=self.noise + self.photon * rest.clamp(min=0),
+            light=self.light * clear,
+            clear=clear,
+        )
 
     def only(self, patches: Tensor) -> _Seen:
         """The values of some ``patches`` ``(count,)``."""
@@ -4351,6 +4379,32 @@ def _with_variances(
         peak = e.response.error * float(kernel[0].max())
         out.append(peak**2 * _misplaced(maps[:1], kernel[:1]))
     return torch.cat(out)
+
+
+def _clear(light: Tensor, kernel: Tensor, weight: Tensor, photon: Tensor) -> Tensor:
+    """The cells ``(H, W)`` where ``light`` stands out of the noise of one exposure, whose
+    values have these inverse variances: ``weight``, summed over the values in each cell.
+
+    There a point source through the blur ``(K, K)``, beside a level of its own, is above
+    all that noise shows in as many cells. Of fainter light nobody knows how much is noise
+    that the sky took from the exposures. Such noise would say of an exposure that it stands
+    where it should, and that its scale is that of its true noise over the stated one. One
+    ``photon`` gives this flux."""
+    level = torch.ones_like(kernel)
+    ways = torch.stack([kernel, level, kernel**2])[:, None]
+    blur = _Blur(ways, (int(light.shape[0]), int(light.shape[1])))
+    signal, total, _ = blur.back((weight * light)[None, None])
+    share, whole, norm = blur.back(weight[None, None])
+    whole = whole.clamp(min=_ROUNDING * float(whole.max()))
+    signal, norm = (signal - share * total / whole).abs(), norm - share**2 / whole
+    least = math.sqrt(2 * math.log(light.numel()))
+    clear = signal > least * norm.clamp(min=_ROUNDING * float(norm.max())).sqrt()
+    if float(photon) > 0:
+        # few photons come together by chance more often than normal noise is as high
+        error = 1 / norm[clear].sqrt()
+        ratio = signal[clear] * error
+        clear[clear.clone()] = _Counts.of(kernel)(ratio, error / photon) > least
+    return clear
 
 
 def _coarse_shift(
