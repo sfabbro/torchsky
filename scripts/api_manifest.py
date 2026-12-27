@@ -37,7 +37,6 @@ NAMESPACES = (
     "torchsky.cosmology",
     "torchsky.transforms",
     "torchsky.quality",
-    "torchsky.instrument",
     "torchsky.viz",
     "torchsky.map",
     "torchsky.scene",
@@ -70,7 +69,6 @@ NAMESPACES = (
     "torchsky.map.field.gaussian",
     "torchsky.map.field.chromatic",
     "torchsky.map.field.shared_nuisance_likelihood",
-    "torchsky.map.exposure_fit",
 )
 
 
