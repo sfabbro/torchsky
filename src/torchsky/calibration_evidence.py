@@ -10,7 +10,7 @@ import torch
 from torch import Tensor
 
 from ._hash import file_sha256 as _file_sha256
-from .instrument import nircam_imaging_band
+from ._instruments import passbands
 from torchfits import read
 
 _ROLES = {"psf", "background"}
@@ -70,6 +70,7 @@ def load_operator_calibration_split(
             raise ValueError(f"{name} SHA-256 does not match the manifest")
         return path
 
+    known = {name.upper(): numbers for name, numbers in passbands().items()}
     result = {
         "detector_x": torch.tensor(
             [row["detector_x"] for row in rows], dtype=torch.float64
@@ -78,10 +79,7 @@ def load_operator_calibration_split(
             [row["detector_y"] for row in rows], dtype=torch.float64
         ),
         "wavelength": torch.tensor(
-            [
-                nircam_imaging_band(row["band"]).pivot_wavelength_angstrom
-                for row in rows
-            ],
+            [1e4 * known[str(row["band"]).strip().upper()][0] for row in rows],
             dtype=torch.float64,
         ),
         "time_mjd": torch.tensor(

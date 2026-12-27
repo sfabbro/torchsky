@@ -74,10 +74,10 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from .._instruments import passbands
 from ..device import _as_tensor, _to
 from ..map.observation import Target
 from . import _sums
-from ._instruments import bands, entries
 from .record import (
     _CHUNK,
     Around,
@@ -92,11 +92,8 @@ from .record import (
 __all__ = ["FILTERS", "Learned", "Rule", "Squares", "Sure"]
 
 #: Pivot wavelength and width (the integral of the transmission over its maximum), in micron,
-#: of the filters of JWST NIRCam, Hubble (``ACS``, ``UVIS`` and ``IR``), CFHT ``MegaCam``,
-#: ``WISE`` and ``Euclid``.
-FILTERS: Mapping[str, tuple[float, float]] = MappingProxyType(
-    {k: v for entry in entries().values() for k, v in bands(entry).items()}
-)
+#: of the bands of all cameras in torchsky's table of instruments.
+FILTERS: Mapping[str, tuple[float, float]] = MappingProxyType(passbands())
 
 ABOUT = 6  # numbers that describe a band
 INPUTS, OUTPUTS = 10, 8  # maps that the layers of a level read and write, per band
