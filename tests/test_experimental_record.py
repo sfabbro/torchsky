@@ -768,18 +768,23 @@ def test_of_twins_and_noise_the_light_needs_one_and_none():
         assert float(light[-1] / error[-1]) < 5.5
 
 
-def test_sources_the_data_cannot_tell_have_no_error_bar():
+def test_sources_the_data_cannot_tell_have_no_error_bar(monkeypatch):
+    """LAPACK can give up on a matrix with many empty rows, so it is given none."""
     x, y, f = sources(5, low=2.0, dex=0.5)
     record = gather(observe(blurred(ROUND, x, y, f), ROUND), GRID)
-    x = torch.cat(
-        [x, x[:1], torch.tensor([-500.0])]
-    ).double()  # a twin, and one off the grid
-    y = torch.cat([y, y[:1], torch.tensor([10.0])]).double()
+    for sums in (record.data, record.weight):
+        sums[..., 260:, :] = 0
+    # a twin, one where nothing was seen, and one off the grid
+    x = torch.cat([x, x[:1], torch.tensor([160.0, -500.0])]).double()
+    y = torch.cat([y, y[:1], torch.tensor([300.0, 10.0])]).double()
+    eigh, asked = torch.linalg.eigh, []
+    monkeypatch.setattr(torch.linalg, "eigh", lambda m: asked.append(m) or eigh(m))
     found = record.measure(BAND, *GRID.wcs.pixel_to_world(x, y))
     lost = torch.isinf(found.error)
-    assert lost.tolist() == [True, False, False, False, False, True, True]
+    assert lost.tolist() == [True, False, False, False, False, True, True, True]
     pair = float(found.flux[0] + found.flux[5])
     assert pair == pytest.approx(float(f[0]) * PITCH**2, rel=0.05)
+    assert asked and all(bool((m.diagonal() > 0).all()) for m in asked)
 
 
 def test_detect_reads_between_the_cells():

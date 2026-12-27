@@ -2035,6 +2035,14 @@ def _inverse(matrix: Tensor, rounding: float) -> tuple[Tensor, Tensor]:
 
     Directions with less than ``rounding`` times the largest eigenvalue are left out, and
     the unknowns that have a part in them are marked."""
+    seen = torch.nonzero(matrix.diagonal() > 0)
+    if len(seen) < len(matrix):  # LAPACK can give up on a matrix with many empty rows
+        inverse, lost = torch.zeros_like(matrix), matrix.diagonal() <= 0
+        if len(seen):
+            inverse[seen, seen.T], lost[seen.T] = _inverse(
+                matrix[seen, seen.T], rounding
+            )
+        return inverse, lost
     factor, failed = torch.linalg.cholesky_ex(matrix)
     if not int(failed):
         inverse = torch.cholesky_inverse(factor)

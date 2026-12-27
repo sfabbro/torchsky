@@ -101,6 +101,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of this sky passed for a change beside every source above about 1,000 times the noise.
 - `Record.detect` (experimental) counted a source twice when it lay in the middle between
   two cells of equal value.
+- `Record.detect` and `Record.measure` (experimental) could end in an error of LAPACK where
+  many sources lie outside the data. Such sources are left out of the solve now.
 - `whiten` (experimental) allows for the noise that a sky follows in its own exposures. The
   variances it stated were 8 to 28% too small for two or three of them. A side of 65, 129 or
   another multiple of 64 pixels and one more no longer ends in an error.
