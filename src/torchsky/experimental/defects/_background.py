@@ -10,6 +10,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from ...device import _to
+
 #: First and last-plus-one column of every amplifier, from left to right without a gap.
 Amplifiers = tuple[tuple[int, int], ...]
 
@@ -26,6 +28,14 @@ _ENOUGH = 0.2
 # value was not read, or was filled in. Chance makes no such block even if the noise is only
 # 0.3 of the step between two values, where it would make many of half this side.
 _BLANK = 16
+# Full wells hold about the same light, so their values pile up: at least so many lie within one
+# of these shares of that light, three times as many as within three such shares below and
+# above it, and ten times as many as higher up. The light of stars, galaxies and trails does
+# none of this. No well is full with fewer electrons than this.
+_PILED, _WITHIN, _ALONE, _ON_TOP = 20, (0.01, 0.03, 0.1), 3, 10
+_LEAST = 5000.0
+# Values that tell the level of the sky for it.
+_SOME = 4096
 
 
 @dataclass(frozen=True, eq=False)
@@ -91,22 +101,77 @@ def check_image(image: Tensor, mask: Tensor | None) -> None:
 
 
 def usable_pixels(
-    data: Tensor, mask: Tensor | None, full: float
+    data: Tensor,
+    mask: Tensor | None,
+    amplifiers: Amplifiers,
+    gain: float,
+    full: float,
 ) -> tuple[Tensor, Tensor]:
     """The values of an image that can be used, and those of them that are full wells.
 
     Args:
         data: ``(H, W)`` values.
         mask: ``(H, W)`` Boolean, ``True`` for the values to use.
-        full: value from which a well counts as full.
+        amplifiers: columns of each amplifier.
+        gain: electrons per unit of the data.
+        full: value from which a well counts as full, if none is seen to be full below it.
 
     Returns:
         Two ``(H, W)`` Boolean maps.
     """
-    good, wells = torch.isfinite(data), data >= full
+    good = data.abs() < math.inf  # also not for a value that is no number
     if mask is not None:
         good = good & mask
-    return good & (wells | ~blank_pixels(data)), good & wells
+    varied = good & ~blank_pixels(data)
+    known = data.masked_fill(~varied, -math.inf)
+    limits = torch.full((data.shape[1],), full, dtype=torch.float64)
+    for first, last in amplifiers:
+        limits[first:last] = full_from(known[:, first:last], gain, full)
+    wells = good & (data >= _to(limits, data.device, data.dtype))
+    return varied | wells, wells
+
+
+def full_from(data: Tensor, gain: float, limit: float) -> float:
+    """The value from which the wells of an amplifier count as full.
+
+    The limit of a header is often too high, and an amplifier may have one of its own. Then
+    the charge that ran from a star would pass for light. But wells that are full pile up at
+    one value, and next to nothing lies above it.
+
+    Args:
+        data: ``(H, W)`` values, minus infinity where there is none.
+        gain: electrons per unit of the data.
+        limit: the value that is known, or infinity.
+
+    Returns:
+        The value at which they pile up, or ``limit`` if that is lower or if they do not.
+    """
+    step = max(int(math.sqrt(data.numel() / _SOME)), 1)
+    some = data[::step, ::step]
+    middle = some.masked_fill(some == -math.inf, math.nan).nanmedian()
+    sky, top = torch.stack((middle, data.amax())).tolist()
+    top = min(top, limit) - sky
+    if not top * gain > _LEAST:
+        return limit
+    light = (data[data > sky + top / 3] - sky).sort().values
+    first = torch.arange(len(light), device=light.device)
+    piles = []
+    for share in _WITHIN:
+        last = torch.searchsorted(light, light * (1 + share), right=True)
+        count = torch.where(light > max(top / 2, _LEAST / gain), last - first, 0)
+        most, best = count.max(0)
+        # An index that is a tensor itself would make a GPU wait.
+        low, end = light.take(best), last.take(best)
+        ends = torch.stack((low * (1 - 3 * share), low * (1 + share) * (1 + 3 * share)))
+        below, above = torch.searchsorted(light, ends)
+        near = above - below - most
+        piles.append(torch.stack((low, most, near, len(light) - end)))
+    for share, (low, count, near, above) in zip(
+        _WITHIN, torch.stack(piles).tolist(), strict=True
+    ):
+        if count >= _PILED and count > _ALONE * near and count > _ON_TOP * above:
+            return min(sky + low * (1 - share / 2), limit)
+    return limit
 
 
 def blank_pixels(data: Tensor) -> Tensor:

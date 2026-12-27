@@ -11,6 +11,7 @@ trail is one ridge as wide as a star, as bright at one end as at the other, and 
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import replace
 
 import torch
@@ -18,13 +19,18 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from ..._robust import MAD_TO_SIGMA
-from ._detector import SAMPLED, bounded, narrower_than_stars
-from ._fit import NARROW, Line, Start, fit_bright, fit_lines
+from ._background import Amplifiers
+from ._detector import FWHM, SAMPLED, best_run, bounded, narrower_than_stars
+from ._fit import NARROW, Line, Point, Start, fit_bright, fit_lines, lit_line, strip
 from ._trails import (
     SHORTEST,
     VOTE,
+    beside_wells,
+    follows_step,
     hugs_border,
+    prominence,
     same_line,
+    solid,
     through_star,
     with_light,
 )
@@ -49,10 +55,91 @@ _FITTED = 6
 # In the blue the flat field of a thinned detector has stripes along the rows. Those of
 # MegaCam reach half of the noise of the sky, and are wider than NARROW.
 _STRIPE = 0.5
+# A trail that begins or ends on the detector is looked for in pieces of so many pixels. The
+# ratio of signal to noise of a piece that counts fully, the most that one of them adds or
+# takes, and what all of them must have.
+_PIECE, _RATIO, _VOTES, _SCORE = 64, 2.0, 2.0, 8.0
+# So many of the best lines are looked at across, on about so many of their rows, and
+# followed in so many groups of them.
+_SEEN, _READ, _GROUPS = 60, 600, 8
+
+
+def find_cut_trails(
+    residual: Tensor,
+    bent: Tensor,
+    weight: Tensor,
+    amplifiers: Amplifiers,
+    *,
+    columns: bool,
+    stars: float | None = None,
+    wells: Tensor | None = None,
+) -> list[Line]:
+    """Trails along the rows, or along the columns, that begin or end on the detector.
+
+    A geostationary satellite moves by 15 arcseconds per second against the stars, so on a
+    short exposure both ends are there. Bad columns and rows have sharp sides, and what comes
+    from a star fades. A trail has the sides of a star, even light, and it stops at once.
+
+    Args:
+        residual: ``(H, W)`` data minus sky, in units of the noise, before the offsets of
+            the rows are taken off.
+        bent: the same, :func:`bounded` by ``VOTE``.
+        weight: ``(H, W)`` one for a value to use, zero otherwise, before the bad columns are
+            taken out.
+        amplifiers: columns of each amplifier.
+        columns: whether to look along the columns; the rows are searched otherwise.
+        stars: width of the stars in pixels, if it is known.
+        wells: ``(H, W)`` Boolean, ``True`` for full wells.
+
+    Returns:
+        The trails with their light, the brightest first.
+    """
+    shape = (residual.shape[0], residual.shape[1])
+    length = shape[0] if columns else shape[1]
+    parts = length // _PIECE
+    if parts * _PIECE < SHORTEST + _PIECE:
+        return []
+    width = _WIDER * (stars or _STARS)
+    box = max(round(width), 3) | 1
+    size = length // parts
+    starts = []
+    for (before, first), (after, last) in _runs(
+        residual, bent, weight, box, parts, columns, stars or SAMPLED
+    ):
+        # The fit finds the ends. It looks a little beyond.
+        a, b = max(first - size, 0.0), min(last + size, float(length)) - 1
+        slope = (after - before) / (last - first)
+        before, after = before + slope * (a - first), before + slope * (b - first)
+        if columns:
+            starts.append(Start(0, (before, a), (after, b), width))
+        else:
+            starts.append(Start(0, (a, before), (b, after), width))
+    lines = fit_lines(
+        residual[None],
+        weight[None],
+        starts,
+        reach=SCALES[0].reach,
+        segment=min(32, length // 12),
+        steps=(0.5, 0.25),
+    )
+    found: list[Line] = []
+    across = shape[1] if columns else shape[0]
+    for line in lines:
+        if line is None:
+            continue
+        line = fit_bright(residual, weight, line) or line
+        core = _at_its_ends(line, across)
+        if core is None or any(same_line(core, other) for other in found):
+            continue
+        if _is_cut(residual, weight, core, amplifiers, stars, wells):
+            whole = _at_its_ends(line, across, partly=True) or core
+            found.append(with_light(residual, weight, replace(whole, kind="trail")))
+    return found
 
 
 def find_row_trails(
     residual: Tensor,
+    bent: Tensor,
     weight: Tensor,
     *,
     stars: float | None = None,
@@ -63,6 +150,7 @@ def find_row_trails(
     Args:
         residual: ``(H, W)`` data minus sky, in units of the noise, before the offsets of
             the rows are taken off.
+        bent: the same, :func:`bounded` by ``VOTE``.
         weight: ``(H, W)`` one for a value to use, zero otherwise.
         stars: width of the stars in pixels, if it is known.
         wells: ``(H, W)`` Boolean, ``True`` for full wells.
@@ -70,12 +158,13 @@ def find_row_trails(
     Returns:
         The trails with their light, the brightest first.
     """
-    lines = _search(residual, weight, stars, wells, columns=False)
+    lines = _search(residual, bent, weight, stars, wells, columns=False)
     return [with_light(residual, weight, line) for line in lines]
 
 
 def find_column_trails(
     residual: Tensor,
+    bent: Tensor,
     weight: Tensor,
     *,
     stars: float | None = None,
@@ -86,6 +175,7 @@ def find_column_trails(
 
     Args:
         residual: ``(H, W)`` data minus sky, in units of the noise.
+        bent: the same, :func:`bounded` by ``VOTE``.
         weight: ``(H, W)`` one for a value to use, zero otherwise, before the bad columns are
             taken out.
         stars: width of the stars in pixels, if it is known.
@@ -94,12 +184,13 @@ def find_column_trails(
     Returns:
         The trails with their light, the brightest first.
     """
-    lines = _search(residual, weight, stars, wells, columns=True)
+    lines = _search(residual, bent, weight, stars, wells, columns=True)
     return [with_light(residual, weight, line) for line in lines]
 
 
 def _search(
     residual: Tensor,
+    bent: Tensor,
     weight: Tensor,
     stars: float | None,
     wells: Tensor | None,
@@ -111,7 +202,7 @@ def _search(
     box = max(round(width), 3) | 1
     shape = (residual.shape[0], residual.shape[1])
     length = shape[0] if columns else shape[1]
-    level, most = _levels(residual, weight, box, columns), _CLIMB
+    level, most = _levels(bent, weight, box, columns), _CLIMB
     if columns:
         # What a column does all along does not count.
         level = level - level.nanmedian(1, keepdim=True).values
@@ -147,17 +238,19 @@ def _search(
     return found
 
 
-def _levels(residual: Tensor, weight: Tensor, box: int, columns: bool) -> Tensor:
+def _levels(
+    bent: Tensor, weight: Tensor, box: int, columns: bool, parts: int = _PARTS
+) -> Tensor:
     """``(H, P)`` mean of the rows in each part over ``box`` rows, against the rows around
     them; or the same of the columns, ``(W, P)``. NaN where too few pixels are left."""
-    size = residual.shape[0 if columns else 1] // _PARTS
+    size = bent.shape[0 if columns else 1] // parts
 
     def summed(x: Tensor) -> Tensor:
         if columns:
-            return x[: size * _PARTS].reshape(_PARTS, size, -1).sum(1).T
-        return x[:, : size * _PARTS].reshape(-1, _PARTS, size).sum(2)
+            return x[: size * parts].reshape(parts, size, -1).sum(1).T
+        return x[:, : size * parts].reshape(-1, parts, size).sum(2)
 
-    total, number = summed(bounded(residual, VOTE) * weight), summed(weight)
+    total, number = summed(bent * weight), summed(weight)
     known = number > 0.3 * size
 
     def boxed(x: Tensor) -> Tensor:
@@ -205,6 +298,285 @@ def _ridges(level: Tensor, box: int, most: int) -> list[tuple[int, int, float, f
     return found
 
 
+def _runs(
+    residual: Tensor,
+    bent: Tensor,
+    weight: Tensor,
+    box: int,
+    parts: int,
+    columns: bool,
+    stars: float,
+) -> list[tuple[Point, Point]]:
+    """Lines that have light on several parts in a row and look like a trail across it, the
+    best first: both ends, each with its row, or column, and its place along the detector."""
+    level = _levels(bent, weight, box, columns, parts)
+    many, part = level.shape[0], torch.arange(parts)
+    noise = MAD_TO_SIGMA * level.abs().nanmedian(0).values
+    score = level / noise.clamp_min(1e-3)
+    vote = (score * _RATIO - _RATIO**2 / 2).clamp(-_VOTES, _VOTES)
+    vote = torch.nan_to_num(vote).T
+    climbs = torch.arange(-_CLIMB, _CLIMB + 1, 2 * _STEP)
+    above = (climbs[:, None] * ((part + 0.5) / parts - 0.5)).round().long()
+    room = int(above.max())
+    wide = F.pad(vote, (room, room), value=-_VOTES)
+    votes = wide.unfold(1, many, 1)[
+        part.to(vote.device), (above + room).to(vote.device)
+    ]
+    total, first, last = torch.stack(best_run(votes)).cpu()
+    total = torch.where((last - first) * _PIECE > SHORTEST - 2 * _PIECE, total, 0.0)
+    best, climb = total.max(0)
+    line = torch.nonzero(best > _SCORE)[:, 0]
+    climb = climb[line]
+    first, last = first[climb, line], last[climb, line]
+    # The brightest come first, by the median of their parts.
+    place = (line[:, None] + above[climb]).clamp(0, many - 1)
+    lit = (part >= first[:, None]) & (part < last[:, None])
+    light = torch.where(lit, score.cpu()[place, part], torch.nan).nanmedian(1).values
+    order = (light * (last - first).sqrt()).argsort(descending=True)
+    # A line has light at other climbs too, so what counts is where its middle is.
+    slope = climbs[climb] / parts
+    middle = (first + last) / 2 - parts / 2
+    image, used = (residual, weight) if columns else (residual.T, weight.T)
+    size = len(image) // parts
+    table = [q[order].tolist() for q in (line, slope, middle, first, last)]
+    seen: list[tuple[float, float]] = []
+    runs = []
+    for row, tilt, along, begin, end in zip(*table, strict=True):
+        here = row + tilt * along
+        if any(abs(r + s * along - here) <= 3 * box for r, s in seen):
+            continue
+        seen.append((row, tilt))
+        half = tilt * (end - begin) / 2
+        runs.append((here - half, here + half, int(begin) * size, int(end) * size))
+        if len(runs) == _SEEN:
+            break
+    return _followed(image, used, runs, box, stars)[:_FITTED]
+
+
+def _followed(
+    image: Tensor,
+    used: Tensor,
+    runs: Sequence[tuple[float, float, int, int]],
+    box: int,
+    stars: float,
+) -> list[tuple[Point, Point]]:
+    """Both ends of the runs that look like a trail, now followed on the pixels.
+
+    Most rows must have the light, so it is no row of stars. It must be narrow, and fall no
+    faster from one column to the next than the light of a star of three quarters of the
+    width: the sides of bad columns are sharp.
+
+    Args:
+        image: ``(H, W)`` data minus sky, in units of the noise. The runs go along its columns.
+        used: ``(H, W)`` one for a value to use, zero otherwise.
+        runs: for each the column at its first row and at its last one, and these rows.
+        box: width of the light in pixels.
+        stars: width of the stars in pixels.
+    """
+    if not runs:
+        return []
+    before, after, first, last = torch.tensor(runs).T[..., None]
+    middle, climb, size = (before + after) / 2, after - before, last - first
+    reach, wide = 3 * box, 6 * box + _CLIMB // 2
+    # The same number of rows of each, fewer of a shorter one.
+    count = size.clamp_max(_READ)
+    step = torch.arange(int(count.max()))
+    along = (step * size / count).floor() / size - 0.5
+    row = (first + (step * size / count).floor()).long()
+    centre = (middle + climb * along).round().long()
+
+    def read(some: Sequence[int], half: int) -> Tensor:
+        """``(N, R, 2 half + 1)`` values of some runs by the distance from their centre, NaN
+        where there is none to use."""
+        place = centre[some][..., None] + torch.arange(-half, half + 1)
+        inside = (
+            (place >= 0) & (place < image.shape[1]) & (step < count[some])[..., None]
+        )
+        place = place.clamp(0, image.shape[1] - 1).to(image.device)
+        rows = row[some][..., None].clamp_max(len(image) - 1).to(image.device)
+        known = inside.to(image.device) & (used[rows, place] > 0)
+        return torch.where(known, image[rows, place], torch.nan)
+
+    # A GPU waits twice here, for all runs together.
+    values = read(range(len(runs)), reach)
+    levels = values.nanmedian(1).values.cpu()
+    missing = values.isnan().sum(1).cpu() - (len(step) - count)
+    # Two sigma of the difference between two medians.
+    noise = 3.5 / count.sqrt()
+    profiles = _profiles(levels, missing < count / 2, box)
+    near = [n for n, p in enumerate(profiles) if _narrow(p, float(noise[n]), box)]
+    if not near:
+        return []
+    sigma = 0.75 * stars / FWHM
+    x = torch.linspace(0, 2 * sigma, 41)
+    star = torch.exp(-0.5 * (torch.stack((x, x + 1)) / sigma) ** 2)
+    steepest = float((star[0] - star[1]).max())
+    offset, found = torch.arange(-reach, reach + 1), []
+    for n, table in zip(near, read(near, wide).cpu(), strict=True):
+        rows = int(count[n])
+        table, way, middles = table[:rows], along[n, :rows], centre[n, :rows]
+
+        def profile(line: tuple[float, float], parts: int = 1) -> Tensor:
+            """The profiles across a line on parts of the rows."""
+            place = (line[0] + line[1] * way).round().long() - middles  # noqa: B023
+            place = place[:, None] + offset + wide
+            values = table.gather(1, place.clamp(0, 2 * wide))  # noqa: B023
+            values[(place < 0) | (place > 2 * wide)] = torch.nan
+            some = values.tensor_split(parts)
+            level = torch.stack([v.nanmedian(0).values for v in some])
+            known = torch.stack([2 * v.isnan().sum(0) < len(v) for v in some])
+            return _profiles(level, known, box)
+
+        line = float(middle[n]), float(climb[n])
+        # The sums know the way to a few pixels. Straight through the middle of the light on
+        # parts of the rows: the median of all slopes, which a star on some of them does not
+        # move.
+        group = F.avg_pool1d(profile(line, _GROUPS)[:, None], 3, 1, 1)[
+            :, 0, 2 * box : -2 * box
+        ]
+        light = (group - group.amax(1, keepdim=True) / 2).clamp_min(0)
+        at = light @ torch.arange(-box, box + 1.0) / light.sum(1).clamp_min(1e-6)
+        part = (torch.arange(_GROUPS) + 0.5) / _GROUPS - 0.5
+        one, other = torch.triu_indices(_GROUPS, _GROUPS, 1)
+        turn = float(((at[other] - at[one]) / (part[other] - part[one])).median())
+        line = line[0] + float((at - turn * part).median()), line[1] + turn
+        (across,), (straight,) = profile(line), profile((line[0], 0.0))
+        if not _narrow(across, float(noise[n]), box):
+            continue
+        # What the detector does is sharp right along its columns, and less so along a line
+        # that noise has turned a little.
+        both = torch.stack((across, straight))[:, 2 * box : -2 * box]
+        if (
+            float(both.diff(dim=1).abs().max())
+            > steepest * float(both.max()) + noise[n]
+        ):
+            continue
+        ends = line[0] - line[1] / 2, line[0] + line[1] / 2
+        found.append(((ends[0], float(first[n])), (ends[1], float(last[n]))))
+    return found
+
+
+def _narrow(profile: Tensor, noise: float, box: int) -> bool:
+    """Whether there is light near the line, and less than half of it a little further."""
+    top = float(profile[2 * box : -2 * box].max())
+    sides = profile[box : box + 3].mean(), profile[-box - 3 : -box].mean()
+    return top > max(_STRIPE / 2, 3 * noise) and max(map(float, sides)) < top / 2
+
+
+def _profiles(levels: Tensor, known: Tensor, box: int) -> Tensor:
+    """Medians ``(N, C)`` of the columns over the level on both sides. What is not known, such
+    as a dead column, lies between what is beside it."""
+    found = torch.zeros_like(levels)
+    x = torch.arange(levels.shape[1])
+    for level, there, out in zip(levels, known, found, strict=True):
+        places = torch.nonzero(there)[:, 0]
+        if len(places) < len(level) / 2:
+            continue
+        if len(places) < len(level):
+            right = torch.searchsorted(places, x).clamp(1, len(places) - 1)
+            left, right = places[right - 1], places[right]
+            share = ((x - left) / (right - left)).clamp(0, 1)
+            level = torch.lerp(level[left], level[right], share)
+        out[:] = level - torch.cat((level[:box], level[-box:])).median()
+    return found
+
+
+def _at_its_ends(line: Line, across: int, partly: bool = False) -> Line | None:
+    """The line without the faint light and the stars beyond its ends, which a fit counts too:
+    the run of segments with its light. One that has less than half of it counts twice.
+    With ``partly`` the segment beside each end is kept if the light reaches into it."""
+    light, error, path, peak = line.brightness, line.error, line.path, line.peak
+    first, last = 0, len(light)
+    for _ in range(2):
+        ratio = (4 * light / peak - 2).clamp(-2, 1)
+        first, last = (int(v) for v in best_run(ratio[None, :, None])[1:])
+        peak = float(light[first:last].median())
+    if partly:
+        some = light > torch.clamp(4 * error, min=0.1 * peak)
+        first -= int(first > 0 and bool(some[first - 1]))
+        last += int(last < len(light) and bool(some[last]))
+    places = line.places[first:last] / path.segment
+    lit = round(float(places[0]) - 0.5), round(float(places[-1]) + 0.5)
+    light, error, places = (q[first:last] for q in (light, error, line.places))
+    return lit_line(path, line.fwhm, light, error, places, lit, across)
+
+
+def _is_cut(
+    residual: Tensor,
+    weight: Tensor,
+    line: Line,
+    amplifiers: Amplifiers,
+    stars: float | None,
+    wells: Tensor | None,
+) -> bool:
+    """Even light as wide as a star that stops at once, and nothing that a detector or a star
+    does along its rows and columns."""
+    shape = (residual.shape[0], residual.shape[1])
+    if not line.stops or line.length < SHORTEST or line.snr < 25:
+        return False
+    if line.support < 0.9 or line.contrast > 3 or line.peak < _STRIPE:
+        return False
+    if line.fwhm > 15 or line.fwhm < 0.72 * (stars or SAMPLED):
+        return False
+    if hugs_border(line, shape) or follows_step(line, amplifiers):
+        return False
+    if wells is not None and (through_star(wells, line) or beside_wells(wells, line)):
+        return False
+    if not _stops_at_once(residual, weight, line, amplifiers):
+        return False
+    if solid(residual, weight, line) < (0.5 if line.fwhm > NARROW else 0.35):
+        return False
+    return prominence(residual, weight, line) > 8
+
+
+def _stops_at_once(
+    residual: Tensor, weight: Tensor, line: Line, amplifiers: Amplifiers
+) -> bool:
+    """Whether the light is even up to each end that lies on the detector, and gone after
+    it, but not because another amplifier begins there."""
+    path, size = line.path, line.path.segment
+    reach = math.ceil(line.fwhm / 2)
+    values, used = strip(residual, weight, path, 4 * reach)
+    place = torch.arange(-4 * reach, 4 * reach + 1, device=values.device).abs()
+    core, side = place <= reach, place > 2 * reach
+
+    def light(first: int, last: int) -> float:
+        """The median over the rows of the mean across the line, against its sides."""
+        first, last = max(first, 0), min(last, path.size)
+        part, there = values[first:last], used[first:last] > 0
+        seen = there[:, core].sum(1) > reach
+        if int(seen.sum()) < max((last - first) // 4, 4):
+            return math.nan
+        inside = torch.where(there[:, core], part[:, core], torch.nan)[seen]
+        beside = torch.where(there[:, side], part[:, side], torch.nan)[seen]
+        return float(inside.nanmean(1).median() - beside.nanmedian())
+
+    first, last = path.first, path.last + 1
+    level = light(first, last)
+    for border in () if path.steep else (a for a, _ in amplifiers[1:]):
+        if min(abs(first - border), abs(last - border)) <= size:
+            near = size // 2
+            left, right = light(border - near, border), light(border, border + near)
+            if min(left, right) < 0.3 * level and max(left, right) > 0.6 * level:
+                return False
+    low, high = path.crossing(residual.shape[1 if path.steep else 0])
+    gap = max(1.6 * size, 0.06 * (high - low))
+    ends = []
+    if first - low > gap:
+        ends.append(
+            (
+                light(first + size, first + 5 * size),
+                light(first - 5 * size, first - size),
+            )
+        )
+    if high + 1 - last > gap:
+        ends.append(
+            (light(last - 5 * size, last - size), light(last + size, last + 5 * size))
+        )
+    # Nobody knows how it ends if the pixels there cannot be used: the light is NaN then.
+    return all(inside > 0.6 * level and beyond < 0.2 * level for inside, beyond in ends)
+
+
 def _is_row(residual: Tensor, weight: Tensor, line: Line, stars: float) -> bool:
     """The rows themselves are sharper than the stars: one or two that the detector made
     bright, as where two of its blocks meet. Light that climbs would be wider on them. Where
@@ -214,7 +586,8 @@ def _is_row(residual: Tensor, weight: Tensor, line: Line, stars: float) -> bool:
         return False
     middle = round((first + last) / 2)
     near = slice(max(middle - _AWAY, 0), middle + _AWAY + 1)
-    level = _levels(residual[near], weight[near], 1, False).nanmedian(1).values
+    bent = bounded(residual[near], VOTE)
+    level = _levels(bent, weight[near], 1, False).nanmedian(1).values
     score = torch.nan_to_num(level / (MAD_TO_SIGMA * level.abs().nanmedian()))
     score = F.pad(score, (3, 3))
     top = middle - near.start + 1  # two rows before the middle one

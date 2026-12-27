@@ -31,18 +31,28 @@ What can be told by arithmetic is told by arithmetic, and learning is kept for t
 
 1. **Sky and noise.** The level of the sky and its noise are measured on cells of 128
    pixels for every amplifier, from the data alone. All that follows is in units of that
-   noise, so the unit of the image does not matter. Full wells are left out of the sky. No
-   sky is without noise, so a block of 16 by 16 pixels or more that holds one value was not
-   read, or was filled in, and is bad. So is an amplifier that shows no sky at all.
+   noise, so the unit of the image does not matter. Full wells are left out of the sky. The
+   limit that a header gives for them is often too high, so the image is asked as well:
+   where the wells of an amplifier are full, its values pile up, with next to nothing above
+   them. No sky is without noise, so a block of 16 by 16 pixels or more that holds one value
+   was not read, or was filled in, and is bad. So is an amplifier that shows no sky at all.
 2. **Wells, columns, rows, dead pixels.** Rules find them. A column is bad if it stands off
    its neighbours over some 450 rows, or over 200 if it is sharper than the stars, as no
    light can be. One that does so by a small part of the noise is not thrown away: its
    offset is measured, and becomes part of `mean()`.
-3. **Cosmic rays.** A small network, taught by the cosmic rays of real dark frames, gives
-   each pixel its log odds. Each hit must also be sharper than the stars of the same
-   image. This is what keeps the cores of stars safe on a camera that the network never
-   saw. The width of the stars is the narrowest one on which the peaks of the image agree,
-   so it stays right where galaxies or hits outnumber them.
+3. **Cosmic rays.** A small network gives each pixel its log odds. Real hits
+   [taught it](#what-the-network-learned-from), on thin detectors and on thick ones, where
+   their charge spreads. Two things differ from camera to camera, and are read from the
+   image. Some detectors have pixels that are noisier than others, and then five times the
+   noise is nothing rare. A hit that stays on one pixel is as likely to leave fifteen times
+   the noise as five, while noise gets rare within a few steps. So the values of all lone
+   bright pixels show how far up the noise of the image goes, and within its reach a lone
+   pixel counts for less. How many pixels are hit depends on the exposure time, the altitude
+   and the detector. The share is found that agrees with the answers on the whole image, and
+   the odds are set to it. Each hit must also be sharper than the stars of the same image.
+   This is what keeps the cores of stars safe on a camera that the network never saw. The
+   width of the stars is the narrowest one on which the peaks of the image agree, so it
+   stays right where galaxies or hits outnumber them.
 4. **Trails.** Every value is cut to a few times the noise, so that no star outvotes a
    faint line. A fast Radon transform sums these votes along all lines. The best lines are
    fitted on the pixels: their centre, with the shake that the air gives them, their width
@@ -50,15 +60,22 @@ What can be told by arithmetic is told by arithmetic, and learning is kept for t
    that it cuts from the detector, evenly. A shorter one must be a bright streak of more
    than 300 pixels that is even, or that stops at once. The spikes of stars, rows of stars,
    galaxies, the edges of amplifiers and wide bands are told apart by that, and are kept
-   with their name in `found.lines`, without a flag. Three kinds of trails are looked for
-   first, because another rule would take their light. One that fills the wells looks like
-   many bleeds. A geostationary satellite stands still while the sky turns, so its trail
-   follows the rows of a camera with north up, and looks like an offset of these rows. The
-   trail of a satellite on a polar orbit may follow the columns, and looks like bad ones.
+   with their name in `found.lines`, without a flag. When nothing more is found, the pixels
+   of all stars and galaxies are left out, and the rest votes once more: their light is what
+   hides a trail far below the noise.
+
+   Three kinds of trails are looked for first, because another rule would take their light.
+   One that fills the wells looks like many bleeds. A geostationary satellite stands still
+   while the sky turns, so its trail follows the rows of a camera with north up, and looks
+   like an offset of these rows. The trail of a satellite on a polar orbit may follow the
+   columns, and looks like bad ones. On a short exposure such a trail begins or ends on the
+   detector. It has soft sides like a star, and even light that stops at once, which bad
+   columns, bleeds and the spikes of stars do not have together.
 5. **The camera.** On a mosaic, [`link_trails`](../reference/experimental-defects.md#torchsky.experimental.defects.link_trails)
    puts all pieces of a trail on one line on the sky. Where that line crosses another
    detector, the width and brightness of the trail are known, so a piece that is too
-   faint for a search is still found.
+   faint for a search is still found. Where it does not show at first, the pixels of stars
+   and galaxies are left out here as well.
 
 The limits of the search rise with the level that random chords reach on the same image,
 so a structured sky does not fill with false trails.
@@ -321,6 +338,11 @@ On Linux, start these processes with `MALLOC_MMAP_MAX_=0` and
 `MALLOC_TRIM_THRESHOLD_=8589934592` in their environment. They then keep the memory of one
 image for the next one instead of giving it back, which saves about 15% of the time.
 
+If PyTorch comes from conda-forge, run the process that compiles with `LD_PRELOAD` set to
+`$CONDA_PREFIX/lib/libsleef.so`. Without it the compiler finds no vector instructions, and the
+file does the same in 2.0 s for such a detector instead of 0.8 s. The processes that load the
+file do not need this.
+
 On a GPU, leave the network out: it is put where the images are, in half precision. Give
 `find_defects_many` all detectors of an exposure at once. The search for trails consists of
 many small steps, and to hand such a step to a GPU takes longer than to do it. So eight
@@ -397,15 +419,19 @@ neighbours in the readout are asked for.
   condemned. Blocks of zeros are found without it, but many single columns of zeros spoil
   the noise of their cell, and a dead amplifier that still has read noise passes for a dark
   sky.
-- **Flat-field the image first**, above all in the blue. There a thinned detector has a
-  pattern like bricks, whose joints cross it in straight lines. On a raw frame some of them
-  pass for trails.
+- **Flat-field the image first**, above all in the blue and in the infrared. In the blue a
+  thinned detector has a pattern like bricks, whose joints cross it in straight lines, and
+  infrared detectors may have fine parallel grooves. On a raw frame some of these lines pass
+  for trails. Take strong fringes out as well: a line through them passed for a trail on an
+  image of OmegaCAM.
 - **`ivar(image)` takes the photon noise from noisy values**, which draws a fit to low
   fluxes. Fits that add the photon noise of their own model want `ivar()`.
-- **A trail along a column** that drifts by less than its width is taken for bad columns,
-  so its pixels are left out and its light is not measured. One that runs through a bright
-  star along its spike is taken for the spike. One along a row is found if it is at most 12
-  pixels wide and brighter than half of the noise.
+- **A trail along a column** from border to border that drifts by less than its width is
+  taken for bad columns, so its pixels are left out and its light is not measured. One that
+  begins or ends on the detector is found if it is longer than 300 pixels, but not if it runs
+  through a saturated star. One along a row is found if it is at most 12 pixels wide and
+  brighter than half of the noise. A wide one that is fainter than the noise has to climb by
+  twice its width, because some detectors glow along their borders.
 - **Trails in a dense train** are all found, but where more than two of them lie within 50
   pixels of each other, `mean()` leaves up to a sixth of their light. Two that cross at less
   than two degrees are found as one, and a part of the fainter one stays without a flag.
@@ -415,25 +441,27 @@ neighbours in the readout are asked for.
 - **A trail far above full well** that runs within half a degree of the columns looks like
   the bleed of a star. At five times full well or more, its full wells are flagged and its
   wings are not.
-- **Short pieces need more light.** A streak that begins or ends on the detector is masked
-  if it is longer than 300 pixels, narrower than 12, bright and even. If its light changes
-  along the way, it must stop at full brightness, as the trail of a high satellite does when
-  the shutter closes, or be longer than any galaxy is for its width, as the flash of a
-  satellite that tumbles. The second does not count within five degrees of the rows and
-  columns, because the spikes of stars lie there. Any other line that is lit over less than
-  half of its chord is kept in `found.lines` as `"partial"`, `"peaked"` or `"fading"`, without
-  a flag, because a galaxy or an asteroid may look like it. It becomes a trail if
-  `link_trails` finds that it belongs to one on another detector.
+- **Short pieces need more light.** A trail that cuts off a corner of the detector is masked
+  if it crosses at least 128 rows or columns and has the same light from border to border.
+  A streak that begins or ends on the detector is masked if it is longer than 300 pixels,
+  narrower than 12, bright and even. If its light changes along the way, it must stop at
+  full brightness, as the trail of a high satellite does when the shutter closes, or be
+  longer than any galaxy is for its width, as the flash of a satellite that tumbles. The
+  second does not count within five degrees of the rows and columns, because the spikes of
+  stars lie there. Any other line that is lit over less than half of its chord is kept in
+  `found.lines` as `"partial"`, `"peaked"` or `"fading"`, without a flag, because a galaxy
+  or an asteroid may look like it. It becomes a trail if `link_trails` finds that it
+  belongs to one on another detector.
 - **Stray light of a very bright star** near the border of the field can cross the whole
   camera in lines along the rows, or in long arcs. A narrow and even line is masked like a
   trail. What is wide, uneven or bent is not flagged.
 - **What is far out of focus is listed only.** An aircraft or a meteor close to the
   telescope makes a band. One wider than 66 pixels is kept as a `"band"`, because the sky
   itself has such ridges.
-- **Crowded fields hide faint trails.** The limits rise there with the level of random
-  chords. On one detector in 25 of the archive that was tried, a narrow trail as bright as
-  the noise of the sky was found two times out of three, and one of a third of the noise
-  hardly ever.
+- **Crowded fields hide faint trails.** 150 trails of 0.3 to 1.5 times the noise, 5 to 30
+  pixels wide, were added to the five most crowded of 20 detectors, and 134 were found. Of
+  those that were missed, all twelve above 0.4 of the noise lie on one detector, where
+  sources cover 54% of the pixels. They cover 8% of an ordinary one.
 - **If the telescope moved** while the shutter was open, every star leaves a trail, and each
   of them is masked.
 - **The light of a faint trail** is uncertain by more than `variance()` says, two to three
@@ -449,10 +477,24 @@ neighbours in the readout are asked for.
 - **Few stars.** Where there are too few to tell their width, `found.fwhm` is `None`.
   Sources are then protected as if the stars were two pixels wide, and `restored` refuses.
   Give `fwhm` if you know it, for example from the other detectors of the exposure.
-- **The network knows one camera.** It learned from the dark frames of MegaCam at CFHT.
-  Exposures of the same field show how it does on three others, but hits below 5 or 6 times
-  the noise were not counted there. A camera with much thicker detectors, or pixels that see
-  the hits as wide as the stars, needs dark frames of its own.
+- **Hits on bright light are found less often.** The network sees little of a hit that adds a
+  small part to the light of a galaxy or of the halo of a star, even where it stands out above
+  the noise there. Hits were laid on 12 detectors of MegaCam with large galaxies and bright
+  stars. Of those above five times the noise at their place, 95% were found on light of 3 to
+  10 times the noise of the sky, 82% on 10 to 30 times, and 53% on 30 to 100 times. The rim
+  of a vignetted field, where the sky falls within a few pixels, does the same. Give `mask`
+  for what lies beyond it.
+- **The network knows some cameras better than others.** It learned from hits on thin
+  detectors, on thick ones and on some that are lit from the front. A camera that differs from
+  all of them, or whose pixels see the hits as wide as the stars, needs hits of its own.
+
+## What the Network Learned From
+
+Its hits come from 115 dark frames of MegaCam and 15 of GMOS, both from the archive of the
+Canadian Astronomy Data Centre, and from 70 images of Las Cumbres Observatory out of the
+[labelled set](https://zenodo.org/records/5034763) that Xu and others published with their
+network Cosmic-CoNN (CC BY 2.0). They were laid on 232 real skies of MegaCam and on simulated
+ones. No exposure that is used under [Accuracy](#accuracy) is among all these.
 
 ## See Also
 

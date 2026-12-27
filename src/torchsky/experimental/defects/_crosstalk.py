@@ -358,10 +358,15 @@ class _View:
         return self.detector.spans(self.image.shape[1])
 
     @cached_property
+    def usable(self) -> tuple[Tensor, Tensor]:
+        """The values that can be used, and the full wells among them."""
+        gain, limit = self.detector.gain, self.detector.saturation
+        return usable_pixels(self.data, self.mask, self.spans, gain, limit)
+
+    @cached_property
     def sky(self) -> tuple[Background, Tensor]:
         """The sky, and which values can be compared with it."""
-        good, wells = usable_pixels(self.data, self.mask, self.detector.saturation)
-        return measure_sky(self.data, good, wells, self.spans)
+        return measure_sky(self.data, *self.usable, self.spans)
 
     @property
     def background(self) -> Background:
@@ -382,7 +387,7 @@ class _View:
 
     def full(self) -> Tensor:
         """The full wells."""
-        return self.good & (self.data >= self.detector.saturation)
+        return self.good & self.usable[1]
 
     def sides(self, light: Tensor, wanted: Tensor, full: Tensor) -> list[_Side]:
         """The wanted pixels of each amplifier."""

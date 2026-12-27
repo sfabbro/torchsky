@@ -14,7 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   single exposure, on any device. It never changes the image. It gives quality bits, the
   log odds of every pixel, and the light that trails and faint columns add with its
   variance, so that a fit can leave pixels out, let them count less, or model what lies on
-  them. `find_defects_many` does the same for all detectors of an exposure, and on a GPU it
+  them. What differs from camera to camera is read from the image: the value at which wells
+  are full, how often the noise throws a high value, and how many pixels are hit.
+  `find_defects_many` does the same for all detectors of an exposure, and on a GPU it
   searches several of them for trails side by side.
   `link_trails` follows trails across the detectors of a camera, and `trail_light` draws
   one with gradients. `measure_crosstalk` finds the amplifiers of a camera that show copies
@@ -48,6 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- torchfits 1.4.1 or newer is required, for Python and in the Pixi environments. In 1.3.3
+  the first reads of a process could hang when several threads made them.
 - `calibrate` (experimental) gives an exposure the pointing and gain that most patches of its
   sky agree on, so a star that moved or changed does not set them, however bright it is. It
   ends where the values cost least, and keeps the mean gain of the exposures of a band at
