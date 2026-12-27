@@ -274,6 +274,9 @@ record = gather(exposures, target, sky=sky)
   single value, such as the wings of a satellite's trail or a bad column. Make a new sky
   afterwards, as above. The one before still holds a part of every ray, and a record about it
   would keep about 2% of that. This is enough for a false source where a ray was bright.
+- **A second look.** A long, bright trail in the first sky hides smaller hits of the other
+  exposures beside it. Another call about the new sky finds them. Zero for the errors of
+  pointing, gain and background keeps these as they are.
 - **One call for each date.** A source that the sky does not know yet stays, because the
   other exposures show it too. So the exposures of a call must see the same sky, and those of
   [another date](#find-what-changed) may not.
