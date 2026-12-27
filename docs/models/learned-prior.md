@@ -260,6 +260,12 @@ A difference, such as an aperture less the ring around it, is one sum with one w
 its error knows what both parts have in common. The error of a function of several sums is
 that of one more sum, whose weight is the derivative of the function.
 
+How good are these errors? On eleven fields that no training read, exposures left out told
+how wrong such sums are. For JWST, Hubble and MegaCam the stated variance was right within a
+factor of two. It was half of the real one in W1 and W2 of WISE. In a field crowded with
+stars, it was a third of it for shapes, and for apertures less their ring, in Hubble's
+infrared filters.
+
 The prior takes a part of faint light for noise, and the mean of many faint sources shows it.
 In a map from Euclid, sources at a signal-to-noise ratio of 3 to 5 had 17 to 23% less light in
 J and H than a much deeper survey gives them. Add what the exposures show beyond the sky, and
