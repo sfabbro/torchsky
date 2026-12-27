@@ -872,7 +872,7 @@ def test_detect_keeps_only_the_sources_that_the_light_needs():
     assert torch.allclose(found["flux"], again.flux.float())
     assert torch.allclose(found["snr"], (again.flux / again.error).float())
     assert torch.equal(found["snr"], found["snr"].sort(descending=True).values)
-    dark = replace(record, data=-record.data)
+    dark = replace(record, data=-record.data, about=-record.about)
     lost = dark.detect(BAND, 6.0, negative=True, beside=True)
     assert torch.allclose(lost["flux"], -found["flux"])
     assert torch.allclose(lost["ra_deg"], found["ra_deg"])
@@ -1697,6 +1697,12 @@ def off(found, want):
     return torch.linalg.solve_triangular(root, (got - want)[..., None], upper=False)
 
 
+def share(east, north, want):
+    """How much of the shifts is found."""
+    found = torch.stack([east, north], 1)
+    return float((found * want[:, :2]).sum() / want[:, :2].square().sum())
+
+
 def test_motion_finds_the_shift_and_the_gain_of_every_star():
     """On a turned grid, through a blur that varies."""
     kernel = VARYING
@@ -1709,6 +1715,44 @@ def test_motion_finds_the_shift_and_the_gain_of_every_star():
         pulls.append(off(found, want))
     rms = torch.cat(pulls).square().mean(0).sqrt()
     assert float(rms.min()) > 0.8 and float(rms.max()) < 1.25
+
+
+def test_what_the_sky_does_not_hold_keeps_its_light_and_its_shift():
+    """Values that are shared between cells blur it. Through a blur two cells wide, a source
+    would lose 2% of its light, and a shift 7% of its length."""
+    kernel = gauss(2.2, 2.2)[None]
+    then, now, ra, dec, want = moving(0.01, GRID, kernel, n=49)
+    exposures = observe(now, kernel, n=32, noise=1e-3, step=0.3)
+    there = (
+        ra + want[:, 0] / 3600 / torch.cos(torch.deg2rad(dec)),
+        dec + want[:, 1] / 3600,
+    )
+    found, held = (
+        gather(exposures, GRID, sky=sky).measure(BAND, *there).flux
+        for sky in (None, now)
+    )
+    assert abs(float((found / held).mean()) - 1) < 0.01
+    moved = gather(exposures, GRID, sky=then).motion(BAND, ra, dec, then)
+    assert abs(share(moved.east_arcsec, moved.north_arcsec, want) - 1) < 0.02
+
+
+def test_a_wrong_shape_in_the_sky_does_not_hold_a_bright_star_back():
+    """Its photons are most of the noise in its middle. Weights that fall there and stay when
+    the star moves would take 2% of its shift here."""
+    kernel, wide = gauss(2.2, 2.2)[None], gauss(3.0, 3.0)[None]
+    then, now, ra, dec, want = moving(0.1, GRID, kernel, n=49)
+    other = moving(0.1, GRID, wide, n=49)[0]
+    sky = replace(then, mean=0.9 * then.mean + 0.1 * other.mean)
+    found = []
+    for seed, s in enumerate((then, now)):
+        exposures = observe(s, kernel, n=16, noise=1e-3, seed=seed, step=0.3)
+        exposures = [replace(e, photon=1e-5) for e in exposures]
+        found += [gather(exposures, GRID, sky=sky).motion(BAND, ra, dec, sky)]
+    east, north = (
+        getattr(found[1], k) - getattr(found[0], k)
+        for k in ("east_arcsec", "north_arcsec")
+    )
+    assert abs(share(east, north, want) - 1) < 0.01
 
 
 def test_a_faint_star_does_not_look_brighter_where_the_noise_puts_it():

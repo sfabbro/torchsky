@@ -199,18 +199,23 @@ def _spline_response(turns: Tensor) -> Tensor:
     return (64 + 52 * c + 4 * c * c) / 120
 
 
-def _knots(maps: Tensor) -> Tensor:
-    """Coefficients of the splines that pass through ``maps`` ``(M, H, W)``.
+def _filtered(maps: Tensor, gain: Callable[[Tensor], Tensor]) -> Tensor:
+    """``maps`` ``(M, H, W)`` with every frequency times ``gain`` along each axis.
 
     The maps go on beyond the grid with the value of their border."""
     wide = F.pad(maps[None], [_ROOM] * 4, mode="replicate")[0]
     size = tuple(_fast_len(n) for n in wide.shape[-2:])
     kind = {"dtype": maps.dtype, "device": maps.device}
-    y = _spline_response(torch.fft.fftfreq(size[0], **kind))[:, None]
-    x = _spline_response(torch.fft.rfftfreq(size[1], **kind))
-    out = torch.fft.irfft2(torch.fft.rfft2(wide, s=size) / (y * x), s=size)
+    y = gain(torch.fft.fftfreq(size[0], **kind))[:, None]
+    x = gain(torch.fft.rfftfreq(size[1], **kind))
+    out = torch.fft.irfft2(torch.fft.rfft2(wide, s=size) * (y * x), s=size)
     h, w = maps.shape[-2:]
     return out[:, _ROOM : _ROOM + h, _ROOM : _ROOM + w]
+
+
+def _knots(maps: Tensor) -> Tensor:
+    """Coefficients of the splines that pass through ``maps`` ``(M, H, W)``."""
+    return _filtered(maps, lambda turns: 1 / _spline_response(turns))
 
 
 def _cubic(t: Tensor) -> Tensor:
@@ -219,6 +224,20 @@ def _cubic(t: Tensor) -> Tensor:
     return torch.stack(
         [-t * b * c / 6, a * b * c / 2, -a * t * c / 2, a * t * b / 6], -1
     )
+
+
+def _softened(maps: Tensor) -> Tensor:
+    """Light ``(M, H, W)`` as sums show it that no sky held.
+
+    Splines tell what a value sees of the light, and cubic weights share it between cells.
+    In the mean over all places of a cell this blurs the light a little."""
+
+    def kept(turns: Tensor) -> Tensor:
+        c = torch.cos(2 * math.pi * turns)
+        both = 11200 + c * (11141 + c * (807 - c * (457 + 11 * c)))
+        return both / 22680 / _spline_response(turns)
+
+    return _filtered(maps, kept)
 
 
 def _leaning(t: Tensor, low: Tensor, high: Tensor) -> Tensor:
@@ -1399,14 +1418,17 @@ class Record:
             return self.about
         return _matching(self, sky)
 
+    def _photons(self, light: Tensor) -> Tensor:
+        """How many times as large ``light`` makes the variance of every cell, ``(B, H, W)``."""
+        noise = self._noise_or_zeros()
+        return 1 + noise[:, 1, None, None] * light[:, 0].clamp(min=0)
+
     def _lit(self, sky: Sky | None) -> Record:
         """The record with the photon noise of the light in its weights, once and for all."""
-        light = self._light(sky)
+        light, noise = self._light(sky), self._noise_or_zeros()
         if light is None:
             return self
-        noise = self._noise_or_zeros()
-        less = 1 + noise[:, 1, None, None] * light[:, 0].clamp(min=0)
-        less = 1 / less[:, None]
+        less = 1 / self._photons(light)[:, None]
         return replace(
             self,
             data=self.data * less,
@@ -1434,6 +1456,22 @@ class Record:
         r = self._weighed(sky)
         data = r.data - _times(r.weight, _matching(self, sky))
         return replace(r, data=data, about=None)
+
+    def _beyond(self, sky: Sky | None) -> Record:
+        """What ``sky`` leaves of one band, or all of its light, as if no sky had held any.
+
+        The sums blur the light that no sky held (see :func:`_softened`). Through a blur two
+        cells wide, a point would lack 2% of its light and a shift 7% of its length. So the
+        light that the sums hold exactly is blurred as well, and the kernel has this blur."""
+        r = self._weighed(sky)
+        r = replace(r, kernel=_softened(r.kernel[0])[None], about=None)
+        if self.about is None and sky is None:
+            return r
+        light = r.data * 0 if sky is None else _matching(self, sky)
+        held = r.data * 0 if self.about is None else self.about
+        if not torch.equal(held, light):
+            light = held - _softened((held - light)[0])[None]
+        return replace(r, data=r.data - _times(r.weight, light))
 
     def change(self, before: Record, sky: Sky) -> Record:
         """The record of what changed since ``before``, whatever sky the two share.
@@ -1566,7 +1604,7 @@ class Record:
         Returns:
             ``ra_deg``, ``dec_deg``, ``flux`` and ``snr``, brightest first.
         """
-        r = self._select(band)._weighed(None)
+        r = self._select(band)._beyond(None)
         signal = _Blur(r.kernel, self.target.shape).back(r.data)[0]
         signal = -signal if negative else signal
         norm = _curvature(_curve(r.weight, r.kernel), r.kernel)[0]
@@ -1670,7 +1708,8 @@ class Record:
         if about is not None:
             kernel = self.kernel[_index(self.bands, band)][:1]
             image = _to(
-                _maps(about, self.target, band, kernel), flux.device, flux.dtype
+                _softened(_maps(about, self.target, band, kernel)),
+                *(flux.device, flux.dtype),
             )
             alike = field._replace(
                 data=image, weight=torch.ones_like(image)[None], kernel=field.kernel[:1]
@@ -1694,8 +1733,7 @@ class Record:
         """The sums of a band with some sources in them (see :meth:`measure`)."""
         if background not in (True, False, "own"):
             raise ValueError(f"background is True, False or 'own', not {background!r}")
-        r = self._select(band)
-        r = r._weighed(None) if sky is None else r.residual(sky)
+        r = self._select(band)._beyond(sky)
         device = _work_device(r.data)
         data, weight, kernel = (
             _to(m[0], device, torch.float64) for m in (r.data, r.weight, r.kernel)
@@ -1740,6 +1778,10 @@ class Record:
         it is by the square of its error. That is taken out. A source has no answer if the
         values cost least for a shift out of its own cells, or if its shift is as uncertain.
 
+        All cells of a source count alike, whatever its light. Weights that fall towards its
+        middle would stay there when it moves, and hold it back where the sky or a blur has
+        its shape a little wrong.
+
         The errors count the photon noise of the light, and what a wrong blur may do to the
         values that are there. For the shifts they take it that a blur moves light sideways
         as easily as in or out. Two dates should show the same parts of a star. If one lacks
@@ -1754,10 +1796,15 @@ class Record:
         """
         r = self._select(band)
         q, device = _modes(r.kernel[0]), _work_device(r.data)
-        light, r = _maps(sky, self.target, band, r.kernel[0]), r.residual(sky)
-        light, data, weight, kernel = (
+        light = _maps(sky, self.target, band, r.kernel[0])
+        photons = r._photons(light[None] if r.about is None else r.about)
+        r = r._beyond(sky)
+        photons, light, data, weight, kernel = (
             _to(m, device, torch.float64)
-            for m in (light[:q], r.data[0, :q], r.weight[0, :q, :q], r.kernel[0, :q])
+            for m in (
+                *(photons[0], _softened(light[:q]), r.data[0, :q]),
+                *(r.weight[0, :q, :q], r.kernel[0, :q]),
+            )
         )
         ra_deg, dec_deg = (
             p if isinstance(p, Tensor) else torch.as_tensor(p, dtype=torch.float64)
@@ -1772,7 +1819,8 @@ class Record:
         radius = float((kernel[0] ** 2).sum()) ** -0.5
         rounding = 10 * torch.finfo(r.data.dtype).eps
         moved, covariance = _solve_motions(
-            data, weight, light, kernel, lost, x, y, radius, rounding
+            *(data * photons, weight * photons, light, photons),
+            *(kernel, lost, x, y, radius, rounding),
         )
         # how far one cell along each axis goes to the east and to the north
         turn = moved.new_zeros(len(x), 3, 3)
@@ -1838,6 +1886,7 @@ def _solve_motions(
     data: Tensor,
     weight: Tensor,
     light: Tensor,
+    photons: Tensor,
     kernel: Tensor,
     lost: Tensor | None,
     x: Tensor,
@@ -1848,8 +1897,9 @@ def _solve_motions(
     """Shifts in cells and gain of every source ``(N, 3)``, and their covariance.
 
     Newton's steps go on until one is below a tenth of its own error. A step counts only if
-    the cost falls. Else a quarter of it comes next. ``lost`` is the square of the flux that
-    wrong blurs may lose in every cell."""
+    the cost falls. Else a quarter of it comes next. The weights leave out that the light
+    makes the variance of a cell ``photons`` times as large, and the errors count it.
+    ``lost`` is the square of the flux that wrong blurs may lose in every cell."""
     (h, w), n = data.shape[-2:], len(x)
     knots, light = _knots(light), light.flatten(1)
     half = math.ceil(radius)
@@ -1941,7 +1991,9 @@ def _solve_motions(
         # against the error.
         share = ((here.normal @ bias[..., None])[..., 0] * bias).sum(1, keepdim=True)
         state = state - bias / (1 + share)
-        error = inverse.diagonal(dim1=1, dim2=2).sqrt()
+        noise = here.weighed * photons.flatten()[cell]
+        noise = torch.einsum("aqjc,bqjc->jab", here.design, noise)
+        error = (inverse @ noise @ inverse).diagonal(dim1=1, dim2=2).sqrt()
         known = known & settled & near(state, error)
         # nor is there an answer where the cost has no least value
         known = known & (torch.linalg.cholesky_ex(here.normal - here.bend)[1] == 0)
@@ -1949,7 +2001,9 @@ def _solve_motions(
             shown = _between(kernel, oy, ox)
             dark = lost.flatten()[cell] * ((gx >= 0) & (gx < w) & (gy >= 0) & (gy < h))
             response = torch.einsum("aqjc,qcs->ajs", here.weighed, shown)
-            inverse = inverse + inverse @ _lost(response, dark, shown[0]) @ inverse
+            noise = noise + _lost(response, dark, shown[0])
+        inverse = inverse @ noise @ inverse
+        if lost is not None:
             # light that is lost around a star hardly shifts it, but a lopsided blur does
             middle = dark[:, len(ox) // 2] * (kernel[0] ** 2).sum()
             power = (here.design[:2, 0] ** 2 * on).sum(-1).clamp(min=1e-300)  # (2, S)

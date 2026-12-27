@@ -105,6 +105,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two cells of equal value.
 - `Record.detect` and `Record.measure` (experimental) could end in an error of LAPACK where
   many sources lie outside the data. Such sources are left out of the solve now.
+- `Record.measure`, `Record.detect` and `Record.motion` (experimental) allow for the blur
+  that sharing values between cells adds. A source that the sky of the record does not hold
+  had 2% too little light where the blur is 2.2 cells wide, as in Euclid's visible camera on
+  cells of 0.067 arcsec, and its shift was 7% too short. With three cells it was 0.8% and 2%.
+- `Record.motion` (experimental) counts all cells of a source alike, and only its errors
+  hold the photon noise. Weights that fell in the middle of a bright star held it back: its
+  shift came out 4% too short where the sky had its shape a little wrong.
 - `whiten` (experimental) allows for the noise that a sky follows in its own exposures. The
   variances it stated were 8 to 28% too small for two or three of them. A side of 65, 129 or
   another multiple of 64 pixels and one more no longer ends in an error.
