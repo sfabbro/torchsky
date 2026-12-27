@@ -56,7 +56,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from ..device import _to
+from ..device import _as_tensor, _to
 from ..map.operators.nested_kernel import _fast_len
 from ..spectral_measure import GaussianBeam
 from ..wcs.core import WCS, _sky_wcs
@@ -356,7 +356,7 @@ class MatchedRegressionSummary:
         )
 
     def _as_cov_vec(self, covariates: Tensor | Sequence[float]) -> Tensor:
-        x = torch.as_tensor(covariates, dtype=torch.float64, device=self.sum_phi.device)
+        x = _as_tensor(covariates, torch.float64, self.sum_phi.device)
         if x.ndim == 0:
             x = x.unsqueeze(0)
         if x.shape[-1] != self.n_covariates:
@@ -374,14 +374,14 @@ class MatchedRegressionSummary:
         if not bool(ok.any()):
             return self
         psi64 = torch.where(
-            ok, values.psi.to(device=self.sum_phi.device, dtype=torch.float64), 0.0
+            ok, _to(values.psi, self.sum_phi.device, torch.float64), 0.0
         )
         phi64 = torch.where(
-            ok, values.phi.to(device=self.sum_phi.device, dtype=torch.float64), 0.0
+            ok, _to(values.phi, self.sum_phi.device, torch.float64), 0.0
         )
         z2_64 = torch.where(
             ok,
-            values.snr.to(device=self.sum_phi.device, dtype=torch.float64).square(),
+            _to(values.snr, self.sum_phi.device, torch.float64).square(),
             0.0,
         )
         self.sum_phi.add_(phi64)
@@ -417,14 +417,14 @@ class MatchedRegressionSummary:
         x = self._as_cov_vec(covariates)
         ok = values.valid.to(device=self.sum_phi.device)
         psi64 = torch.where(
-            ok, values.psi.to(device=self.sum_phi.device, dtype=torch.float64), 0.0
+            ok, _to(values.psi, self.sum_phi.device, torch.float64), 0.0
         )
         phi64 = torch.where(
-            ok, values.phi.to(device=self.sum_phi.device, dtype=torch.float64), 0.0
+            ok, _to(values.phi, self.sum_phi.device, torch.float64), 0.0
         )
         z2_64 = torch.where(
             ok,
-            values.snr.to(device=self.sum_phi.device, dtype=torch.float64).square(),
+            _to(values.snr, self.sum_phi.device, torch.float64).square(),
             0.0,
         )
         return MatchedRegressionSummary(
@@ -458,7 +458,7 @@ class MatchedRegressionSummary:
         dev = self.sum_phi.device
         d_cov = self.n_covariates
         xe = self._as_cov_vec(covariates_e)
-        sp_e = sqrt_phi_e.to(device=dev, dtype=torch.float64)
+        sp_e = _to(sqrt_phi_e, dev, torch.float64)
 
         has = (self.count > 0) & (self.sum_phi > _PHI_EPS)
         sphi = torch.where(has, self.sum_phi, torch.ones_like(self.sum_phi))
@@ -475,14 +475,14 @@ class MatchedRegressionSummary:
         cov_xx = 0.5 * (cov_xx + cov_xx.transpose(-1, -2))
         rhs = self.sum_psi_x - f0[..., None] * self.sum_phi_x
 
-        ridge_t = torch.as_tensor(ridge, dtype=torch.float64, device=dev)
+        ridge_t = _as_tensor(ridge, torch.float64, dev)
         if ridge_t.ndim == 0:
             ridge_t = ridge_t.expand(d_cov)
         if feature_scales is None:
             # Default scale: max(|x_bar|, 1.0) so positive (FWHM^2) and zero-centered (ln lambda) both stay well-scaled
             scales = torch.maximum(x_bar.abs(), torch.ones_like(x_bar))
         else:
-            sc_t = torch.as_tensor(feature_scales, dtype=torch.float64, device=dev)
+            sc_t = _as_tensor(feature_scales, torch.float64, dev)
             if sc_t.ndim == 0:
                 sc_t = sc_t.expand(d_cov)
             scales = sc_t.expand_as(x_bar).clamp(min=1e-6)
