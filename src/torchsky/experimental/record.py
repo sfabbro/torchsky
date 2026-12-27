@@ -2009,25 +2009,41 @@ def _tops(values: Tensor) -> Tensor:
 
 
 def _stamps(
-    knots: Tensor, x: Tensor, y: Tensor, radius: int, middles: bool = True
+    knots: Tensor,
+    x: Tensor,
+    y: Tensor,
+    radius: int,
+    middles: bool = True,
+    shares: Tensor | None = None,
 ) -> Tensor:
     """Images ``(Q, N, 2 radius + 1, 2 radius + 1)`` of unit point sources, around their
-    cells, or around the cell at zero."""
-    width, middle = knots.shape[-1], knots.shape[-1] // 2
-    side = torch.arange(2 * radius + 1, device=x.device)[:, None]
-    nodes = torch.arange(1 - _NODES // 2, _NODES // 2 + 1, device=x.device)
+    cells, or around the cell at zero. With the ``shares`` ``(N, Q)`` of the modes, their
+    sum ``(1, N, 2 radius + 1, 2 radius + 1)``."""
+    side, middle = 2 * radius + 1, knots.shape[-1] // 2
+    wide = side + _NODES - 1
+    windows = knots.unfold(1, wide, 1).unfold(2, wide, 1)
 
-    def along(p: Tensor) -> Tensor:
-        """Weights ``(N, 2 radius + 1, K)`` of the splines in every cell along one axis."""
+    def along(p: Tensor) -> tuple[Tensor, Tensor]:
+        """The first knot that the cells read along one axis, and the weights ``(N, 1, 1,
+        _NODES)`` that they all share, since they lie one cell apart."""
         first = middle - radius + (p.round() if middles else 0) - p
         low = torch.floor(first)
-        weights = _spline(first - low)[:, None].expand(-1, 2 * radius + 1, -1)
-        index = low.long()[:, None, None] + side + nodes
-        return knots.new_zeros(p.numel(), 2 * radius + 1, width).scatter_(
-            2, index, weights
-        )
+        return low.long() + 1 - _NODES // 2, _spline(first - low)[:, None, None]
 
-    return along(y) @ knots[:, None] @ along(x).mT
+    (row, down), (column, across) = along(y), along(x)
+    if shares is None:
+        near = windows[:, row, column]
+    else:
+        near = knots.new_zeros(1, len(x), wide, wide)
+        for mode, share in zip(windows, shares.T, strict=True):
+            near[0].addcmul_(mode[row, column], share[:, None, None])
+    half = near.new_zeros(*near.shape[:2], side, wide)
+    for k in range(_NODES):
+        half.addcmul_(near[:, :, k : k + side], down[..., k])
+    out = near.new_zeros(*near.shape[:2], side, side)
+    for k in range(_NODES):
+        out.addcmul_(half[..., k : k + side], across[..., k])
+    return out
 
 
 def _products(a: Tensor, b: Tensor, x: Tensor, y: Tensor) -> Tensor:
@@ -3783,9 +3799,9 @@ class _Jury:
                 out[i, k] = _to(m[v, u], x.device, x.dtype)
             wrong[i, k] = e.response.error
             c = e.response._coefficients(u.to(e.data.dtype), v.to(e.data.dtype))
-            images = _stamps(self.knots[j], x[i, k], y[i, k], self.half, False)
-            c = _to(c, x.device, x.dtype).T[..., None]
-            light[i, k] = (images.flatten(2) * c).sum(0)
+            c, knots = _to(c, x.device, x.dtype), self.knots[j]
+            images = _stamps(knots, x[i, k], y[i, k], self.half, False, c)
+            light[i, k] = images[0].flatten(1)
         light = light / (light**2).sum(-1, keepdim=True).sqrt().clamp(min=_tiny(light))
         alike = light @ light.mT
         mean, variance, same = _foretold(value, own, shared.sqrt(), alike)

@@ -85,8 +85,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gradient through one takes a third of the memory.
 - `calibrate` (experimental) takes a fifth to a third less time on processors, because it
   reads the sky between its cells in fewer steps.
-- `Record.measure` (experimental) takes a fifth to an eighth of the time for a thousand
-  sources close together, and much less memory where the blur has many modes.
+- `Record.measure` (experimental) takes a quarter to an eighth of the time for a thousand
+  sources close together where the exposures have several blurs, and much less memory.
 
 ### Removed
 
