@@ -10,8 +10,9 @@ that were not used to set them: the guide has the counts.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
-from dataclasses import replace
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, field, replace
+from itertools import islice
 from typing import NamedTuple
 
 import torch
@@ -21,20 +22,17 @@ from torch import Tensor
 from ..._robust import MAD_TO_SIGMA
 from ._background import Amplifiers
 from ._detector import bounded
-from ._fit import NARROW, Line, LineKind, fit_bright, fit_candidate, strip
+from ._fit import NARROW, Job, Line, LineKind, fit_bright, fit_candidates, strip
 from ._light import measure_light
 from ._votes import (
     BIN,
     SCALES,
     Candidate,
+    Ridges,
     Scale,
     aligned,
     binned,
-    chance_level,
     distance,
-    judge,
-    propose,
-    ridge_votes,
 )
 
 #: Largest vote of a pixel, in units of its noise.
@@ -48,6 +46,10 @@ _ROUNDS, _TRAIN = 4, 30
 # chord first. If none of them is taken out, so many more with light on a strip only, because
 # a bright trail that begins and ends on the detector would wait behind faint lines.
 _FITTED, _FITTED_STRIPS = 5, 2
+# So many of them are fitted at once, and all of them on other devices. The fits after a line
+# that is taken out are of no use. They cost a GPU next to nothing, but a CPU as much as the
+# others.
+_AT_ONCE = {"cpu": 1}
 # What a candidate needs over its whole chord, or over a strip of it, to be fitted.
 _CHORD, _STEADY, _STRIP = 5.0, 0.35, 11.0
 # What the chord of a trail needs after the fit if it runs from border to border, and what it
@@ -89,85 +91,190 @@ SHORTEST = 300
 _SURE = ("trail", "ray", "spike", "fading", "axis")
 
 
-def find_lines(
-    residual: Tensor,
-    weight: Tensor,
-    amplifiers: Amplifiers,
-    *,
-    stars: float | None = None,
-    wells: Tensor | None = None,
-    known: Iterable[Line] = (),
-) -> list[Line]:
-    """All straight lines of light of one detector, each with its kind.
+@dataclass(eq=False)
+class Search:
+    """The search for all straight lines of light of one image.
 
     Args:
         residual: ``(H, W)`` data minus sky, in units of the noise.
-        weight: ``(H, W)`` one for a value to use, zero otherwise.
+        weight: ``(H, W)`` one for a value to use, zero otherwise. The search changes a copy.
         amplifiers: columns of each amplifier.
         stars: width of the stars in pixels, if it is known.
         wells: ``(H, W)`` Boolean, ``True`` for full wells.
-        known: trails that are known. Their light is measured, and the search leaves their
-            pixels out.
-
-    Returns:
-        The lines, in the order in which they were found, after those that were known.
+        lines: trails that are known. Their light is measured, and the search leaves their
+            pixels out. The lines that it finds go behind them.
+        tried: the proposals that were fitted.
+        chance: how far the ratios scatter by chance at each scale, once it was measured.
+        trails: rounds that took out a trail.
+        others: rounds that took out another line.
+        over: whether the last round took out none.
     """
-    weight = weight.clone()
-    shape = (residual.shape[0], residual.shape[1])
-    found: list[Line] = []
-    for line in known:
-        found.append(with_light(residual, weight, line))
-        take_out(found[-1], weight)
-    votes = bounded(residual, VOTE).mul_(weight)
-    tried: list[Candidate] = []
-    chance: dict[Scale, float] = {}
-    rounds = trails = 0
-    while rounds < _ROUNDS and trails < _TRAIN:
-        coarse = binned(votes, weight, BIN)
-        bins = _with_unit_noise(*coarse)
-        ridges = {s: ridge_votes(*coarse, s, amplifiers) for s in SCALES}
-        candidates: list[Candidate] = []
-        for scale, ridge in ridges.items():
-            proposed = propose(ridge, scale)
-            if proposed and scale not in chance:
-                chance[scale] = chance_level(ridge)
-            candidates += [
-                replace(c, chord=c.chord / chance[scale], strip=c.strip / chance[scale])
-                for c in proposed
-            ]
-        taken = None
-        for candidate in _chosen(candidates, tried):
-            tried.append(candidate)
-            line = fit_candidate(residual, weight, bins, candidate)
-            if line is None:
-                continue
-            # Another scale may have led to the same line. The better fit counts.
-            same = [o for o in found if same_line(line, o)]
-            if any(o.kind in _SURE or o.snr >= line.snr for o in same):
-                continue
-            found = [o for o in found if o not in same]
-            scale = candidate.scale
-            ends = [(c + 0.5) / scale.binning - 0.5 for c in (*line.start, *line.end)]
-            where = torch.tensor([ends], device=residual.device)
-            whole, _, steady, _ = judge(where, ridges[scale])[0].tolist()
-            line = replace(line, chord=whole / chance[scale], steady=steady)
-            kind = classify(
-                residual, weight, line, amplifiers, stars=stars, wells=wells
-            )
-            line = replace(line, kind=kind)
-            if kind in _SURE:
-                taken = line = with_light(residual, weight, line)
-            found.append(line)
-            if taken is not None:
-                break
-        if taken is None:
-            break
-        trails += taken.kind == "trail"
-        rounds += taken.kind != "trail"
-        rows, columns = _wake(taken, shape, residual.device)
-        weight[rows, columns] = 0
-        votes[rows, columns] = 0
-    return found
+
+    residual: Tensor
+    weight: Tensor
+    amplifiers: Amplifiers
+    stars: float | None = None
+    wells: Tensor | None = None
+    lines: list[Line] = field(default_factory=list)
+    tried: list[Candidate] = field(default_factory=list)
+    chance: dict[Scale, float] = field(default_factory=dict)
+    trails: int = 0
+    others: int = 0
+    over: bool = False
+    votes: Tensor = field(init=False)
+
+    def begin(self) -> None:
+        """Take the known lines out, and let the other pixels vote."""
+        self.weight = self.weight.clone()
+        for n, line in enumerate(self.lines):
+            self.lines[n] = with_light(self.residual, self.weight, line)
+            take_out(self.lines[n], self.weight)
+        self.votes = bounded(self.residual, VOTE).mul_(self.weight)
+
+    def goes_on(self) -> bool:
+        return not self.over and self.others < _ROUNDS and self.trails < _TRAIN
+
+    def is_new(self, line: Line) -> bool:
+        """Whether a line is none of those that are known, or a better fit of one that is not
+        sure, which then goes. Another scale may have led to it."""
+        same = [o for o in self.lines if same_line(line, o)]
+        if any(o.kind in _SURE or o.snr >= line.snr for o in same):
+            return False
+        self.lines = [o for o in self.lines if o not in same]
+        return True
+
+    def add(self, line: Line) -> None:
+        """Keep a line. One that is sure leaves the image, and there will be another round."""
+        kind = classify(
+            self.residual,
+            self.weight,
+            line,
+            self.amplifiers,
+            stars=self.stars,
+            wells=self.wells,
+        )
+        line = replace(line, kind=kind)
+        if kind in _SURE:
+            line = with_light(self.residual, self.weight, line)
+            take_out(line, self.weight, self.votes)
+            self.trails += kind == "trail"
+            self.others += kind != "trail"
+            self.over = False
+        self.lines.append(line)
+
+
+def find_lines(searches: Iterable[Search], together: int = 1) -> Iterator[Search]:
+    """All straight lines of light of some images, each with its kind.
+
+    Several images are searched side by side, because it takes longer to hand a small step to
+    a GPU than to do it. Those of one shape with the same amplifiers share their steps. An
+    image that is done makes room for the next one.
+
+    Args:
+        searches: one for each image. The next one is asked for when there is room for it.
+        together: number of images that are searched side by side.
+
+    Yields:
+        Each search as soon as it is done. Its lines are in the order in which they were
+        found, after those that were known.
+    """
+    waiting, running = iter(searches), list[Search]()
+    while True:
+        for one in islice(waiting, together - len(running)):
+            one.begin()
+            running.append(one)
+        if not running:
+            return
+        alike: dict[tuple, list[Search]] = {}
+        for one in running:
+            kind = (one.residual.shape, one.residual.device, one.amplifiers)
+            alike.setdefault(kind, []).append(one)
+        for some in alike.values():
+            _round(some)
+        done = [one for one in running if not one.goes_on()]
+        running = [one for one in running if one.goes_on()]
+        yield from done
+
+
+def _round(searches: Sequence[Search]) -> None:
+    """Fit the best proposals of each image, up to the first line that can be taken out."""
+    residual, weight, votes = (
+        torch.stack(images) if len(images) > 1 else images[0][None]
+        for images in (
+            [one.residual for one in searches],
+            [one.weight for one in searches],
+            [one.votes for one in searches],
+        )
+    )
+    coarse = binned(votes, weight, BIN)
+    del votes
+    bins = _with_unit_noise(*coarse)
+    ridges = Ridges(*coarse, searches[0].amplifiers)
+    queues = _worth_a_fit(searches, ridges)
+    each = _AT_ONCE.get(residual.device.type, _FITTED + _FITTED_STRIPS)
+    for one in searches:
+        one.over = True
+    while any(queues):
+        jobs = [Job(n, c) for n, queue in enumerate(queues) for c in queue[:each]]
+        queues = [queue[each:] for queue in queues]
+        lines = fit_candidates(residual, weight, bins, jobs)
+        lines = _with_chords(lines, jobs, searches, ridges)
+        for (n, candidate, _), line in zip(jobs, lines, strict=True):
+            one = searches[n]
+            if one.over:
+                one.tried.append(candidate)
+                if line is not None and one.is_new(line):
+                    one.add(line)
+        queues = [
+            queue if one.over else []
+            for one, queue in zip(searches, queues, strict=True)
+        ]
+
+
+def _worth_a_fit(searches: Sequence[Search], ridges: Ridges) -> list[list[Candidate]]:
+    """The proposals of each image that are to be fitted, with ratios that take account of
+    how far these scatter by chance."""
+    proposed = ridges.propose()
+    new = [
+        (n, scale)
+        for n, (one, some) in enumerate(zip(searches, proposed, strict=True))
+        for scale in dict.fromkeys(c.scale for c in some)
+        if scale not in one.chance
+    ]
+    for (n, scale), level in zip(new, ridges.chance_level(new), strict=True):
+        searches[n].chance[scale] = level
+    return [
+        _chosen(
+            [
+                replace(
+                    c,
+                    chord=c.chord / one.chance[c.scale],
+                    strip=c.strip / one.chance[c.scale],
+                )
+                for c in some
+            ],
+            one.tried,
+        )
+        for one, some in zip(searches, proposed, strict=True)
+    ]
+
+
+def _with_chords(
+    lines: list[Line | None],
+    jobs: Sequence[Job],
+    searches: Sequence[Search],
+    ridges: Ridges,
+) -> list[Line | None]:
+    """Fitted lines with what the votes say about the whole chord of each."""
+    fits = [(n, line) for n, line in enumerate(lines) if line is not None]
+    places = [(jobs[n].image, jobs[n].candidate.scale) for n, _ in fits]
+    verdicts = ridges.judge(places, [(line.start, line.end) for _, line in fits])
+    for (n, line), (image, scale), (whole, steady) in zip(
+        fits, places, verdicts, strict=True
+    ):
+        chance = searches[image].chance[scale]
+        lines[n] = replace(line, chord=whole / chance, steady=steady)
+    return lines
 
 
 def find_full_trails(
@@ -195,14 +302,19 @@ def find_full_trails(
     if max(int(wells.any(d).sum()) for d in (0, 1)) < SHORTEST / 2:
         return []
     # One full well fills its bin, because a trail that just reaches full well has few.
-    full, count = binned(wells * weight, weight, BIN)
+    full, count = binned((wells * weight)[None], weight[None], BIN)
     coarse = VOTE * BIN * BIN * (full > 0), count
-    bins = _with_unit_noise(*coarse)
     # Nothing else is on this map, so one scale does for any width.
-    ridges = ridge_votes(*coarse, SCALES[1], amplifiers)
+    (proposed,) = Ridges(*coarse, amplifiers, SCALES[1:2]).propose()
+    chosen = _chosen(proposed, [])
+    lines = fit_candidates(
+        residual[None],
+        weight[None],
+        _with_unit_noise(*coarse),
+        [Job(0, candidate, sure=True) for candidate in chosen],
+    )
     found: list[Line] = []
-    for candidate in _chosen(propose(ridges, SCALES[1]), []):
-        line = fit_candidate(residual, weight, bins, candidate, sure=True)
+    for candidate, line in zip(chosen, lines, strict=True):
         if line is None or not fills_wells(wells, line):
             continue
         line = fit_bright(residual, weight, line)
@@ -274,10 +386,11 @@ def _wake(
     return rows, columns
 
 
-def take_out(line: Line, weight: Tensor) -> None:
-    """Set the weight of the pixels near a line to zero, in place."""
-    rows, columns = _wake(line, (weight.shape[0], weight.shape[1]), weight.device)
-    weight[rows, columns] = 0
+def take_out(line: Line, *maps: Tensor) -> None:
+    """Set the pixels near a line to zero, in place, such as those of the weight."""
+    rows, columns = _wake(line, (maps[0].shape[0], maps[0].shape[1]), maps[0].device)
+    for one in maps:
+        one[rows, columns] = 0
 
 
 def same_line(one: Line, other: Line, within: float = 8.0) -> bool:

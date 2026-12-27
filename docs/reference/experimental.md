@@ -25,9 +25,11 @@ namespace `torchsky.experimental` unless the group text says otherwise.
 | `torchsky.experimental.exposure_fit` | experimental | [reference](experimental-exposure-fit.md) |
 | `torchsky.experimental.learned` | experimental | [reference](experimental-learned.md) |
 | `torchsky.experimental.matched` | experimental | [reference](experimental-matched.md) |
+| `torchsky.experimental.orbits` | experimental | [reference](experimental-orbits.md) |
 | `torchsky.experimental.psf` | experimental | [reference](experimental-psf.md) |
 | `torchsky.experimental.record` | experimental | [reference](experimental-record.md) |
 | `torchsky.experimental.render` | experimental | [reference](experimental-render.md) |
 | `torchsky.experimental.scene_fit` | experimental | [reference](experimental-scene-fit.md) |
 | `torchsky.experimental.telescopes` | experimental | [reference](experimental-telescopes.md) |
 | `torchsky.experimental.tiles` | experimental | [reference](experimental-tiles.md) |
+| `torchsky.experimental.trailed` | experimental | [reference](experimental-trailed.md) |

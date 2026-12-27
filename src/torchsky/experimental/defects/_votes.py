@@ -4,21 +4,24 @@ Every pixel casts a bounded vote for a bright ridge through it, so no star outvo
 trail. The sum of the votes along every line proposes candidates. Each one is then judged
 on 36 parts of the chord that its line cuts from the detector, by their median: at least
 half of the chord must carry the light. A row of stars, a galaxy or a halo does not.
+
+Several images are searched at once. Their votes stay on the device of the images, and are
+read there for many lines in one step. The lines themselves are on the CPU.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 
 from ..._robust import MAD_TO_SIGMA
+from ...device import _to
 from ._background import Amplifiers
 from ._detector import bounded
 from ._radon import radon_levels
@@ -69,8 +72,15 @@ _VOTE = 3.0
 # pass, and the test of the chord removes them.
 _PROPOSED = 6.0
 # Proposals: the best of every block of this many offsets and shifts, so many per strip,
-# and so many per scale after the test.
-_BLOCK, _PER_STRIP, _PER_SCALE = 16, 6, 8
+# and so many per scale after the test, whose chords lie so many bins apart. Those with this
+# ratio over the whole chord, and light that is so even, go first.
+_BLOCK, _PER_STRIP, _PER_SCALE, _APART = 16, 6, 8, 14
+_WHOLE, _EVEN = 5.0, 0.35
+# Values of the tiles that are summed at once: on a CPU so few that they stay in its cache.
+_SUMMED, _SUMMED_CPU = 1 << 25, 1 << 18
+# A line that moves by less than this many pixels across, or by less than this share of its
+# length, cannot be told from a row or a column.
+_ALIGNED, _DRIFT = 6.0, 0.0025
 # Parts of a chord.
 _PARTS = 36
 # The strips lie on a grid, and a trail that begins and ends on the detector may lie half on
@@ -82,13 +92,8 @@ MEDIAN = 1.2533
 # Random chords that measure the chance level of a detector, and the scatter that the
 # statistic has on pure noise.
 _CHORDS, _NOISE = 300, 1.3
-
-
-class Votes(NamedTuple):
-    """Votes for a ridge through every bin, ``(H, W)`` each, with noise of about one."""
-
-    steep: Tensor  # for lines nearer to the columns: the ridge is taken across the rows
-    shallow: Tensor  # for lines nearer to the rows
+# Votes that are read at once.
+_READ = 1 << 24
 
 
 @dataclass(frozen=True)
@@ -161,52 +166,147 @@ def aligned(start: Point, end: Point, fwhm: float = 0.0) -> bool:
     """Whether a line drifts by less than its width from a detector row or column. Then it
     cannot be told from one."""
     dx, dy = abs(end[0] - start[0]), abs(end[1] - start[1])
-    return min(dx, dy) < max(6.0, 0.0025 * max(dx, dy), fwhm)
+    return min(dx, dy) < max(_ALIGNED, _DRIFT * max(dx, dy), fwhm)
 
 
 # ------------------------------------------------------------------ votes
 def binned(votes: Tensor, weight: Tensor, factor: int) -> tuple[Tensor, Tensor]:
-    """Sums of the votes and of their weights over bins of ``factor`` by ``factor``."""
-    area = factor * factor
-    both = (F.avg_pool2d(q[None, None], factor)[0, 0] * area for q in (votes, weight))
-    total, count = both
+    """Sums of the votes and of their weights over bins of ``factor`` by ``factor``, for
+    ``(I, H, W)`` images."""
+    total, count = (F.avg_pool2d(q, factor) * factor**2 for q in (votes, weight))
     return total, count
 
 
-def ridge_votes(
-    total: Tensor, count: Tensor, scale: Scale, amplifiers: Amplifiers
-) -> Votes:
-    """How much every bin stands above its two sides, bounded, in units of its noise.
+class Ridges:
+    """Votes for a bright ridge through every bin of ``I`` images, at several scales.
+
+    A vote says how far a bin stands above its two sides, bounded, in units of its noise.
+    There are two maps for each image and scale: one for lines nearer to the columns, where
+    the ridge is taken across the rows, and one for those nearer to the rows.
 
     Args:
-        total: ``(H, W)`` sums of the bounded residual over bins of :data:`BIN` pixels.
-        count: ``(H, W)`` number of usable pixels in them.
-        scale: bins and ridge.
+        total: ``(I, H, W)`` sums of the bounded residual over bins of :data:`BIN` pixels.
+        count: ``(I, H, W)`` number of usable pixels in them.
         amplifiers: columns of each amplifier, in pixels.
-
-    Returns:
-        The votes for both kinds of lines.
+        scales: bins and ridges.
     """
-    if scale.binning != BIN:
-        total, count = binned(total, count, scale.binning // BIN)
-    area = scale.binning**2
-    used = (count > 0.5 * area).to(total.dtype)
-    value = total / count.clamp_min(0.25 * area).sqrt() * used
-    # Columns, and the rows of each amplifier, are not trails.
-    value = _levelled(value, used, 0)
-    spans = [(a // scale.binning, b // scale.binning) for a, b in amplifiers]
-    value = torch.cat([_levelled(value[:, a:b], used[:, a:b], 1) for a, b in spans], 1)
-    used = used[:, : value.shape[1]]
-    kernel = _ridge(scale, value)
-    margin = kernel.numel() // 2
-    votes = []
-    for image, mask in ((value, used), (value.T, used.T)):
-        excess = (
-            F.conv1d(image[:, None], kernel[None, None], padding=margin)[:, 0] * mask
-        )
-        noise = MAD_TO_SIGMA * excess[::3, ::3].abs().median()
-        votes.append(bounded(excess / noise.clamp_min(1.0), _VOTE) * mask)
-    return Votes(votes[0], votes[1].T)
+
+    def __init__(
+        self,
+        total: Tensor,
+        count: Tensor,
+        amplifiers: Amplifiers,
+        scales: Sequence[Scale] = SCALES,
+    ) -> None:
+        self.images = len(total)
+        # Scales with the same bins and tiles share their searches: ``(2, S * I, H, W)``.
+        self.maps: list[tuple[list[Scale], Tensor]] = []
+        for size in dict.fromkeys(scale.binning for scale in scales):
+            same = [scale for scale in scales if scale.binning == size]
+            value, used = _on_bins(total, count, size, amplifiers)
+            votes = torch.stack([_votes(value, used, scale) for scale in same], 1)
+            self.maps.append((same, votes.flatten(1, 2)))
+
+    def propose(self) -> list[list[Candidate]]:
+        """The best lines of each image, each tested over its whole chord: at most eight per
+        scale, the best first, one per infinite line. Rows and columns of the detector are
+        left out."""
+        found: list[list[Candidate]] = [[] for _ in range(self.images)]
+        for scales, votes in self.maps:
+            size = scales[0].binning
+            layers, lines = _peaks(votes, scales[0])
+            verdict = _judged(votes, layers, lines)
+            whole, strip, steady, move = verdict.T
+            rank = torch.maximum(whole, 0.7 * strip)
+            rank += 1e6 * ((whole >= _WHOLE) & (steady >= _EVEN))
+            order = rank.argsort(descending=True, stable=True)
+            step = move[:, None] * (lines[:, 2:] - lines[:, :2])
+            ends = (lines + step.repeat(1, 2) + 0.5)[order] * size - 0.5
+            shape = (votes.shape[2] * size, votes.shape[3] * size)
+            kept = _different(ends, layers[order], votes.shape[1], shape, _APART * size)
+            places, table = ends.tolist(), verdict[order, :3].tolist()
+            for layer, some in enumerate(kept):
+                scale, image = divmod(layer, self.images)
+                for n in some:
+                    (xa, ya, xb, yb), (a, b, c) = places[n], table[n]
+                    found[image].append(
+                        Candidate((xa, ya), (xb, yb), a, b, c, scales[scale])
+                    )
+        return found
+
+    def judge(
+        self, places: Sequence[tuple[int, Scale]], lines: Sequence[tuple[Point, Point]]
+    ) -> list[tuple[float, float]]:
+        """For lines whose ends are in pixels: the signal-to-noise ratio over the whole
+        chord, and how even the light is along it.
+
+        Args:
+            places: image and scale of each line.
+            lines: their ends.
+        """
+        verdicts = [(0.0, 0.0)] * len(lines)
+        for votes, size, own, layers in self._by_map(places):
+            ends = torch.tensor([(*lines[n][0], *lines[n][1]) for n in own])
+            verdict = _judged(votes, layers, (ends + 0.5) / size - 0.5).tolist()
+            for n, (whole, _, steady, _) in zip(own, verdict, strict=True):
+                verdicts[n] = whole, steady
+        return verdicts
+
+    def chance_level(self, places: Sequence[tuple[int, Scale]]) -> list[float]:
+        """How much wider than on pure noise the ratio over a whole chord scatters.
+
+        It is measured on random chords. Crowded fields and an uneven sky raise it, and every
+        threshold with it, so that they hide faint trails rather than make false ones.
+
+        Args:
+            places: image and scale of each map to measure.
+
+        Returns:
+            One or more for each of them.
+        """
+        levels = [1.0] * len(places)
+        for votes, _, own, layers in self._by_map(places):
+            chords = _random_chords(votes.shape[2], votes.shape[3])
+            count = len(chords)
+            if count < _CHORDS // 3:
+                continue
+            layers = layers.repeat_interleave(count)
+            ratio = _judged(votes, layers, chords.repeat(len(own), 1))[:, 0]
+            ranked = ratio.view(len(own), count).sort(1).values
+            low, high = (ranked[:, int(q * count)] for q in (0.1587, 0.8413))
+            wider = ((high - low) / 2 / _NOISE).clamp_min(1.0).tolist()
+            for n, level in zip(own, wider, strict=True):
+                levels[n] = level
+        return levels
+
+    def _by_map(
+        self, places: Sequence[tuple[int, Scale]]
+    ) -> Iterator[tuple[Tensor, int, list[int], Tensor]]:
+        """The places on each of the maps: the votes, the size of their bins, which of the
+        places these are, and the layer of each."""
+        for scales, votes in self.maps:
+            own = [n for n, (_, scale) in enumerate(places) if scale in scales]
+            if own:
+                layers = [
+                    scales.index(scale) * self.images + image
+                    for image, scale in (places[n] for n in own)
+                ]
+                yield votes, scales[0].binning, own, torch.tensor(layers)
+
+
+def _on_bins(
+    total: Tensor, count: Tensor, size: int, amplifiers: Amplifiers
+) -> tuple[Tensor, Tensor]:
+    """Values with unit noise on bins of ``size`` pixels, and one where a bin is used.
+    Columns, and the rows of each amplifier, are not trails: their means are taken off."""
+    if size != BIN:
+        total, count = binned(total, count, size // BIN)
+    used = (count > 0.5 * size**2).to(total.dtype)
+    value = total / count.clamp_min(0.25 * size**2).sqrt() * used
+    value = _levelled(value, used, 1)
+    spans = [slice(a // size, b // size) for a, b in amplifiers]
+    value = torch.cat([_levelled(value[..., s], used[..., s], 2) for s in spans], 2)
+    return value, used[..., : value.shape[2]]
 
 
 def _levelled(value: Tensor, used: Tensor, dim: int) -> Tensor:
@@ -214,68 +314,48 @@ def _levelled(value: Tensor, used: Tensor, dim: int) -> Tensor:
     return value - total / used.sum(dim, keepdim=True).clamp_min(1) * used
 
 
-def _ridge(scale: Scale, like: Tensor) -> Tensor:
-    """Profile across a line: the mean of the ridge minus that of its sides, for unit noise."""
+def _votes(value: Tensor, used: Tensor, scale: Scale) -> Tensor:
+    """Both kinds of votes at one scale, ``(2, I, H, W)``."""
+    kernel = _ridge(scale, value.device, value.dtype)
+    votes = []
+    for image, mask in ((value, used), (value.mT, used.mT)):
+        rows = image.reshape(-1, 1, image.shape[2])
+        excess = F.conv1d(rows, kernel, padding=kernel.shape[2] // 2)
+        excess = excess.view(image.shape) * mask
+        noise = excess[:, ::3, ::3].abs().flatten(1).median(1).values
+        noise = (MAD_TO_SIGMA * noise).clamp_min(1.0)[:, None, None]
+        votes.append(bounded(excess / noise, _VOTE) * mask)
+    return torch.stack((votes[0], votes[1].mT))
+
+
+@lru_cache(maxsize=16)
+def _ridge(scale: Scale, device: torch.device, dtype: torch.dtype) -> Tensor:
+    """Profile across a line, ``(1, 1, K)``: the mean of the ridge minus that of its sides,
+    for unit noise."""
     side, middle = scale.side, scale.side + _GAP
-    kernel = like.new_full((2 * middle + scale.core,), -1 / (2 * side))
+    kernel = torch.full((2 * middle + scale.core,), -1 / (2 * side))
     kernel[side : side + 2 * _GAP + scale.core] = 0
-    core = like.new_ones(scale.core)
+    core = torch.ones(scale.core)
     core[0] = core[-1] = scale.taper
     kernel[middle : middle + scale.core] = core / core.sum()
-    return kernel / kernel.pow(2).sum().sqrt()
+    kernel = kernel / kernel.pow(2).sum().sqrt()
+    return _to(kernel[None, None], device, dtype)
 
 
 # ------------------------------------------------------------------ proposals
-def propose(votes: Votes, scale: Scale) -> list[Candidate]:
-    """The best lines of one scale, each tested over its whole chord.
+def _peaks(votes: Tensor, scale: Scale) -> tuple[Tensor, Tensor]:
+    """The strips whose sums stand out.
 
     Args:
-        votes: from :func:`ridge_votes` for the same scale.
-        scale: bins and tiles.
+        votes: ``(2, L, H, W)`` maps, see :class:`Ridges`.
+        scale: tiles and strips.
 
     Returns:
-        At most eight, the best first, one per infinite line. Rows and columns of the
-        detector are left out.
+        ``(N,)`` the layer that each strip is on, and ``(N, 4)`` its ends ``(x, y, x, y)``
+        in bins, on the CPU.
     """
-    lines = list(_peaks(votes, scale))
-    if not lines:
-        return []
-    verdicts = judge(torch.tensor(lines, device=votes.steep.device), votes).tolist()
-    size = scale.binning
-    found = []
-    for line, (whole, strip, steady, move) in zip(lines, verdicts, strict=True):
-        xa, ya, xb, yb = line
-        dx, dy = move * (xb - xa), move * (yb - ya)
-        start = enlarged((xa + dx, ya + dy), size)
-        end = enlarged((xb + dx, yb + dy), size)
-        found.append(Candidate(start, end, whole, strip, steady, scale))
-    found.sort(key=lambda c: (c.chord < 5 or c.steady < 0.35, -c.rank))
-    shape = (votes.steep.shape[0] * size, votes.steep.shape[1] * size)
-    kept: list[Candidate] = []
-    ends: list[tuple[Point, Point]] = []
-    for candidate in found:
-        if len(kept) >= _PER_SCALE:
-            break
-        if aligned(candidate.start, candidate.end):
-            continue
-        whole = chord(candidate.start, candidate.end, shape)
-        if whole is None or any(_apart(whole, o) < 14 * size for o in ends):
-            continue
-        kept.append(candidate)
-        ends.append(whole)
-    return kept
-
-
-def _apart(one: tuple[Point, Point], other: tuple[Point, Point]) -> float:
-    """Sum of the distances between the ends of two chords, in the better order."""
-    (a, b), (c, d) = one, other
-    return min(math.dist(a, c) + math.dist(b, d), math.dist(a, d) + math.dist(b, c))
-
-
-def _peaks(votes: Votes, scale: Scale) -> Iterator[tuple[float, float, float, float]]:
-    """Ends ``(x, y, x, y)`` in bins of the strips whose sums stand out."""
     side = scale.tile
-    rows, columns = votes.steep.shape
+    _, layers, rows, columns = votes.shape
 
     def starts(size: int) -> list[int]:
         last = max(size - side, 0)
@@ -283,48 +363,61 @@ def _peaks(votes: Votes, scale: Scale) -> Iterator[tuple[float, float, float, fl
             {min(o, last) for o in range(0, max(size - side // 4, 1), side * 5 // 8)}
         )
 
-    places = [(y, x) for y in starts(rows) for x in starts(columns)]
+    places = torch.tensor([(x, y) for y in starts(rows) for x in starts(columns)])
+    count = len(places)
     room = (0, max(side - columns, 0), 0, max(side - rows, 0))
-    steep, shallow = (F.pad(v, room) if any(room) else v for v in votes)
-    # Four images per tile, one for each quarter of the directions.
-    images = []
-    for y, x in places:
-        one = steep[y : y + side, x : x + side]
-        two = shallow[y : y + side, x : x + side].T
-        images += [one, one.flip(1), two, two.flip(1)]
-    stack = torch.stack(images)
-    lengths = _inverse_root_lengths(side, scale.first, stack.device, stack.dtype)
-    levels = radon_levels(stack, scale.first)
-    for (height, sums), inverse in zip(levels, lengths, strict=True):
-        score = sums * inverse
-        batch, strips, shifts, offsets = score.shape
-        across = offsets // _BLOCK
-        grid = score.view(batch * strips, shifts // _BLOCK, _BLOCK, offsets).amax(2)
-        grid = grid[..., : across * _BLOCK].unflatten(2, (across, _BLOCK)).amax(3)
-        best, block = grid.flatten(1).topk(_PER_STRIP, 1)
-        chosen = torch.nonzero(best > _PROPOSED)
-        strip, block = chosen[:, 0], block[chosen[:, 0], chosen[:, 1]]
-        # The place of the maximum within its block.
-        near = torch.arange(_BLOCK, device=score.device)
-        shift, offset = block // across * _BLOCK, block % across * _BLOCK
-        inside = score.view(batch * strips, shifts, offsets)[
-            strip[:, None, None],
-            shift[:, None, None] + near[:, None],
-            offset[:, None, None] + near,
-        ]
-        place = inside.flatten(1).argmax(1)
-        shift, offset = shift + place // _BLOCK, offset + place % _BLOCK - height
-        # One read for all of them, because a GPU stops at each.
-        for s, d, c in torch.stack((strip, shift, offset), 1).tolist():
-            image, number = divmod(s, strips)
-            y, x = places[image // 4]
-            ya, yb, xa, xb = number * height, (number + 1) * height - 1, c, c + d
-            if image % 2:
-                xa, xb = side - 1 - xa, side - 1 - xb
-            if image % 4 < 2:
-                yield xa + x, ya + y, xb + x, yb + y
-            else:
-                yield ya + x, xa + y, yb + x, xb + y
+    votes = F.pad(votes, room) if any(room) else votes
+    steep, shallow = torch.stack(
+        [votes[..., y : y + side, x : x + side] for x, y in places.tolist()], 2
+    )
+    # Four views of each tile, one for each quarter of the directions.
+    shallow = shallow.mT
+    views = torch.stack((steep, steep.flip(3), shallow, shallow.flip(3)), 2)
+    view, ends = _best_strips(views.flatten(0, 2), scale.first)
+    flipped, turned = view[:, None] % 2 > 0, view[:, None] % 4 > 1
+    ends[:, ::2] = torch.where(flipped, side - 1 - ends[:, ::2], ends[:, ::2])
+    ends = torch.where(turned, ends[:, [1, 0, 3, 2]], ends)
+    ends += places[view // 4 % count].repeat(1, 2)
+    return view // (4 * count), ends
+
+
+def _best_strips(views: Tensor, first: int) -> tuple[Tensor, Tensor]:
+    """The lines with the largest sums through every strip of ``(B, N, N)`` views, on the
+    CPU: ``(M,)`` the view of each, and ``(M, 4)`` its ends."""
+    side, device = views.shape[2], views.device
+    near = torch.arange(_BLOCK**2, device=device)
+    lengths = _inverse_root_lengths(side, first, device, views.dtype)
+    tables: dict[int, list[Tensor]] = {}
+    most = _SUMMED_CPU if device.type == "cpu" else _SUMMED
+    for some in views.split(max(most // side**2, 1)):
+        levels = radon_levels(some, first)
+        for (height, sums), inverse in zip(levels, lengths, strict=True):
+            score = (sums * inverse).flatten(0, 1)
+            strips, shifts, offsets = score.shape
+            across = offsets // _BLOCK
+            grid = score.view(strips, shifts // _BLOCK, _BLOCK, offsets).amax(2)
+            grid = grid[..., : across * _BLOCK].unflatten(2, (across, _BLOCK)).amax(3)
+            best, block = grid.flatten(1).topk(_PER_STRIP, 1)
+            # The place of the maximum within its block.
+            corner = (block // across * offsets + block % across) * _BLOCK
+            inside = corner[..., None] + near // _BLOCK * offsets + near % _BLOCK
+            inside = score.flatten(1).gather(1, inside.flatten(1)).view(inside.shape)
+            place = inside.argmax(2)
+            place = corner + place // _BLOCK * offsets + place % _BLOCK
+            table = torch.stack((best, place // offsets, place % offsets - height), 2)
+            tables.setdefault(height, []).append(table)
+    # One read for all of them, because a GPU stops at each.
+    joined = [torch.cat(some) for some in tables.values()]
+    table = torch.cat(joined).cpu().split([len(q) for q in joined])
+    found = []
+    for height, table in zip(tables, table, strict=True):
+        strip, rank = torch.nonzero(table[..., 0] > _PROPOSED, as_tuple=True)
+        _, shift, offset = table[strip, rank].double().T
+        top = strip % (side // height) * height
+        ends = (offset, top, offset + shift, top + height - 1)
+        found.append((strip // (side // height), torch.stack(ends, 1)))
+    view, lines = zip(*found, strict=True)
+    return torch.cat(view), torch.cat(lines)
 
 
 @lru_cache(maxsize=16)
@@ -339,99 +432,145 @@ def _inverse_root_lengths(
     return tuple(torch.where(n >= short, n.clamp_min(1).rsqrt(), 0.0) for n in counts)
 
 
+def _different(
+    ends: Tensor, layers: Tensor, count: int, shape: tuple[int, int], least: float
+) -> list[list[int]]:
+    """The first lines of each layer, at most eight, whose chords lie apart. Rows and columns
+    of the detector are left out.
+
+    Args:
+        ends: ``(N, 4)`` ends ``(x, y, x, y)`` of the lines in pixels, the best line first.
+        layers: ``(N,)`` the layer of each.
+        count: number of layers.
+        shape: rows and columns of the detector.
+        least: distance between the ends of two chords, summed over both.
+
+    Returns:
+        For each layer the numbers of its lines.
+    """
+    start, way = ends[:, :2], ends[:, 2:] - ends[:, :2]
+    across, along = way.abs().aminmax(dim=1)
+    left = across >= (_DRIFT * along).clamp_min(_ALIGNED)
+    # The part of each line that lies on the detector, see :func:`chord`.
+    furthest = ends.new_tensor([shape[1] - 1, shape[0] - 1])
+    cuts = torch.stack((-start / way, (furthest - start) / way))
+    low, high = cuts.amin(0).amax(1), cuts.amax(0).amin(1)
+    left &= low < high
+    chords = torch.stack((start + low[:, None] * way, start + high[:, None] * way), 1)
+    number, none = torch.arange(len(ends)), len(ends)
+    kept: list[list[int]] = [[] for _ in range(count)]
+    for _ in range(_PER_SCALE):
+        if not bool(left.any()):
+            break
+        best = torch.full((count,), none)
+        best.scatter_reduce_(0, layers[left], number[left], "amin")
+        for some, n in zip(kept, best.tolist(), strict=True):
+            if n < none:
+                some.append(n)
+        other = chords[best.clamp_max(none - 1)[layers]]
+        same, turned = ((chords - o).norm(dim=2).sum(1) for o in (other, other.flip(1)))
+        left &= torch.minimum(same, turned) >= least
+    return kept
+
+
 # ------------------------------------------------------------------ test of the chord
-def judge(lines: Tensor, votes: Votes) -> Tensor:
+def _judged(votes: Tensor, layers: Tensor, lines: Tensor) -> Tensor:
     """Robust signal-to-noise ratio of lines over their whole chord, and how even they are.
 
     Args:
-        lines: ``(N, 4)`` ends ``(x, y, x, y)`` in bins. They set the direction and the
-            strip; the chord goes on to the borders of the detector.
-        votes: from :func:`ridge_votes`.
+        votes: ``(2, L, H, W)`` maps, see :class:`Ridges`.
+        layers: ``(N,)`` which of the ``L`` layers each line is on, on the CPU.
+        lines: ``(N, 4)`` ends ``(x, y, x, y)`` in bins, on the CPU. They set the direction
+            and the strip; the chord goes on to the borders of the detector.
 
     Returns:
-        ``(N, 4)``: the ratio over the chord, that over the strip, the median of the parts
-        over their 85th percentile, once their own noise is taken out, and how far the strip
-        moved along the line, as a share of the way from its first end to its second.
+        ``(N, 4)`` on the CPU: the ratio over the chord, that over the strip, the median of
+        the parts over their 85th percentile, once their own noise is taken out, and how far
+        the strip moved along the line, as a share of the way from its first end to its
+        second.
     """
-    dx, dy = lines[:, 2] - lines[:, 0], lines[:, 3] - lines[:, 1]
-    steep = dy.abs() >= dx.abs()
-    result = torch.zeros(len(lines), 4, device=lines.device)
-    for kind, image in ((True, votes.steep), (False, votes.shallow.T)):
-        chosen = torch.nonzero(steep == kind)[:, 0]
-        if len(chosen):
-            # Along the line ("major") and across it ("minor").
-            order = (1, 0, 3, 2) if kind else (0, 1, 2, 3)
-            ends = [lines[chosen, k] for k in order]
-            result[chosen] = _judge(ends, image).to(result.dtype)
-    return result
-
-
-def _judge(ends: list[Tensor], image: Tensor) -> Tensor:
-    major0, minor0, major1, minor1 = ends
-    length, width = image.shape
+    if not len(lines):
+        return torch.zeros(0, 4, dtype=torch.float64)
+    _, many, rows, columns = votes.shape
+    x0, y0, x1, y1 = lines.double().T
+    steep = (y1 - y0).abs() >= (x1 - x0).abs()
+    # Along the line ("major") and across it ("minor").
+    major0, minor0 = torch.where(steep, y0, x0), torch.where(steep, x0, y0)
+    major1, minor1 = torch.where(steep, y1, x1), torch.where(steep, x1, y1)
     slope = (minor1 - minor0) / (major1 - major0)
-    row = torch.arange(length, device=image.device)
-    column = (minor0[:, None] + slope[:, None] * (row - major0[:, None])).round().long()
-    inside = (column >= 0) & (column < width)
-    first = torch.where(inside, row, length).amin(1)
-    last = torch.where(inside, row, -1).amax(1)
-    size = (last - first + 1).clamp_min(1)
-    part = (row - first[:, None]) * _PARTS // size[:, None].clamp_min(_PARTS * 2)
-    part = part.clamp(0, _PARTS - 1)
-    vote = image[row.expand_as(column), column.clamp(0, width - 1)] * inside
-
-    def gathered(x: Tensor) -> Tensor:
-        x = x.to(image.dtype)
-        return x.new_zeros(len(slope), _PARTS).scatter_add_(1, part, x)
-
-    count = gathered(inside)
-    score = gathered(vote) / count.clamp_min(1).sqrt()
-    full = count > 1
-
-    def median(parts: Tensor) -> Tensor:
-        return torch.where(parts, score, torch.nan).nanmedian(1).values
-
-    def ratio(parts: Tensor) -> Tensor:
-        return median(parts) * parts.sum(1).clamp_min(1).sqrt() / MEDIAN
-
+    origin = minor0 - slope * major0
+    length, width = torch.where(steep, rows, columns), torch.where(steep, columns, rows)
+    # The first row, or column, of the chord and the last one.
+    cuts = torch.stack(((-0.5 - origin) / slope, (width - 0.5 - origin) / slope))
+    first = cuts.amin(0).ceil().clamp_min(0).minimum(length)
+    last = cuts.amax(0).floor().minimum(length - 1)
+    size = (last - first + 1).clamp_min(0)
+    # No strip slides over the end of the chord, where it would be a shorter one.
     low, high = torch.minimum(major0, major1), torch.maximum(major0, major1)
-
-    def over(move: Tensor) -> Tensor:
-        """The ratio over the strip after a move by so many rows."""
-        near, far = (low + move)[:, None] - 1, (high + move)[:, None] + 1
-        covered = gathered(inside & (row >= near) & (row <= far))
-        return torch.nan_to_num(ratio(full & (covered >= 0.6 * count.clamp_min(1))))
-
-    moved = torch.zeros_like(slope)
-    strip = over(moved)
-    least = (_BETTER * strip).clamp_min(_PROPOSED)  # none slides on noise
-    for share in _SLIDES:
-        # No strip slides over the end of the chord, where it would be a shorter one.
-        move = (share * (high - low)).minimum(last - high).maximum(first - low)
-        other = over(move)
-        better = other > torch.maximum(least, strip)
-        strip = torch.where(better, other, strip)
-        moved = torch.where(better, move, moved)
-    middle = median(full)
-    high_end = torch.where(full, score, torch.nan).nanquantile(0.85, 1) - 1.04
-    steady = middle / torch.maximum(high_end, middle.clamp_min(0.5))
-    verdict = (ratio(full), strip, steady, moved / (major1 - major0))
-    return torch.nan_to_num(torch.stack(verdict, 1))
+    moves = torch.tensor(_SLIDES)[:, None] * (high - low)
+    moves = moves.minimum(last - high).maximum(first - low)
+    moves = F.pad(moves, (0, 0, 1, 0))  # the first one stays where it is
+    near, far = (low + moves - 1 - first).ceil(), (high + moves + 1 - first).floor()
+    # Where the votes for the first place on each chord are, and the steps along and across.
+    along, across = torch.where(steep, columns, 1), torch.where(steep, 1, columns)
+    start = (layers + many * ~steep) * (rows * columns) + first.long() * along
+    whole = torch.stack((start, along, across, size.long()), 1)
+    real = torch.stack((origin + slope * first, slope, *near, *far), 1).float()
+    # Chords of about the same length are read together.
+    order, longest = size.argsort(), max(int(size.max()), 1)
+    tables = [
+        _statistics(votes, whole[some], real[some], max(int(size[some[-1]]), 1))
+        for some in order.split(max(_READ // longest, 1))
+    ]
+    verdict = torch.empty(len(lines), 4, dtype=torch.float64)
+    verdict[order] = torch.cat(tables).cpu().double()
+    slid = moves.gather(0, verdict[None, :, 3].long())[0]
+    verdict[:, 3] = slid / (major1 - major0)
+    return verdict
 
 
-def chance_level(votes: Votes) -> float:
-    """How much wider than on pure noise the ratio of :func:`judge` scatters here.
+def _statistics(votes: Tensor, whole: Tensor, real: Tensor, longest: int) -> Tensor:
+    """What :func:`_judged` tells of some chords, but with the number of the slide."""
+    whole, real = whole.to(votes.device), real.to(votes.device)
+    start, along, across, size = whole.T[..., None]
+    origin, slope, *ends = real.T[..., None]
+    near, far = torch.stack(ends).chunk(2)
+    step = torch.arange(longest, device=votes.device)
+    place = (origin + slope * step).round().long() * across + along * step + start
+    # Beyond the end of a chord any vote will do, because it does not count.
+    vote = votes.reshape(-1)[place.clamp_(0, votes.numel() - 1)]
+    edges = torch.arange(_PARTS + 1, device=votes.device) * size.clamp_min(2 * _PARTS)
+    edges = ((edges + _PARTS - 1) // _PARTS).minimum(size)
+    begin, end = edges[:, :-1], edges[:, 1:]
+    # In double precision, where there is one, these sums are exact. So two lines through the
+    # same bins get the same number, whatever lies before them.
+    wide = torch.float32 if votes.device.type == "mps" else torch.float64
+    total = vote.cumsum(1, dtype=wide).gather(1, (end - 1).clamp_min(0))
+    total = (total - F.pad(total[:, :-1], (1, 0))).to(vote.dtype)
+    count = end - begin
+    score, full = total / count.clamp_min(1).sqrt(), count > 1
+    # The parts of the whole chord, and those on the strip after each slide.
+    covered = far.minimum(end - 1) - near.maximum(begin) + 1
+    parts = torch.cat((full[None], full & (covered >= 0.6 * count)))
+    middle = torch.where(parts, score, torch.nan).nanmedian(2).values
+    ratio = middle * parts.sum(2).clamp_min(1).sqrt() / MEDIAN
+    ratio = torch.nan_to_num(ratio)
+    # None slides on noise.
+    best, which = ratio[2:].max(0)
+    better = best > (_BETTER * ratio[1]).clamp_min(_PROPOSED)
+    strip, which = (
+        torch.where(better, best, ratio[1]),
+        torch.where(better, which + 1, 0),
+    )
+    high = torch.where(full, score, torch.nan).nanquantile(0.85, 1) - 1.04
+    steady = middle[0] / torch.maximum(high, middle[0].clamp_min(0.5))
+    return torch.stack((ratio[0], strip, torch.nan_to_num(steady), which), 1)
 
-    It is measured on random chords. Crowded fields and an uneven sky raise it, and every
-    threshold with it, so that they hide faint trails rather than make false ones.
 
-    Args:
-        votes: from :func:`ridge_votes`.
-
-    Returns:
-        One or more.
-    """
-    rows, columns = votes.steep.shape
+@lru_cache(maxsize=16)
+def _random_chords(rows: int, columns: int) -> Tensor:
+    """Lines through random places in random directions: ``(M, 4)`` ends of their chords, if
+    these are not too short and not along the rows or the columns."""
     draw = torch.rand(4 * _CHORDS, 3, generator=torch.Generator().manual_seed(1))
     angle, x, y = draw[:, 0] * math.pi, draw[:, 1] * columns, draw[:, 2] * rows
     lines = []
@@ -444,9 +583,4 @@ def chance_level(votes: Votes) -> float:
             lines.append((x0, y0, x1, y1))
         if len(lines) == _CHORDS:
             break
-    if len(lines) < _CHORDS // 3:
-        return 1.0
-    where = torch.tensor(lines, device=votes.steep.device, dtype=torch.float32)
-    ranked = judge(where, votes)[:, 0].sort().values
-    low, high = (ranked[int(q * len(lines))] for q in (0.1587, 0.8413))
-    return max(1.0, float(high - low) / 2 / _NOISE)
+    return torch.tensor(lines).view(-1, 4)

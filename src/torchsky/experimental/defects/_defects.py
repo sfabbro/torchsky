@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from itertools import compress
@@ -14,7 +14,14 @@ from torch import Tensor
 
 from ...quality import DEFAULT_ZERO_WEIGHT_BITS, QualityBit
 from ._axes import find_column_trails, find_row_trails
-from ._background import Amplifiers, Background, measure_background
+from ._background import (
+    Amplifiers,
+    Background,
+    check_image,
+    measure_sky,
+    usable_pixels,
+)
+from ._crosstalk import CrosstalkLight
 from ._detector import (
     FLAGGED,
     SAMPLED,
@@ -32,6 +39,7 @@ from ._fit import NARROW, Line
 from ._network import STEPS, CompiledNetwork, DefectNetwork, packed
 from ._trails import (
     VOTE,
+    Search,
     fills_wells,
     find_full_trails,
     find_lines,
@@ -40,11 +48,11 @@ from ._trails import (
     with_light,
 )
 
-# The sky is measured on cells of this many pixels, so an image needs one at least. Every
-# amplifier has a sky of its own, for which a cell needs so many columns.
-_SMALLEST, _NARROWEST = 128, 32
-# Light of a trail below this share of the noise of a pixel is not flagged. It stays in
-# the model.
+# Every amplifier has a sky of its own, for which a cell needs so many columns.
+_NARROWEST = 32
+# Light of a trail or of crosstalk below this share of the noise of a pixel is not flagged. It
+# stays in the model. Where the error of crosstalk is larger than that, the pixel does not
+# count in the search for columns, rows and trails.
 _VISIBLE = 0.3
 # Error of the offset of a faint column, as a share of it.
 _COLUMN_ERROR = 0.3
@@ -52,6 +60,8 @@ _COLUMN_ERROR = 0.3
 # fifth of that light, then a fifth of the rest. The same is done for trails that lie closer
 # to each other than so many pixels, and each is measured without the light of the others.
 _AGAIN, _BESIDE = 2, 100.0
+# Images that are searched side by side on a GPU.
+_TOGETHER = 8
 
 
 @dataclass(frozen=True)
@@ -102,16 +112,17 @@ class Detector:
 
 @dataclass(frozen=True, eq=False)
 class Defects:
-    """What is wrong with the pixels of an image, and what trails add to them.
+    """What is wrong with the pixels of an image, and what trails and crosstalk add to them.
 
     The image itself is never changed. A fit can leave the flagged pixels out
     (:meth:`ivar`), count them by how likely they are to be good (``soft=True``), or keep
-    those under a trail and fit its light along with the sky (:meth:`mean` and
-    :meth:`variance`).
+    those under a trail or a copy of a star and fit that light along with the sky
+    (:meth:`mean` and :meth:`variance`).
 
     Args:
         bits: ``(H, W)`` unsigned bytes, the sum of :class:`~torchsky.quality.QualityBit`
-            values: ``BAD_PIXEL``, ``SATURATED``, ``COSMIC_RAY`` and ``STREAK``.
+            values: ``BAD_PIXEL``, ``SATURATED``, ``COSMIC_RAY``, ``STREAK`` and
+            ``CROSSTALK``.
         packed_log_odds: ``(H, W)`` signed bytes: log odds that the pixel is a cosmic ray or
             a bad one, in steps of 1/16 and up to eight either way.
         background: level and noise of the sky, against which the defects were found. They
@@ -123,6 +134,7 @@ class Defects:
         columns: detector columns that stand off their neighbours.
         rows: ``(A, H)`` offsets of the rows of each amplifier, in units of the noise of the
             sky, ``None`` if there are none to speak of. They are not flagged.
+        crosstalk: light of other amplifiers that was given to :func:`find_defects`.
     """
 
     bits: Tensor
@@ -133,6 +145,7 @@ class Defects:
     lines: tuple[Line, ...]
     columns: tuple[Column, ...]
     rows: Tensor | None
+    crosstalk: CrosstalkLight | None = None
 
     @property
     def trails(self) -> tuple[Line, ...]:
@@ -144,7 +157,7 @@ class Defects:
         return self.packed_log_odds.to(torch.float32) / STEPS
 
     def mean(self, *, rows: bool = False) -> Tensor:
-        """What trails and faint columns are expected to add to each pixel.
+        """What trails, crosstalk and faint columns are expected to add to each pixel.
 
         Args:
             rows: whether to add the offsets of the rows too.
@@ -158,6 +171,8 @@ class Defects:
         for column in self._faint_columns():
             run = slice(column.first, column.last)
             total[run, column.x] += column.level * noise[run, column.x]
+        if (light := self.crosstalk) is not None:
+            total[light.rows, light.columns] += light.mean
         if rows and self.rows is not None:
             for (first, last), offset in zip(
                 self.background.amplifiers, self.rows, strict=True
@@ -191,6 +206,8 @@ class Defects:
             run = slice(column.first, column.last)
             error = _COLUMN_ERROR * column.level * noise[run, column.x]
             total[run, column.x] += error**2
+        if (light := self.crosstalk) is not None:
+            total[light.rows, light.columns] += light.variance
         return total
 
     def ivar(
@@ -206,8 +223,9 @@ class Defects:
             image: ``(H, W)`` data for the photon noise, see :meth:`variance`.
             soft: whether to weigh each pixel by the probability that it is neither a cosmic
                 ray nor bad, rather than leave out those above the threshold.
-            ignore: the bits that leave a pixel out. Without ``STREAK`` the pixels under a
-                trail stay, for a fit that takes :meth:`mean` into account.
+            ignore: the bits that leave a pixel out. Without ``STREAK`` and ``CROSSTALK`` the
+                pixels under a trail or a copy of a star stay, for a fit that takes
+                :meth:`mean` into account.
 
         Returns:
             ``(H, W)`` in the unit of the data to the power of minus two.
@@ -221,8 +239,8 @@ class Defects:
     def restored(self, image: Tensor) -> tuple[Tensor, Tensor]:
         """The image as it might be without its defects, for tools that take no mask.
 
-        The light of trails and of faint columns is subtracted. Cosmic rays and bad pixels
-        give way to the best guess from the pixels around them, which the blur of the stars
+        The light of trails, crosstalk and faint columns is subtracted. Cosmic rays and bad
+        pixels give way to the best guess from the pixels around them, which the blur of the stars
         and the noise determine; the error of the guess is measured on good stars of the
         same image.
 
@@ -280,7 +298,8 @@ class Defects:
             New defects. These are not changed.
         """
         bits = self.bits & (255 - int(QualityBit.STREAK))
-        changed = replace(self, lines=tuple(lines), bits=bits)
+        lines = tuple(line._on(bits.device) for line in lines)
+        changed = replace(self, lines=lines, bits=bits)
         if not changed.trails:
             return changed
         noise = self.background.noise()
@@ -307,6 +326,7 @@ def find_defects(
     detector: Detector,
     *,
     mask: Tensor | None = None,
+    crosstalk: CrosstalkLight | None = None,
     network: DefectNetwork | CompiledNetwork | None = None,
     fwhm: float | None = None,
     threshold: float = 0.5,
@@ -324,7 +344,10 @@ def find_defects(
             columns.
         detector: its gain, full well and amplifiers.
         mask: ``(H, W)`` Boolean, ``True`` for the values to use. The others are flagged as
-            bad pixels, and so are those that are not finite.
+            bad pixels, and so are those that are not finite, blocks of 16 by 16 pixels or
+            more that hold one value, and an amplifier that shows no sky.
+        crosstalk: light of other amplifiers, from :func:`crosstalk_light`. Without it the
+            copy of a bright star passes for a star, or for bad pixels if it is dark.
         network: the network to use. If not given, the one that comes with the package.
         fwhm: width of the stars in pixels. If not given it is measured.
         threshold: probability from which a pixel is flagged as a cosmic ray or a bad one.
@@ -334,21 +357,127 @@ def find_defects(
         The defects, on the device of the image.
 
     Raises:
-        ValueError: if the image or the mask has the wrong shape, or if an argument is out of
-            range.
+        ValueError: if the image or the mask has the wrong shape, if the crosstalk is one of a
+            larger image, or if an argument is out of range.
         TypeError: if the mask is not Boolean.
     """
-    _check(image, mask, fwhm, threshold)
-    data = image.to(torch.float32)
+    steps = _steps(image, detector, mask, crosstalk, network, fwhm, threshold, trails)
+    return _finished([steps])[0]
+
+
+@torch.no_grad()
+def find_defects_many(
+    images: Sequence[Tensor],
+    detectors: Sequence[Detector],
+    *,
+    masks: Sequence[Tensor | None] | None = None,
+    crosstalk: Sequence[CrosstalkLight | None] | None = None,
+    network: DefectNetwork | CompiledNetwork | None = None,
+    fwhm: float | None = None,
+    threshold: float = 0.5,
+    trails: bool = True,
+    together: int | None = None,
+) -> list[Defects]:
+    """Find the defects of several images, such as those of all detectors of an exposure.
+
+    It finds what :func:`find_defects` finds on each of them. On a GPU it is faster: the
+    search for trails consists of many small steps, which take longer to hand to a GPU than
+    to do, and images that are searched side by side share them.
+
+    Args:
+        images: ``(H, W)`` each, see :func:`find_defects`. They may differ in shape.
+        detectors: the detector of each.
+        masks: the mask of each, ``None`` for one without.
+        crosstalk: the light of other amplifiers on each, as :func:`crosstalk_light` gives it.
+        network: the network to use for all of them.
+        fwhm: width of the stars in pixels, if it is known and the same on all of them. If
+            not given it is measured on each.
+        threshold: probability from which a pixel is flagged as a cosmic ray or a bad one.
+        trails: whether to look for trails.
+        together: number of images that are searched side by side. If not given, one on a CPU,
+            where more of them gain nothing, and eight on a GPU. Of 4612 x 2048 pixels, one
+            needs 2 GB of its memory and each further one half a GB.
+
+    Returns:
+        The defects of each image, on its device.
+
+    Raises:
+        ValueError: if the lists differ in length, if ``together`` is not positive, or as for
+            :func:`find_defects`.
+        TypeError: if a mask is not Boolean.
+    """
+    count = len(images)
+    masks = [None] * count if masks is None else masks
+    crosstalk = [None] * count if crosstalk is None else crosstalk
+    if not count == len(detectors) == len(masks) == len(crosstalk):
+        raise ValueError(
+            "images, detectors, masks and crosstalk must have the same length"
+        )
+    if together is None:
+        together = _TOGETHER if any(i.device.type != "cpu" for i in images) else 1
+    if together < 1:
+        raise ValueError("together must be positive")
+    jobs = list(zip(images, detectors, masks, crosstalk, strict=True))
+    for image, detector, mask, light in jobs:
+        _check(image, mask, light, fwhm, threshold)
+        detector.spans(image.shape[1])
+    steps = [_steps(*job, network, fwhm, threshold, trails) for job in jobs]
+    return _finished(steps, together)
+
+
+def _finished(
+    steps: Sequence[Generator[Search, list[Line], Defects]], together: int = 1
+) -> list[Defects]:
+    """Take the steps for some images, and search them for trails side by side. The steps for
+    an image begin when there is room for it, so few images are in memory at a time."""
+    numbers: dict[Search, int] = {}
+    found: dict[int, Defects] = {}
+
+    def searches() -> Iterator[Search]:
+        for number, image in enumerate(steps):
+            try:
+                numbers[search := next(image)] = number
+            except StopIteration as end:
+                found[number] = end.value
+            else:
+                yield search
+
+    for search in find_lines(searches(), together):
+        number = numbers.pop(search)
+        try:
+            steps[number].send(search.lines)
+        except StopIteration as end:
+            found[number] = end.value
+    return [found[number] for number in range(len(steps))]
+
+
+def _steps(
+    image: Tensor,
+    detector: Detector,
+    mask: Tensor | None,
+    crosstalk: CrosstalkLight | None,
+    network: DefectNetwork | CompiledNetwork | None,
+    fwhm: float | None,
+    threshold: float,
+    trails: bool,
+) -> Generator[Search, list[Line], Defects]:
+    """The steps of :func:`find_defects`. The search for trails is left to the caller, who
+    may have several images for it, and sends the lines back."""
+    _check(image, mask, crosstalk, fwhm, threshold)
+    values = data = image.to(torch.float32)
     amplifiers = detector.spans(data.shape[1])
-    good = torch.isfinite(data)
-    if mask is not None:
-        good = good & mask
-    background = measure_background(data, good, amplifiers)
-    residual = _in_noise(data, good, background)
+    good, full = usable_pixels(values, mask, detector.saturation)
+    if crosstalk is not None:
+        place = (crosstalk.rows, crosstalk.columns)
+        data = data.index_put(place, -crosstalk.mean, accumulate=True)
+    background, good = measure_sky(data, good, full, amplifiers)
+    residual = _in_noise(data, good, background, crosstalk)
     # Rules. The pixels of a dark column or row tell on it, so dead ones go last.
-    wells, bleeds = saturation(data, good, detector.saturation, residual)
-    weight = (good & ~bleeds).to(residual.dtype)
+    wells, bleeds = saturation(values, good, detector.saturation, residual)
+    sure = torch.ones_like(good)
+    if crosstalk is not None:
+        sure[place] = crosstalk.variance.sqrt() < _VISIBLE * background.noise()[place]
+    weight = (good & sure & ~bleeds).to(residual.dtype)
     dead = dead_pixels(residual, good)
     electrons = detector.gain * background.typical_noise()
     if fwhm is None:
@@ -359,7 +488,7 @@ def find_defects(
     lines: list[Line] = []
     apart = torch.ones_like(weight)  # zero near a trail that fills the wells
     if trails:
-        known = (good & ~dead).to(residual.dtype)
+        known = (good & sure & ~dead).to(residual.dtype)
         lines = find_full_trails(residual, known, wells, amplifiers)
         for line in lines:
             take_out(line, apart)
@@ -394,7 +523,7 @@ def find_defects(
     bits |= (hits & (residual <= 0)).to(torch.uint8) * int(QualityBit.BAD_PIXEL)
     # Trails, on rows made level.
     if trails:
-        usable = good & ~(off | hits)
+        usable = good & sure & ~(off | hits)
         weight = (usable & ~(bleeds & (apart > 0))).to(residual.dtype)
 
         def levelled(residual: Tensor) -> Tensor:
@@ -404,9 +533,7 @@ def find_defects(
             return residual
 
         residual = levelled(residual)
-        lines = find_lines(
-            residual, weight, amplifiers, stars=fwhm, wells=wells, known=lines
-        )
+        lines = yield Search(residual, weight, amplifiers, fwhm, wells, lines)
         # A flare may fill the wells on a short part of the chord.
         flares = [line.kind == "trail" and fills_wells(wells, line) for line in lines]
         if any(flares):
@@ -419,15 +546,21 @@ def find_defects(
             # A wide trail, or many of them, fill enough of the cells of the sky to raise it,
             # which takes a part of their light. So the sky is measured without that light.
             others = data - _light(compress(lines, again), background.noise())
-            background = measure_background(others, good, amplifiers)
-            residual = levelled(_in_noise(data, good, background))
+            background, _ = measure_sky(others, good, full, amplifiers)
+            residual = levelled(_in_noise(data, good, background, crosstalk))
             lines = _apart(residual, weight, lines, again)
         for line in lines:
             if line.kind == "ray" and (light := line.light) is not None:
                 seen = light.mean > _VISIBLE
                 ray = int(QualityBit.COSMIC_RAY)
                 bits[light.rows[seen], light.columns[seen]] |= ray
-    found = Defects(bits, odds, background, detector.gain, fwhm, (), columns, rows)
+    if crosstalk is not None:
+        seen = crosstalk.mean.abs() > _VISIBLE * background.noise()[place]
+        copy = int(QualityBit.CROSSTALK)
+        bits[crosstalk.rows[seen], crosstalk.columns[seen]] |= copy
+    found = Defects(
+        bits, odds, background, detector.gain, fwhm, (), columns, rows, crosstalk
+    )
     return found.with_lines(tuple(lines))
 
 
@@ -474,22 +607,33 @@ def _light(lines: Iterable[Line], noise: Tensor) -> Tensor:
     return total
 
 
-def _in_noise(data: Tensor, good: Tensor, background: Background) -> Tensor:
+def _in_noise(
+    data: Tensor,
+    good: Tensor,
+    background: Background,
+    crosstalk: CrosstalkLight | None,
+) -> Tensor:
     """Data minus sky in units of its noise, zero where there is no value."""
-    residual = (data - background.level()).div_(background.noise())
+    noise = background.noise()
+    if crosstalk is not None:
+        place = (crosstalk.rows, crosstalk.columns)
+        noise[place] = (noise[place] ** 2 + crosstalk.variance).sqrt()
+    residual = (data - background.level()).div_(noise)
     return residual.masked_fill_(~good, 0.0)
 
 
 def _check(
-    image: Tensor, mask: Tensor | None, fwhm: float | None, threshold: float
+    image: Tensor,
+    mask: Tensor | None,
+    crosstalk: CrosstalkLight | None,
+    fwhm: float | None,
+    threshold: float,
 ) -> None:
-    if image.ndim != 2 or min(image.shape) < _SMALLEST:
-        raise ValueError(f"image must be (H, W) with at least {_SMALLEST} of each")
-    if mask is not None:
-        if mask.shape != image.shape:
-            raise ValueError("mask must have the shape of image")
-        if mask.dtype != torch.bool:
-            raise TypeError("mask must be Boolean, True for the values to use")
+    check_image(image, mask)
+    if crosstalk is not None and len(crosstalk.rows):
+        last = (int(crosstalk.rows.max()), int(crosstalk.columns.max()))
+        if last[0] >= image.shape[0] or last[1] >= image.shape[1]:
+            raise ValueError("crosstalk must be the light on this image")
     if fwhm is not None and not (math.isfinite(fwhm) and fwhm > 0):
         raise ValueError("fwhm must be finite and positive")
     if not 0 < threshold < 1:

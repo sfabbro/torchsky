@@ -22,7 +22,7 @@ from ...quality import DEFAULT_ZERO_WEIGHT_BITS
 from ...wcs.alignment import TangentPlaneFrame
 from ...wcs.core import _sky_wcs
 from ._defects import Defects
-from ._fit import NARROW, OFFSETS, Line, fit_line
+from ._fit import NARROW, OFFSETS, Line, Start, fit_lines
 from ._light import measure_light
 from ._trails import hugs_border, same_line, short_and_even, take_out
 from ._votes import Point, chord, distance
@@ -368,12 +368,10 @@ def _fit_crossing(residual: Tensor, weight: Tensor, place: _Crossing) -> Line | 
     width = max(place.fwhm, 3.0)
     # The first round of the fit looks as far as a piece may lie from the trail.
     step = (_NEAR + width / 2) / OFFSETS * 6 / width
-    here = fit_line(
-        residual,
-        weight,
-        place.start,
-        place.end,
-        fwhm=width,
+    (here,) = fit_lines(
+        residual[None],
+        weight[None],
+        [Start(0, place.start, place.end, width)],
         reach=40 if width < NARROW else max(100, int(2.4 * width)),
         segment=32 if length > _LONG else 12,
         steps=(step, step / 2, step / 4),
