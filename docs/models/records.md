@@ -160,7 +160,7 @@ record = gather(exposures, target)
 - **More exposures than fit in memory:** open one file at a time with
   `gather((e for f in files for e in open_exposures(f, "blurs", target=target)), target)`.
 - **Shapes, or exposures from different places of a detector:** with `modes=3` the blur of
-  JWST and Hubble [changes over the detector](#a-blur-that-changes-over-the-detector).
+  JWST, Hubble and WISE [changes over the detector](#a-blur-that-changes-over-the-detector).
 - **The classical way too:** [`coadd`](../maps/coadds.md) and the other functions of
   `torchsky.map` take these exposures as they are. `coadd(exposures, target,
   kernel="drizzle_square")` drizzles what `gather(exposures, target)` gathers.
@@ -407,6 +407,12 @@ record = gather(exposures, target, sky=sky)
   the first two on every exposure: Euclid's are right to about 0.01 arcseconds, XMM's to one.
   For exposures of your own, give them to `Exposure` or to the call. The pointing has no
   default.
+- **Only clear light has a vote.** A sky holds a part of the noise of its own exposures, more
+  of it with `Positive` than with `Learned`. This noise would hold each exposure where it
+  stands, and one with more noise than it states would look brighter in every round. So light
+  says where an exposure points and how bright it is only where it stands out of the noise of
+  this exposure. Where none does, the pointing and the gain stay as they are, and the errors
+  in the table say how little is known.
 - **The mean gain of a band stays at one.** A sky follows a part of the noise of its own
   exposures, so all of them look a little too bright beside it. Say `reference=True` if the
   sky was made without them and has the right brightness.
@@ -663,6 +669,18 @@ states these numbers:
 | Euclid VIS | 1.1% | 100 |
 | Euclid NISP | 0.8% | 300 |
 | WISE | 0.5% | 88 |
+
+It adds how much the blur changes over the detector, if one blur stands for all of it. The
+public tables tell this themselves: their mean gets the light of a star wrong by 0.8 to 3.4%,
+depending on the camera and the filter, and with `modes=5` only 0.1 to 0.3% are left. The 68
+brightest sources in three exposures of Hubble's infrared camera agree. Their light is wrong
+by 1.5% with the mean, where 2.1% are stated, and by 1.2% with five modes, where 1.3% are. A
+blur that [`measure_psf`](measure-psf.md) finds states its error as well.
+
+An error that is new in every exposure is not in these numbers. In single frames of WISE the
+light of bright stars is off by 2 to 3%, with any blur and [by its archive's own
+account](https://irsa.ipac.caltech.edu/data/WISE/docs/release/All-Sky/expsup/sec6_3b.html).
+Over the dozen frames of a date this averages out.
 
 The exposures of one record count as sharing their error, because they often share their
 blur. Those of the two dates in `change` do not. The variance of a `Sky` leaves it out.

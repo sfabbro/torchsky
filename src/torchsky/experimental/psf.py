@@ -214,7 +214,8 @@ class MeasuredPSF:
 
     Args:
         response: the blur for :class:`~torchsky.experimental.record.Exposure`. It holds
-            for every exposure that has the same optics and seeing as the measured ones.
+            for every exposure that has the same optics and seeing as the measured ones, and
+            says how far ``error`` may put a flux off.
         order: of the polynomials with which the shape changes over the detector.
         fwhm: full width at half maximum, in pixels, of the round profile it starts from.
         scatter: how much more than their noise the used stars differ from the model: root
@@ -1109,8 +1110,12 @@ def measure_psf(
         _misfits(s, light, use, scatter),
         used,
     )
+    # A wrong shape makes the flux of a star wrong by up to the root of the sum of its squares,
+    # over that of the blur. A wrong width comes to that.
+    table = cells[0]
+    share = error * math.sqrt(float(table.amax() * table.sum() / table.square().sum()))
     return MeasuredPSF(
-        Response(modes, basis if degree else None),
+        Response(modes, basis if degree else None, error=share),
         degree,
         fwhm,
         scatter,
