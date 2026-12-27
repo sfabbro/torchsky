@@ -735,6 +735,18 @@ def test_what_sources_share_is_the_sum_over_all_cells(background, monkeypatch):
     assert torch.allclose(blend.normal, normal, atol=1e-9 * float(normal.max()))
 
 
+def test_the_level_of_a_part_takes_no_light_from_stars_further_out():
+    """The part is solved with the source beside it, and that one sees the wings of a star
+    which is not in the list of the part."""
+    v, u = torch.meshgrid(*[torch.arange(-16.0, 17)] * 2, indexing="ij")
+    wings = (1 + (u**2 + v**2) / 6) ** -2
+    kernel = (wings / wings.sum())[None]
+    x, y, f = torch.tensor([[100.2, 188.6, 208.3], [100.4] * 3, [50.0, 50.0, 3e4]])
+    record = gather(observe(blurred(kernel, x, y, f), kernel), GRID)
+    found = record.measure(BAND, *GRID.wcs.pixel_to_world(x.double(), y.double()))
+    assert float(found.flux[0] / PITCH**2) == pytest.approx(50, rel=0.05)
+
+
 def test_a_galaxy_takes_no_light_from_stars_that_have_levels_of_their_own():
     """Its light is not that of a point. What is left of it lifts a level for all sources,
     which makes the others fainter."""
@@ -923,6 +935,30 @@ def test_detect_keeps_only_the_sources_that_the_light_needs():
     assert torch.allclose(lost["flux"], -found["flux"])
     assert torch.allclose(lost["ra_deg"], found["ra_deg"])
     assert [len(v) for v in record.detect(BAND, 1e9, beside=True).values()] == [0] * 4
+
+
+@pytest.mark.parametrize("known", [False, True], ids=["blank", "about its sky"])
+def test_few_photons_make_no_sources_and_hide_none(known):
+    """A fifth of a photon in the area of a blur. With the ratio of flux and error, noise
+    makes a hundred sources, and the photons of the faint ones hide them."""
+    x, y, f = torch.tensor(
+        [[80.3, 93.1, 200.6], [90.2, 98.7, 220.4], [5e3, 30.0, 30.0]]
+    )
+    truth = blurred(ROUND, x, y, f)
+    back = 0.2 * float((ROUND**2).sum())
+    r = torch.Generator().manual_seed(1)
+    counts = torch.poisson(truth.mean[0, 0].clamp(min=0) + back, generator=r)
+    e = Exposure(
+        *(counts - back, torch.full_like(counts, back), GRID.wcs, Response(ROUND)),
+        BAND,
+        photon=1.0,
+    )
+    found = gather([e], GRID, sky=truth if known else None).detect(
+        BAND, 5.0, beside=True
+    )
+    gx, gy = GRID.wcs.world_to_pixel(found["ra_deg"], found["dec_deg"])
+    distance, which = torch.hypot(gx[:, None] - x, gy[:, None] - y).min(1)
+    assert sorted(which.tolist()) == [0, 1, 2] and float(distance.max()) < 2
 
 
 def test_a_source_between_two_equal_cells_counts_once():
