@@ -277,6 +277,9 @@ def test_the_exposures_of_every_camera_mean_the_same(make, tmp_path):
         assert float(ratio.std()) < 0.03
         assert e.photon == pytest.approx(made.share * made.unit, rel=1e-3)
         assert e.time_mjd == made.time
+        # what a prior and calibrate want to know of the instrument
+        assert e.passband == FILTERS[made.band]
+        assert 0 < e.pointing_error < 1 and 0 < e.gain_error < 0.1
     e = exposures[0]
     usable = replace(e, doubt=None).keep
     assert sorted((~usable).nonzero().tolist()) == sorted(map(list, made.lost))
@@ -357,8 +360,8 @@ def test_a_detector_without_a_good_part_is_left_out(tmp_path):
 @pytest.mark.parametrize(
     "change, message",
     [
-        ({"TELESCOP": "KEPLER"}, "is of KEPLER ACS; this opens JWST NIRCAM"),
-        ({"FILTER1": "F892N"}, "F892N has no public blur"),
+        ({"TELESCOP": "KEPLER"}, "is of KEPLER ACS WFC, which is not in the table"),
+        ({"FILTER2": "POL0V"}, "was taken through POL0V, which is no filter"),
     ],
 )
 def test_a_file_that_cannot_be_opened_says_why(change, message, tmp_path):

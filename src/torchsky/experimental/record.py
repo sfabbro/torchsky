@@ -1094,6 +1094,12 @@ class Exposure:
         doubt: ``(H, W)`` Boolean, ``True`` for values that a cosmic ray may have hit, as
             far as an archive can tell. They are not used until :func:`calibrate` finds
             that they hold no more light than a sky does.
+        passband: pivot wavelength and width of the filter, in micron, for a prior that
+            compares bands. The width is the integral of the transmission over its largest
+            value.
+        pointing_error: how far off ``wcs`` may be, in arcsec along each axis, and
+        gain_error: how far off the scale of the values may be, as a share of it. Both are
+            standard deviations, for :func:`calibrate`.
     """
 
     data: Tensor
@@ -1105,6 +1111,9 @@ class Exposure:
     time_mjd: float | None = None
     photon: Tensor | float = 0.0
     doubt: Tensor | None = None
+    passband: tuple[float, float] | None = None
+    pointing_error: float | None = None
+    gain_error: float | None = None
 
     def __post_init__(self) -> None:
         if self.data.ndim != 2 or not self.data.is_floating_point():
@@ -1121,6 +1130,10 @@ class Exposure:
             raise TypeError("mask must be Boolean, True for the values to use")
         if self.doubt is not None and self.doubt.dtype != torch.bool:
             raise TypeError("doubt must be Boolean, True for values that may be hit")
+        if self.passband is not None:
+            pivot, width = self.passband
+            if not (0 < pivot < math.inf and 0 < width < math.inf):
+                raise ValueError("passband must be a wavelength and a width, in micron")
 
     @property
     def keep(self) -> Tensor:
@@ -1400,6 +1413,8 @@ class Record:
             sums hold only the difference from it with the error of sharing.
         misplaced: ``(B, H, W)``, the variance that errors of the blurs add to the flux of a
             point source on every cell. ``None`` stands for zeros.
+        passband: pivot wavelength and width of the filter of each band, in micron, or
+            ``None`` where the exposures do not say it.
     """
 
     target: Target
@@ -1411,6 +1426,7 @@ class Record:
     noise: Tensor | None = None
     about: Tensor | None = None
     misplaced: Tensor | None = None
+    passband: tuple[tuple[float, float] | None, ...] | None = None
 
     def _noise_or_zeros(self) -> Tensor:
         if self.noise is None:
@@ -1431,6 +1447,7 @@ class Record:
             None if self.noise is None else self.noise[one],
             None if self.about is None else self.about[one],
             None if self.misplaced is None else self.misplaced[one],
+            None if self.passband is None else self.passband[one],
         )
 
     def _each(self) -> Iterator[Record]:
@@ -2430,9 +2447,12 @@ def _join(target: Target, parts: Sequence[tuple[int, Record]]) -> Record:
     count: dict[str, int] = {}
     noise: dict[str, list[tuple[Tensor, Tensor]]] = {}
     wrong: dict[str, list[tuple[Tensor, Tensor]]] = {}
+    passband: dict[str, tuple[float, float] | None] = {}
     moved = []
     for sign, r in parts:
         for i, name in enumerate(r.bands):
+            said = None if r.passband is None else r.passband[i]
+            passband[name] = passband.get(name) or said
             own = r.kernel[i, : _modes(r.kernel[i])]
             kernels[name], share = _span(kernels.get(name, own), own)
             count[name] = count.get(name, 0) + sign * r.count[i]
@@ -2467,7 +2487,10 @@ def _join(target: Target, parts: Sequence[tuple[int, Record]]) -> Record:
         elif not torch.equal(r.about, about):
             about = None
     more = torch.stack([_mean(wrong[b]) for b in names]).clamp(min=0) if wrong else None
-    return Record(target, names, data, weight, kernel, counts, typical, about, more)
+    said = tuple(passband[b] for b in names)
+    return Record(
+        target, names, data, weight, kernel, counts, typical, about, more, said
+    )
 
 
 def _mean(rows: Sequence[tuple[Tensor, Tensor]]) -> Tensor:
@@ -2628,7 +2651,7 @@ class _Sums:
         self.data: list[Tensor] = []
         self.weight: dict[tuple[int, int], Tensor] = {}
         self.noise: list[tuple[Tensor, Tensor]] = []
-        self.count = 0
+        self.count, self.passband = 0, first.passband
 
     def _empty(self) -> Tensor:
         return self.like.new_zeros(self.target.shape)
@@ -2694,6 +2717,7 @@ class _Sums:
             total = total + iv.sum()
         self.count += int(seen)
         self.noise.append((total, _noise(e, self.target)))
+        self.passband = self.passband or e.passband
 
     def _level(self, side: _Side, p: _Piece) -> Tensor:
         """What the pixels of a piece find on one side. Nothing comes from beyond the edge of
@@ -2717,6 +2741,7 @@ class _Sums:
             self.kernel[None],
             (self.count,),
             _mean(self.noise)[None],
+            passband=(self.passband,),
         )
 
 
@@ -2880,8 +2905,8 @@ def calibrate(
     exposures: Iterable[Exposure],
     sky: Sky,
     *,
-    pointing_error: float,
-    gain_error: float = math.inf,
+    pointing_error: float | None = None,
+    gain_error: float | None = None,
     background_error: float = math.inf,
     motion_error: float = 0.0,
     reject: float | None = None,
@@ -2903,11 +2928,14 @@ def calibrate(
         exposures: read one at a time.
         sky: the sky they are compared with.
         pointing_error: standard deviation of the pointing about the header before the fit,
-            in arcsec along each axis. It is the telescope's own, so it has no default. The
-            fit starts from the best whole cell within three of these. Zero keeps the
-            pointing. A header stays a header and a ``WCS`` a ``WCS``; any other object
-            comes back within one that moves it.
+            in arcsec along each axis. ``None`` takes :attr:`Exposure.pointing_error`: it is
+            the telescope's own, so there is no other default. The fit starts from the best
+            whole cell within three of these. Zero keeps the pointing. A header stays a
+            header and a ``WCS`` a ``WCS``; any other object comes back within one that
+            moves it.
         gain_error: standard deviation of the gain about one before the fit; zero keeps it.
+            ``None`` takes :attr:`Exposure.gain_error`, or lets the gain go free where an
+            exposure has none.
         background_error: the same for the background about zero.
         motion_error: how far a star may have moved since the other exposures, as a
             standard deviation in arcsec along each axis. One bright star that moved would
@@ -2939,19 +2967,22 @@ def calibrate(
         and ``dy_arcsec`` along the axes of the target, ``gain`` and ``background``, each
         with its ``_error``, and ``rejected``, the number of values left out.
     """
-    errors = {
-        "pointing_error": pointing_error,
-        "gain_error": gain_error,
-        "background_error": background_error,
-    }
-    for name, value in (*errors.items(), ("motion_error", motion_error)):
-        if not value >= 0:
-            raise ValueError(f"{name} must be zero or more")
-    out, rows, left = [], [], []
+    out, rows, left, gains = [], [], [], []
     for e in exposures:
-        fixed, row, beside = _calibrate(
-            e, sky, tuple(errors.values()), motion_error, reject
-        )
+        pointing = e.pointing_error if pointing_error is None else pointing_error
+        gain = e.gain_error if gain_error is None else gain_error
+        if pointing is None:
+            raise ValueError(
+                f"how far off may the pointing of {e.band} be? Give its exposures a "
+                "pointing_error in arcsec, or calibrate one for all of them"
+            )
+        known = pointing, math.inf if gain is None else gain, background_error
+        names = "pointing_error", "gain_error", "background_error", "motion_error"
+        for name, value in zip(names, (*known, motion_error), strict=True):
+            if not value >= 0:
+                raise ValueError(f"{name} must be zero or more")
+        fixed, row, beside = _calibrate(e, sky, known, motion_error, reject)
+        gains.append(known[1])
         out.append(fixed)
         rows.append(row)
         if beside is not None:
@@ -2966,9 +2997,11 @@ def calibrate(
         for k, (wrong, doubt) in enumerate(_wrong(out, left, sky.target, reject)):
             out[k] = replace(out[k], mask=out[k]._usable & ~wrong, doubt=doubt)
             table["rejected"][k] = int(wrong.sum())
-    if gain_error > 0 and not reference:
+    if any(gains) and not reference:
         bands, gain = [e.band for e in out], table["gain"]
-        table["gain"] = _relative(bands, gain, table["gain_error"], gain_error)
+        table["gain"] = _relative(
+            bands, gain, table["gain_error"], gain.new_tensor(gains)
+        )
         for k, back in enumerate((gain / table["gain"]).tolist()):
             data, variance = out[k].data * back, out[k].variance * back**2
             photon = out[k].photon * back
@@ -2976,14 +3009,14 @@ def calibrate(
     return out, table
 
 
-def _relative(bands: list[str], gain: Tensor, error: Tensor, known: float) -> Tensor:
+def _relative(bands: list[str], gain: Tensor, error: Tensor, known: Tensor) -> Tensor:
     """The gains without what those of a band have in common.
 
     They are fits to a sky that is too bright or too faint by an unknown factor. ``known``
     is the standard deviation of each about one before the fit, and ``error`` after it. So
     a gain is the mean of one and of what the exposure alone tells of it, and only the
     share of the second loses the factor. The mean of what is left is one."""
-    share = 1 - (error / known) ** 2
+    share = 1 - (error / known).where(known > 0, 1) ** 2
     seen = (gain - 1 + share).clamp(min=0)  # the share times what it tells
     left = gain.clone()
     for band in set(bands):
