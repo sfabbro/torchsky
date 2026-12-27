@@ -657,6 +657,38 @@ def test_parts_give_the_same_fluxes_as_one_solve():
     assert torch.allclose(dense.diagonal().sqrt(), many.error, rtol=1e-6)
 
 
+@pytest.mark.parametrize("background", [False, True, "own"])
+def test_what_sources_share_is_the_sum_over_all_cells(background, monkeypatch):
+    """Close together and beyond the edge, with one level, or one for the cells nearest to
+    each."""
+    x, y, f = sources(40, seed=2)
+    x, y = x / 3 - 8, y / 3 - 8
+    record = gather(observe(blurred(VARYING, x, y, f), VARYING), GRID)
+    monkeypatch.setattr(rec, "_CHUNK", 1 << 12)  # in many steps
+    places = GRID.wcs.pixel_to_world(x.double(), y.double())
+    field = record._field(BAND, *places, background=background)
+    blend = next(field._replace(side=10_000).blends())
+    x, y, r = field.x[blend.sources], field.y[blend.sources], field.radius
+    stamps = rec._stamps(rec._knots(field.kernel), x, y, r)
+    images = torch.zeros(3, 40, 160, 160, dtype=torch.float64)
+    for k, (i, j) in enumerate(zip(y.round().int(), x.round().int(), strict=True)):
+        images[:, k, i : i + 2 * r + 1, j : j + 2 * r + 1] = stamps[:, k]
+    images = images[..., r : r + 120, r : r + 120]
+    if background:
+        v, u = torch.meshgrid(*[torch.arange(120)] * 2, indexing="ij")
+        apart = (u - x[:, None, None]) ** 2 + (v - y[:, None, None]) ** 2
+        least, nearest = apart.where(images[0] != 0, math.inf).min(0)
+        level = [nearest == k for k in range(40)] if background == "own" else [True]
+        level = torch.stack([on & torch.isfinite(least) for on in level])
+        uniform = field.kernel.sum((1, 2))[:, None, None, None]
+        images = torch.cat([images, uniform * level], 1)
+    data, weight = (t[..., :120, :120] for t in (field.data, field.weight))
+    right = torch.einsum("qihw,qhw->i", images, data)
+    normal = torch.einsum("qihw,qphw,pjhw->ij", images, weight, images)
+    assert torch.allclose(blend.right, right) and bool(right.all())
+    assert torch.allclose(blend.normal, normal, atol=1e-9 * float(normal.max()))
+
+
 def test_a_galaxy_takes_no_light_from_stars_that_have_levels_of_their_own():
     """Its light is not that of a point. What is left of it lifts a level for all sources,
     which makes the others fainter."""
