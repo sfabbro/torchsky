@@ -1440,8 +1440,9 @@ def test_photon_noise_counts_where_a_sky_says_there_is_light():
     once, same = (gather(e, GRID, sky=truth).measure(BAND, *at) for e in (dark, lit))
     assert torch.allclose(once.error, same.error, rtol=0.03)
     assert float(((once.flux - same.flux) / same.error).abs().max()) < 0.1
-    blind = gather(dark, GRID).measure(BAND, *at)
-    assert float((blind.error / same.error)[f > 1000].max()) < 0.7
+    # without a sky, it is the light of the listed sources that counts
+    listed = gather(dark, GRID).measure(BAND, *at)
+    assert torch.allclose(listed.error, same.error, rtol=0.05)
     # and the noise of the pointing is that of the light too
     _, table = calibrate(dark[:1], truth)
     _, same = calibrate(lit[:1], truth)
@@ -1497,12 +1498,11 @@ def test_the_error_of_a_flux_counts_the_error_of_the_blur():
     for key in ("ra_deg", "dec_deg", "flux"):
         assert torch.equal(found[key], known[key])
 
-    # it counts as soon as the light is known, and not before
+    # without a sky, the light is that of the list
     blind = gather(stating(exposures, share), GRID)
-    plain = gather(exposures, GRID)
-    assert torch.equal(*(r.measure(BAND, *at).error for r in (blind, plain)))
-    left = blind.measure(BAND, *at, sky=truth)
-    assert torch.allclose(left.error, after.error, rtol=1e-2)
+    for sky in (truth, None):
+        found = blind.measure(BAND, *at, sky=sky)
+        assert torch.allclose(found.error, after.error, rtol=0.03)
 
 
 def test_a_blur_that_says_how_wrong_it_is_makes_no_changes():
