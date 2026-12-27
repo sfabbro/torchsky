@@ -672,15 +672,17 @@ states these numbers:
 
 It adds how much the blur changes over the detector, if one blur stands for all of it. The
 public tables tell this themselves: their mean gets the light of a star wrong by 0.8 to 3.4%,
-depending on the camera and the filter, and with `modes=5` only 0.1 to 0.3% are left. The 68
-brightest sources in three exposures of Hubble's infrared camera agree. Their light is wrong
-by 1.5% with the mean, where 2.1% are stated, and by 1.2% with five modes, where 1.3% are. A
-blur that [`measure_psf`](measure-psf.md) finds states its error as well.
+depending on the camera and the filter, and with `modes=5` only 0.1 to 0.3% are left. A blur
+that [`measure_psf`](measure-psf.md) finds states its error as well.
 
-An error that is new in every exposure is not in these numbers. In single frames of WISE the
-light of bright stars is off by 2 to 3%, with any blur and [by its archive's own
-account](https://irsa.ipac.caltech.edu/data/WISE/docs/release/All-Sky/expsup/sec6_3b.html).
-Over the dozen frames of a date this averages out.
+Exposures with small offsets do not show this error. Each source falls on nearly the same part
+of the detector every time, so it gets the same wrong light. In three such exposures of
+Hubble's infrared camera, the light of the 70 brightest sources agrees to 0.5%, where 2.1% are
+stated.
+
+An error that is new in every exposure is not in these numbers. In single exposures of
+Euclid's infrared camera the light of bright sources is off by 2 to 3%. Over the exposures of
+a date this averages out.
 
 The exposures of one record count as sharing their error, because they often share their
 blur. Those of the two dates in `change` do not. The variance of a `Sky` leaves it out.
