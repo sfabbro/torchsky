@@ -1,14 +1,18 @@
-"""The public exposures of JWST, Hubble, Euclid and WISE, opened by one function.
+"""The public exposures of any telescope, opened by one function.
 
 **What it is.** Every archive writes its calibrated exposures in its own way. The unit,
 the flags, what the stated noise holds, the frame of the positions and the files of the
 blur all differ. :func:`open_exposures` turns them into
 :class:`~torchsky.experimental.record.Exposure` objects that all mean the same: light
 above the background in MJy/sr, the noise of a pixel without a source, what light adds to
-that noise, the pixels to use, where they point and how they were blurred. The names of
-the filters are those of :data:`torchsky.experimental.learned.FILTERS`.
+that noise, the pixels to use, where they point and how they were blurred.
 
-**Where the blur comes from.** The makers of each telescope publish tables of its blur.
+**One entry for each instrument.** What differs stands in a table, ``instruments.toml``: a
+few lines for each camera, with formulas in the words of its files. So another camera needs
+an entry and no code. The table explains its lines. It has JWST's NIRCam, ACS and WFC3 on
+Hubble, both cameras of Euclid, and WISE.
+
+**Where the blur comes from.** The makers of a telescope publish tables of its blur.
 :func:`blur_files` says which of them a set of exposures needs, and where they are.
 Nothing here uses the network.
 
@@ -33,9 +37,10 @@ import os
 import re
 import tarfile
 import tempfile
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import replace
-from functools import lru_cache, partial
+from fnmatch import fnmatchcase
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -47,7 +52,7 @@ from torch import Tensor
 from ..device import _to
 from ..map.observation import Target
 from ..wcs.core import WCS, DistortionLookupTable
-from .learned import FILTERS
+from ._instruments import Entry, entries, value
 from .record import Exposure, Response, _window
 from .render import PSFModes
 
@@ -57,11 +62,12 @@ _Path = str | os.PathLike[str]
 
 # Side, in pixels, of the blocks whose medians give the background.
 _BLOCK = 64
-# Of a sorted list of values one in so many is enough for its quantiles.
-_SOME = 17
-_JANSKY = (
-    1e23 / 2.99792458e18
-)  # of a flux per angstrom, times the square of the wavelength
+# So many values of a detector are enough for a median.
+_SOME = 2**18
+# What the header says of a wheel with no filter in it.
+_EMPTY = re.compile(r"(CLEAR\w*|N/A|NONE|)", re.IGNORECASE)
+# Words for the time of an exposure, in days (MJD).
+_TIMES = ("EXPSTART", "MJD_OBS")
 
 
 class _Values(NamedTuple):
@@ -72,19 +78,6 @@ class _Values(NamedTuple):
     mask: Tensor  # of the values to use, those in doubt among them
     light: float  # the variance that a unit of light adds
     doubt: Tensor | None = None  # of the values that the archive takes for cosmic rays
-
-
-class _Image(NamedTuple):
-    """One detector of a file, before its values are read."""
-
-    camera: str
-    detector: str
-    band: str
-    wcs: WCS
-    shape: tuple[int, int]
-    corner: tuple[int, int]  # (x, y) of its first pixel on the whole detector
-    time: float  # MJD
-    read: Callable[[], _Values | None]
 
 
 # ------------------------------------------------------------------ files
@@ -102,25 +95,197 @@ class _File:
             name = str(h.get("EXTNAME", "")).strip().upper()
             self.names.setdefault((name, int(h.get("EXTVER", 1))), i)
 
-    def head(self, name: str, version: int = 1) -> dict[str, Any]:
-        return self.heads[self._index(name, version)]
-
     def image(self, name: str, version: int = 1) -> Tensor:
-        return torchfits.read(str(self.path), hdu=self._index(name, version))
-
-    def _index(self, name: str, version: int) -> int:
         try:
-            return self.names[name, version]
+            at = self.names[name, version]
         except KeyError:
             raise ValueError(f"{self.path.name} has no image {name}") from None
+        return torchfits.read(str(self.path), hdu=at)
 
 
-def _word(header: dict[str, Any], key: str) -> str:
+class _Detector:
+    """One image of a file with the words of its headers, by the names in an entry."""
+
+    def __init__(self, file: _File, entry: Entry, at: int) -> None:
+        self.file, self.entry, self.header = file, entry, file.heads[at]
+        self.version = int(self.header.get("EXTVER", 1))
+        name, wanted = _word(self.header, "EXTNAME"), entry["images"]["data"]
+        # the name of the detector is where that of the extension has a star
+        before, star, after = wanted.partition("*")
+        self.name = name[len(before) : len(name) - len(after)] if star else name
+
+    def __call__(self, name: str) -> Any:
+        """An image as numbers, or what a word of the headers says."""
+        if name in self.entry["images"]:
+            return self.image(name).float()
+        for header in (self.header, self.file.heads[0], self.entry.get("absent", {})):
+            for key in (name, name.replace("_", "-")):
+                if key in header:
+                    return header[key]
+        raise ValueError(f"{self.file.path.name} does not say {name}")
+
+    def image(self, name: str) -> Tensor:
+        where = self.entry["images"][name]
+        if isinstance(where, str):
+            return self.file.image(where.replace("*", self.name), self.version)
+        path = self.file.path
+        first = path.with_name(path.name.replace(*where))
+        stem = first.name.removesuffix(".gz")
+        for beside in (first.name, stem, f"{stem}.gz"):
+            if first.name != path.name and (found := path.with_name(beside)).is_file():
+                return torchfits.read(str(found))
+        raise FileNotFoundError(f"no {stem} beside {path}")
+
+    def number(self, key: str) -> Any:
+        """What the formula of a line comes to, which may be another one for each filter."""
+        formula = self.entry[key]
+        if isinstance(formula, Mapping):
+            formula = formula[self.filter]
+        return value(formula, self)
+
+    @cached_property
+    def filter(self) -> str:
+        """The narrowest filter in the wheels: light passes all of them."""
+        known = self.entry["filters"]
+        if "filter" not in self.entry:
+            [name] = known
+            return name
+        used = [str(self(key)).strip() for key in self.entry["filter"]]
+        used = [name for name in used if not _EMPTY.fullmatch(name)]
+        strange = [name for name in used if name not in known]
+        if strange or not used:
+            names = " and ".join(strange) or "nothing"
+            raise ValueError(
+                f"{self.file.path.name} was taken through {names}, which is no filter "
+                "in the table of instruments"
+            )
+        return min(used, key=lambda name: known[name][1])
+
+    @cached_property
+    def wcs(self) -> WCS:
+        header = self.header
+        if frame := self.entry.get("frame"):
+            old = ("RADECSYS", "EQUINOX")
+            header = {k: v for k, v in header.items() if k not in old}
+            header |= {"RADESYS": frame}
+        return WCS(header, **self._lookup())
+
+    @property
+    def band(self) -> str:
+        return self.entry["band"].format(filter=self.filter)
+
+    @property
+    def passband(self) -> tuple[float, float]:
+        """Pivot wavelength and width of the filter, in micron."""
+        pivot, width = self.entry["filters"][self.filter]
+        return float(pivot), float(width)
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return int(self.header["NAXIS2"]), int(self.header["NAXIS1"])
+
+    @property
+    def corner(self) -> tuple[int, int]:
+        """(x, y) of the first pixel on the whole detector."""
+        x, y = (round(value(f, self)) for f in self.entry.get("corner", (0, 0)))
+        return x, y
+
+    @property
+    def time(self) -> float | None:
+        """When the exposure was taken, in days (MJD)."""
+        for name in _TIMES:
+            try:
+                return float(self(name))
+            except ValueError:
+                continue
+        return None
+
+    def unit(self) -> float:
+        """What one unit of the data is worth, in MJy/sr."""
+        file, said = self.file.path.name, str(self.header.get("BUNIT", "")).strip()
+        wanted = self.entry.get("unit")
+        if wanted and said.upper() != wanted:
+            raise ValueError(f"{file} is not in {wanted}")
+        if "jansky" not in self.entry:
+            if said.replace(" ", "").upper() != "MJY/SR":
+                raise ValueError(f"{file} is not in MJy/sr")
+            return 1.0
+        if "area" in self.entry:
+            area = self.number("area") / 3600**2
+        else:
+            a, b, c, d = (self(f"CD{k}") for k in ("1_1", "1_2", "2_1", "2_2"))
+            area = abs(a * d - b * c)
+        return self.number("jansky") / 1e6 / (area * math.radians(1.0) ** 2)
+
+    def values(self) -> _Values | None:
+        """The light, its noise and the values to use. ``None`` without a good part."""
+        data, stated = self("data"), self.number("variance")
+        mask, doubt = self._flags()
+        mask &= torch.isfinite(data) & torch.isfinite(stated) & (stated > 0)
+        sure = mask if doubt is None else mask & ~doubt
+        level = _background(data, sure)
+        if level is None:
+            return None
+        some = [x[sure][:: max(1, int(sure.sum()) // _SOME)] for x in (stated, data)]
+        if "electrons" in self.entry:
+            light = 1 / float(self.number("electrons"))
+        else:
+            light = _photons(*some, level)
+
+        # An archive counts the photons of the value itself, which would give a value that
+        # happens to be low a small variance, but none for a value below zero. They go out
+        # as a share, so that the pattern of the flat field stays.
+        def own(data: Tensor) -> Tensor:
+            return light * (data.clamp(min=0) - level)
+
+        usual = float((some[0] - own(some[1])).median())
+        variance = stated * usual / (usual + torch.where(mask, own(data), 0.0))
+        unit = self.unit()
+        above = torch.where(mask, data - level, 0.0)
+        return _Values(above * unit, variance * unit**2, mask, light * unit, doubt)
+
+    def _flags(self) -> tuple[Tensor, Tensor | None]:
+        """The values that no flag spoils, and those that may be hit by a cosmic ray."""
+        flags = self.image("flags").long()
+        spoil, fine, ray = (
+            _bits(self.entry.get(k)) for k in ("spoil", "fine", "doubt")
+        )
+        others = (flags & ~(spoil | fine | ray)) > 0
+        hit = (flags & ray) > 0
+        spoiled = ((flags & spoil) > 0) & ~(hit & ~others) if spoil else others
+        if not ray:
+            return ~spoiled, None
+        if grow := self.entry.get("grow", 0):
+            hit = F.max_pool2d(hit.float()[None, None], 2 * grow + 1, 1, grow)[0, 0] > 0
+        return ~spoiled, hit
+
+    def _lookup(self) -> dict[str, Any]:
+        """The tables of the distortion, under the names that ``WCS`` gives them."""
+        out = {}
+        for name, extension, use, card in (
+            ("cpdis", "WCSDVARR", "CPDIS", "DP"),
+            ("det2im", "D2IMARR", "D2IMDIS", "D2IM"),
+        ):
+            for axis in (1, 2):
+                if _word(self.header, f"{use}{axis}") != "LOOKUP":
+                    continue
+                said = str(self.header[f"{card}{axis}"])
+                version = int(float(said.split("EXTVER:")[1]))
+                h = self.file.heads[self.file.names[extension, version]]
+                out[f"{name}{axis}"] = DistortionLookupTable(
+                    self.file.image(extension, version).double(),
+                    *((h[f"{k}1"], h[f"{k}2"]) for k in ("CRPIX", "CRVAL", "CDELT")),
+                )
+        return out
+
+
+def _word(header: Mapping[str, Any], key: str) -> str:
     return str(header.get(key, "")).strip().upper()
 
 
-def _shape(header: dict[str, Any]) -> tuple[int, int]:
-    return int(header["NAXIS2"]), int(header["NAXIS1"])
+def _bits(flags: int | list[int] | None) -> int:
+    """One number with the bits of all these flags."""
+    return sum([flags] if isinstance(flags, int) else flags or [])
 
 
 def _background(data: Tensor, keep: Tensor) -> float | None:
@@ -136,336 +301,47 @@ def _background(data: Tensor, keep: Tensor) -> float | None:
     return float(torch.quantile(blocks.nanmedian(-1).values[full], 0.1))
 
 
-def _blank(
-    data: Tensor,
-    noise: Tensor,
-    mask: Tensor,
-    share: float,
-    unit: float,
-    doubt: Tensor | None = None,
-) -> _Values | None:
-    """An image whose stated ``noise`` holds the photons of each value itself.
+def _photons(stated: Tensor, data: Tensor, level: float) -> float:
+    """The variance that a unit of light adds, by the variances that an archive states.
 
-    One unit of light adds ``share`` to the variance. That part goes out: it would give a
-    value that happens to be low a small variance. ``unit`` brings the values to MJy/sr."""
-    sure = mask if doubt is None else mask & ~doubt
-    level = _background(data, sure)
-    if level is None:
-        return None
-    above = torch.where(mask, data - level, 0.0)
-    variance = noise.square() - share * above
-    usual = float(variance[sure].median())
-    # what is left at a bright star, whose noise is known to a part of it only
-    variance = torch.where(mask, variance, usual).clamp(min=usual / 2)
-    return _Values(above * unit, variance * unit**2, mask, share * unit, doubt)
-
-
-# ------------------------------------------------------------------ JWST
-def _nircam(file: _File) -> Iterator[_Image]:
-    top, header = file.heads[0], file.head("SCI")
-    band, second = _word(top, "FILTER"), _word(top, "PUPIL")
-    if second not in ("", "CLEAR"):  # the narrowest filters sit in the other wheel
-        band = second
-    if not re.fullmatch(r"F\d+(W2?|M|N)", band):
-        raise ValueError(f"{file.path.name} is no image through a filter: {band}")
-    if _word(header, "BUNIT").replace(" ", "") != "MJY/SR":
-        raise ValueError(f"{file.path.name} is not in MJy/sr")
-
-    def read() -> _Values | None:
-        data, flags = file.image("SCI").float(), file.image("DQ").long()
-        photons, reads = (file.image(f"VAR_{k}").float() for k in ("POISSON", "RNOISE"))
-        keep = ((flags & 1) == 0) & (reads > 0)  # the flag "do not use"
-        for m in (data, photons, reads):
-            keep &= torch.isfinite(m)
-        level = _background(data, keep)
-        if level is None:
-            return None
-        high = max(0.0, float(torch.quantile(data[keep][::_SOME], 0.9)))
-        bright = keep & (data > high)
-        light = float((photons[bright] / data[bright]).median())
-        variance = reads + light * max(level, 0.0)
-        return _Values(torch.where(keep, data - level, 0.0), variance, keep, light)
-
-    corner = tuple(int(top.get(f"SUBSTRT{k}", 1)) - 1 for k in (1, 2))
-    yield _Image(
-        "NIRCam",
-        _word(top, "DETECTOR"),
-        band,
-        WCS(header),
-        _shape(header),
-        (corner[0], corner[1]),
-        float(top["EXPSTART"]),
-        read,
+    The highest hundredth of the values tells, held against the lowest: noisy pixels are
+    among both."""
+    low, high = torch.quantile(data, torch.tensor([0.01, 0.99]))
+    light = data.clamp(min=0) - level
+    more, brighter = (
+        x[data >= high].median() - x[data <= low].median() for x in (stated, light)
     )
+    return float(more / brighter)
 
 
-# ------------------------------------------------------------------ Hubble
-# Flags that do not spoil a value: warm pixels, whose dark current was taken out, and in
-# the infrared light seen before the first reading and jumps that the fit to the readings
-# took out.
-_FINE = {"ACS": 64, "UVIS": 64, "IR": 1024 | 2048 | 8192}
-# Flags of cosmic rays, which the archive finds as what differs between its exposures.
-_MARKED = {"ACS": 4096 | 8192, "UVIS": 4096 | 8192, "IR": 4096}
-# Rows of the chip below the other one. The second image of a file is the upper chip.
-_BELOW = {"ACS": 2048, "UVIS": 2051, "IR": 0}
-
-
-def _hubble(file: _File) -> Iterator[_Image]:
-    top = file.heads[0]
-    camera = {"WFC": "ACS"}.get(_word(top, "DETECTOR"), _word(top, "DETECTOR"))
-    if camera not in _FINE:
-        raise ValueError(f"{file.path.name}: no way to open the camera {camera}")
-    wheels = [_word(top, k) for k in ("FILTER", "FILTER1", "FILTER2")]
-    used = [w for w in wheels if w and not w.startswith("CLEAR")]
-    if len(used) != 1:
-        raise ValueError(f"{file.path.name} is no image through one filter: {used}")
-    for chip in sorted(v for name, v in file.names if name == "SCI"):
-        header = file.head("SCI", chip)
-        # Its positions are those of the guide stars or of Gaia, both in this frame, even
-        # where the header still names the one before it.
-        frame = {k: v for k, v in header.items() if k not in ("RADECSYS", "EQUINOX")}
-        wcs = WCS(frame | {"RADESYS": "ICRS"}, **_lookup(file, header))
-        corner = (-header.get("LTV1", 0.0), -header.get("LTV2", 0.0))
-        yield _Image(
-            camera,
-            str(chip),
-            f"{camera} {used[0]}",
-            wcs,
-            _shape(header),
-            (round(corner[0]), round(corner[1]) + _BELOW[camera] * (chip - 1)),
-            float(top["EXPSTART"]),
-            partial(_hubble_values, file, camera, chip),
-        )
-
-
-def _hubble_values(file: _File, camera: str, chip: int) -> _Values | None:
-    top, header = file.heads[0], file.head("SCI", chip)
-    # The chips share one sensitivity. PHOTFNU of the lower one does not know that.
-    pivot, sensitivity = (header.get(k, top.get(k)) for k in ("PHOTPLAM", "PHOTFLAM"))
-    if pivot is None or sensitivity is None or "IDCSCALE" not in header:
-        raise ValueError(f"{file.path.name} does not say what its unit is worth")
-    area = math.radians(header["IDCSCALE"] / 3600) ** 2
-    # MJy/sr of one electron per second, and of one electron
-    unit = _JANSKY * sensitivity * pivot**2 / area / 1e6
-    light = unit / float(top["EXPTIME"])
-    unit = {"ELECTRONS": light, "ELECTRONS/S": unit}.get(_word(header, "BUNIT"), 0.0)
-    if not unit:
-        raise ValueError(f"{file.path.name} is not in electrons")
-    data, error = (file.image(k, chip).float() * unit for k in ("SCI", "ERR"))
-    flags = file.image("DQ", chip).long() & ~_FINE[camera]
-    doubt = (flags & _MARKED[camera]) > 0
-    mask = ((flags & ~_MARKED[camera]) == 0) & (error > 0)
-    mask &= torch.isfinite(data) & torch.isfinite(error)
-    sure = mask & ~doubt
-    level = _background(data, sure)
-    if level is None:
-        return None
-    # The stated error holds the photon noise of the value itself, which goes out in
-    # proportion, so that the pattern of the flat field stays.
-    photons, sky = light * data.clamp(min=0), light * max(level, 0.0)
-    square = error.square()
-    dark = sure & (data < data[sure][::_SOME].median())
-    read = float((square - photons)[dark].median())
-    # a flat field above one makes the stated error a little smaller than the photon noise
-    read = max(read, 0.05 * float(square[dark].median()))
-    variance = square * (sky + read) / (photons + read)
-    return _Values(torch.where(mask, data - level, 0.0), variance, mask, light, doubt)
-
-
-def _lookup(file: _File, header: dict[str, Any]) -> dict[str, Any]:
-    """The tables of a chip's distortion, under the names that ``WCS`` gives them."""
-    out = {}
-    for name, extension, use, card in (
-        ("cpdis", "WCSDVARR", "CPDIS", "DP"),
-        ("det2im", "D2IMARR", "D2IMDIS", "D2IM"),
-    ):
-        for axis in (1, 2):
-            if _word(header, f"{use}{axis}") != "LOOKUP":
-                continue
-            version = int(float(str(header[f"{card}{axis}"]).split("EXTVER:")[1]))
-            h = file.head(extension, version)
-            out[f"{name}{axis}"] = DistortionLookupTable(
-                file.image(extension, version).double(),
-                *((h[f"{k}1"], h[f"{k}2"]) for k in ("CRPIX", "CRVAL", "CDELT")),
-            )
-    return out
-
-
-# ------------------------------------------------------------------ Euclid
-# Flags of the visible camera: a cosmic ray, and others that spoil no value (the edge of a
-# quadrant, the light of a star or of an object, and where images were joined).
-_COSMIC, _HARMLESS = 16, 64 | 1 << 18 | 1 << 23 | 1 << 24
-
-
-def _euclid(file: _File) -> Iterator[_Image]:
-    top = file.heads[0]
-    visible = _word(top, "INSTRUME") == "VIS"
-    for name, _ in list(file.names):
-        if not name.endswith(".SCI"):
-            continue
-        header, stem = file.head(name), name.removesuffix(".SCI")
-        yield _Image(
-            "VIS" if visible else "NISP",
-            stem,
-            "Euclid VIS" if visible else f"Euclid {_word(top, 'FILTER')}",
-            WCS(header),
-            _shape(header),
-            (0, 0),
-            float(top["MJD-OBS"]),
-            partial(_euclid_values, file, stem, visible),
-        )
-
-
-def _euclid_values(file: _File, stem: str, visible: bool) -> _Values | None:
-    top, header = file.heads[0], file.head(f"{stem}.SCI")
-    data, noise = (file.image(f"{stem}.{k}").float() for k in ("SCI", "RMS"))
-    flags = file.image(f"{stem}.{'FLG' if visible else 'DQ'}").long()
-    spoiled = (flags & 1) > 0  # set where any of the flags that spoil a value is
-    doubt = None
-    if visible:
-        # Only the pixels that a cosmic ray hit hardest have its flag, and those beside
-        # them hold a part of its charge. But the archive looks for them in one exposure,
-        # and marks the steep sides of most bright stars.
-        ray = (flags & _COSMIC) > 0
-        doubt = F.max_pool2d(ray.float()[None, None], 3, 1, 1)[0, 0] > 0
-        spoiled &= ~ray | ((flags & ~(1 | _COSMIC | _HARMLESS)) > 0)
-        flux, share = 1e-6 * header["FLXSCALE"], 1 / header["GAIN"]
-    else:
-        flux = 3631 * 10 ** (-0.4 * header["ZPAB"])
-        # the noise counts the photons of the time from the first reading to the last so
-        share = top["EXPTIME"] / top["ELAPTIME"]
-    mask = ~spoiled & torch.isfinite(data) & torch.isfinite(noise) & (noise > 0)
-    return _blank(data, noise, mask, share, flux / 1e6 / _pixel(header), doubt)
-
-
-def _pixel(header: dict[str, Any]) -> float:
-    """The area of a pixel in steradian, by its header."""
-    a, b, c, d = (header[f"CD{k}"] for k in ("1_1", "1_2", "2_1", "2_2"))
-    return abs(a * d - b * c) * math.radians(1.0) ** 2
-
-
-# ------------------------------------------------------------------ WISE
-# Explanatory supplement of the all-sky release, sections IV.4.h and IV.4.a: jansky at
-# magnitude zero, and electrons per unit of the data.
-_ZERO = {1: 309.540, 2: 171.787, 3: 31.674, 4: 8.363}
-_GAIN = {1: 3.20, 2: 3.83, 3: 6.83, 4: 24.50}
-
-
-def _wise(file: _File) -> Iterator[_Image]:
-    header, name = file.heads[0], file.path.name
-    k = int(header["BAND"])
-    if "-int-" not in name:
-        raise ValueError(
-            f"{name} is not the image of a WISE exposure, named *-int-1b.fits"
-        )
-    # its frame is that of 2MASS, which is the international one to a tenth of an arcsec
-    frame = {k: v for k, v in header.items() if k not in ("RADECSYS", "EQUINOX")}
-
-    def read() -> _Values | None:
-        data, noise, flags = (_beside(file.path, m) for m in ("int", "unc", "msk"))
-        data, noise = data.float(), noise.float()
-        keep = (flags.long() == 0) & torch.isfinite(data) & torch.isfinite(noise)
-        unit = _ZERO[k] * 10 ** (-0.4 * header["MAGZP"]) / 1e6 / _pixel(header)
-        return _blank(data, noise, keep & (noise > 0), 1 / _GAIN[k], unit)
-
-    yield _Image(
-        "WISE",
-        f"W{k}",
-        f"WISE W{k}",
-        WCS(frame | {"RADESYS": "ICRS"}),
-        _shape(header),
-        (0, 0),
-        float(header["MJD_OBS"]),
-        read,
-    )
-
-
-def _beside(path: Path, kind: str) -> Tensor:
-    """The image, the noise or the flags of an exposure of WISE, which lie side by side."""
-    first = path.with_name(path.name.replace("-int-", f"-{kind}-"))
-    stem = first.name.removesuffix(".gz")
-    for name in (first.name, stem, f"{stem}.gz"):
-        if (found := path.with_name(name)).is_file():
-            return torchfits.read(str(found))
-    raise FileNotFoundError(f"no {stem} beside {path}")
-
-
-_CAMERAS: dict[tuple[str, str], Callable[[_File], Iterator[_Image]]] = {
-    ("JWST", "NIRCAM"): _nircam,
-    ("HST", "ACS"): _hubble,
-    ("HST", "WFC3"): _hubble,
-    ("EUCLID", "VIS"): _euclid,
-    ("EUCLID", "NISP"): _euclid,
-    ("WISE", ""): _wise,
-}
-
-
-def _images(files: _Path | Iterable[_Path]) -> Iterator[_Image]:
+def _open(files: _Path | Iterable[_Path], more: _Path | None) -> Iterator[_Detector]:
     """The detectors of some files, before their values are read."""
+    table = entries(None if more is None else Path(more))
+    known = {name: entry for name, entry in table.items() if "match" in entry}
     if isinstance(files, (str, os.PathLike)):
         files = [files]
     for path in files:
         file = _File(Path(path))
-        kind = _word(file.heads[0], "TELESCOP"), _word(file.heads[0], "INSTRUME")
-        if kind not in _CAMERAS:
-            known = ", ".join(" ".join(k).strip() for k in _CAMERAS)
+        top = file.heads[0]
+        for entry in known.values():
+            if all(
+                fnmatchcase(_word(top, key), str(said).upper())
+                for key, said in entry["match"].items()
+            ):
+                break
+        else:
+            kind = " ".join(_word(top, k) for k in ("TELESCOP", "INSTRUME", "DETECTOR"))
             raise ValueError(
-                f"{file.path.name} is of {' '.join(kind).strip() or 'no telescope'}; "
-                f"this opens {known}"
+                f"{file.path.name} is of {kind.strip() or 'no telescope'}, which is not in "
+                "the table of instruments"
             )
-        yield from _CAMERAS[kind](file)
+        wanted = entry["images"]["data"].upper()
+        for at, header in enumerate(file.heads):
+            if fnmatchcase(_word(header, "EXTNAME"), wanted) and "NAXIS2" in header:
+                yield _Detector(file, entry, at)
 
 
 # ------------------------------------------------------------------ blur
-_STSCI = "https://www.stsci.edu/~jayander/{}1PASS/LIB/PSFs/STDPSFs/{}/STDPSF_{}.fits"
-_EUCLID = "https://nasa-irsa-euclid-dr1.s3.us-east-1.amazonaws.com/dr1"
-_WISE = "https://irsa.ipac.caltech.edu/data/WISE/docs/release/All-Sky/expsup/data/psf"
-# The filters with a table of STScI. That of UVIS F621M is left out: it holds a constant
-# that adds a sixth of its light.
-_TABLES = {
-    "SHORT": "F070W F090W F115W F140M F150W F182M F200W F210M F212N",
-    "LONG": "F250M F277W F356W F360M F410M F444W F480M",
-    "ACS": "F435W F475W F606W F625W F658N F775W F814W F850LP",
-    "UVIS": "F225W F275W F336W F390W F410M F438W F467M F475W F555W F606W F775W F814W "
-    "F850LP",
-    "IR": "F098M F105W F110W F125W F127M F139M F140W F153M F160W",
-}
-_FOLDER = {"ACS": "ACSWFC", "UVIS": "WFC3UV", "IR": "WFC3IR"}
-_FILE = {  # tables that are not named after their filter alone
-    "ACS F625W": "F625W_SM3",
-    "ACS F658N": "F658N_SM3",
-    "ACS F850LP": "F850L_SM3",
-    "UVIS F475W": "F475Wx",
-    "UVIS F850LP": "F850L",
-    "IR F139M": "F139M_1x1",
-}
-# The repair of ACS in May 2009 changed its blur, and two filters have a table for each time.
-_REPAIR = 54967.0  # MJD
-_REPAIRED = {"ACS F606W": "F606W_SM4", "ACS F814W": "F814W_SM4"}
-_SPACE = {  # Euclid's tables
-    "VIS": "calproductsDR1/VIS/EUC_VIS_MDL-PSF-000-000000-0000000__20240322T192915.424318Z.psf",
-    "Y": "NIR/100/EUC_NIR_W-CAL-PSF-I_Y-100-0_20250618T024817.506005Z.fits",
-    "J": "NIR/100/EUC_NIR_W-CAL-PSF-I_J-100-0_20250618T025540.043851Z.fits",
-    "H": "NIR/100/EUC_NIR_W-CAL-PSF-I_H-100-0_20250618T025158.651639Z.fits",
-}
-
-
-# The share of the flux of a point source that one date gets wrong with these tables. Two
-# dates of the same sky tell it, once their gain and pointing are fitted: with it 68% of
-# the differences beside bright light lie within one standard error. From 138 pairs of
-# dates of JWST, 86 of Hubble, 400 of Euclid and 88 of WISE, in campaign ``sky_record``.
-_ERROR = {
-    "NIRCam": 0.019,
-    "ACS": 0.023,
-    "UVIS": 0.025,
-    "IR": 0.013,
-    "VIS": 0.011,
-    "NISP": 0.008,
-    "WISE": 0.005,
-}
-_ERROR_BETWEEN = 0.040  # of a filter that takes the tables of its neighbours
-
-
 class _Source(NamedTuple):
     """A public table, and its part in the blur of an exposure."""
 
@@ -478,48 +354,50 @@ class _Source(NamedTuple):
         return self.url.rsplit("/", 1)[1]
 
 
-def _sources(image: _Image) -> tuple[_Source, ...]:
+def _sources(image: _Detector) -> tuple[_Source, ...]:
     """The public tables that make up the blur of an exposure."""
-    if image.camera in ("VIS", "NISP"):
-        return (_Source(f"{_EUCLID}/{_SPACE[image.band.split()[1]]}"),)
-    if image.camera == "WISE":
-        return (_Source(f"{_WISE}/pass2_{image.detector.lower()}_psf.tar.gz"),)
-    kind, before = image.camera, f"{image.camera} "
-    if kind == "NIRCam":
-        kind, before = "LONG" if image.detector.endswith("LONG") else "SHORT", ""
+    blur, filters = image.entry.get("blur"), image.entry["filters"]
+    if blur is None:
+        raise ValueError(f"{image.band} has no public blur; give one as a Response")
+    tables = blur["tables"]
+    if not isinstance(tables, Mapping):
+        tables = {name: name for name in tables}
     out = []
-    for near, share in _neighbours(image.band, before, _TABLES[kind].split()).items():
-        name = near.removeprefix(before)
-        if image.camera == "NIRCam":
-            place = "NIRCam/LWC" if kind == "LONG" else f"NIRCam/SWC/{name}"
-            detector = image.detector.replace("LONG", "L")
-            url = _STSCI.format("JWST", place, f"{detector}_{name}")
-        else:
-            name = _FILE.get(near, name)
-            if image.time > _REPAIR:
-                name = _REPAIRED.get(near, name)
-            folder = _FOLDER[kind]
-            url = _STSCI.format("HST", folder, f"{folder}_{name}")
-        out.append(_Source(url, share, FILTERS[image.band][0] / FILTERS[near][0]))
+    for near, share in _neighbours(image.filter, list(tables), filters).items():
+        table = tables[near]
+        if not isinstance(table, str):
+            before, day, since = table
+            table = since if (image.time or 0.0) > day else before
+        said = {"filter": near, "detector": image.name, "table": table}
+        url = blur["url"].format_map(_Said(image, said))
+        wider = filters[image.filter][0] / filters[near][0]
+        out.append(_Source(url, share, wider))
     return tuple(out)
 
 
-def _neighbours(band: str, before: str, names: list[str]) -> dict[str, float]:
-    """The filters whose tables make that of ``band``, with their shares: its own table, or
+class _Said(dict[str, Any]):
+    """The words of an address: some of its own, and those of the headers."""
+
+    def __init__(self, image: _Detector, own: dict[str, Any]) -> None:
+        super().__init__(own)
+        self.image = image
+
+    def __missing__(self, key: str) -> Any:
+        return self.image(key)
+
+
+def _neighbours(name: str, have: list[str], filters: Entry) -> dict[str, float]:
+    """The filters whose tables make that of ``name``, with their shares: its own table, or
     a straight line in wavelength between those on either side. Beyond the last, that one."""
-    have = [before + name for name in names]
-    if band in have:
-        return {band: 1.0}
-    if band not in FILTERS:
-        raise ValueError(f"{band} has no public blur; give one as a Response")
-    wave = FILTERS[band][0]
-    below = [n for n in have if FILTERS[n][0] <= wave][-1:]
-    above = [n for n in have if FILTERS[n][0] > wave][:1]
-    if not below or not above:
-        return dict.fromkeys(below + above, 1.0)
-    low, high = FILTERS[below[0]][0], FILTERS[above[0]][0]
-    share = (wave - low) / (high - low)
-    return {below[0]: 1 - share, above[0]: share}
+    if name in have:
+        return {name: 1.0}
+    wave = {n: filters[n][0] for n in (name, *have)}
+    below = max((n for n in have if wave[n] <= wave[name]), key=wave.get, default=None)
+    above = min((n for n in have if wave[n] > wave[name]), key=wave.get, default=None)
+    if below is None or above is None:
+        return dict.fromkeys([n for n in (below, above) if n], 1.0)
+    share = (wave[name] - wave[below]) / (wave[above] - wave[below])
+    return {below: 1 - share, above: share}
 
 
 class _Tables(NamedTuple):
@@ -531,13 +409,17 @@ class _Tables(NamedTuple):
     y: Tensor  # (rows,)
 
 
-def blur_files(files: _Path | Iterable[_Path]) -> dict[str, str]:
+def blur_files(
+    files: _Path | Iterable[_Path], *, instruments: _Path | None = None
+) -> dict[str, str]:
     """The public blur tables that a set of exposures needs: their names and addresses.
 
     Save them in one folder under these names, and give the folder to
-    :func:`open_exposures`. Only the headers of the exposures are read.
+    :func:`open_exposures`, which also explains ``instruments``. Only the headers of the
+    exposures are read.
     """
-    return {s.name: s.url for image in _images(files) for s in _sources(image)}
+    found = (s for image in _open(files, instruments) for s in _sources(image))
+    return {s.name: s.url for s in found}
 
 
 def _response(tables: _Tables, modes: int, error: float = 0.0) -> Response:
@@ -624,7 +506,7 @@ class _Shifted(NamedTuple):
         return self.weights(x + self.x0, y + self.y0)
 
 
-def _read_tables(path: Path) -> _Tables:
+def _read_tables(path: Path, turned: str = "") -> _Tables:
     if not path.is_file():
         raise FileNotFoundError(f"no such file: {path}")
     if path.name.endswith((".tar.gz", ".tgz", ".tar")):
@@ -632,7 +514,7 @@ def _read_tables(path: Path) -> _Tables:
     count = torchfits.read_num_hdus(str(path))
     last = dict(torchfits.read_header(str(path), count - 1))
     if _word(last, "EXTNAME").startswith("DET"):
-        return _read_nisp(path, count)
+        return _read_nisp(path, count, turned)
     if _word(last, "EXTNAME") == "PSF_DATA":
         return _read_vis(path, count)
     return _read_stsci(path)
@@ -675,20 +557,15 @@ def _read_vis(path: Path, count: int) -> _Tables:
     return _one(_finer(torch.stack(tables).mean(0), 4), 4)
 
 
-def _read_nisp(path: Path, count: int) -> _Tables:
+def _read_nisp(path: Path, count: int, turned: str) -> _Tables:
     """The infrared camera of Euclid. Half of its detectors are mounted upside down, and see
     its three-cornered blur so. Their tables are turned before the mean is taken."""
     tables = []
     for k in range(1, count):
         table = torchfits.read(str(path), hdu=k).double()
         name = _word(dict(torchfits.read_header(str(path), k)), "EXTNAME")
-        tables.append(table.flip(0, 1) if _upside_down(name) else table)
+        tables.append(table.flip(0, 1) if fnmatchcase(name, turned) else table)
     return _one(torch.stack(tables).mean(0), 6)
-
-
-def _upside_down(detector: str) -> bool:
-    """Whether a detector of Euclid's infrared camera, such as ``DET31``, is mounted so."""
-    return detector.startswith(("DET3", "DET4"))
 
 
 def _read_wise(path: Path) -> _Tables:
@@ -756,32 +633,35 @@ def _mixed(parts: list[tuple[float, _Tables]]) -> _Tables:
     return most._replace(values=total)
 
 
-def _public(image: _Image, folder: Path, modes: int) -> Response:
+def _public(image: _Detector, folder: Path, modes: int) -> Response:
     """The blur of an exposure, from the public tables in a folder."""
-    parts, error = [], _ERROR[image.camera]
-    for s in _sources(image):
-        if s.wider != 1:
-            error = _ERROR_BETWEEN
+    blur, parts = image.entry["blur"], []
+    sources, turned = _sources(image), blur.get("turned", "")
+    own = all(s.wider == 1 for s in sources)
+    for s in sources:
         path = folder / s.name
         if not path.is_file():
             raise FileNotFoundError(
                 f"{folder} has no {s.name}, the blur of {image.band}; it is at {s.url}"
             )
         parts.append((path, path.stat().st_mtime_ns, s.share, s.wider))
-    turn = image.camera == "NISP" and _upside_down(image.detector)
-    return _moved(_made(tuple(parts), turn, modes, error), *image.corner)
+    error = blur["error" if own else "between"]
+    turn = fnmatchcase(image.name, turned)
+    return _moved(_made(tuple(parts), turned, turn, modes, error), *image.corner)
 
 
 # So that a generator, which opens one file at a time, does not read the tables each time.
 @lru_cache(maxsize=256)
 def _made(
     parts: tuple[tuple[Path, int, float, float], ...],
+    turned: str,
     turn: bool,
     modes: int,
     error: float,
 ) -> Response:
     """The blur from some files, each with its time of change, share and stretch."""
-    tables = _mixed([(t, _stretched(_read_tables(f), w)) for f, _, t, w in parts])
+    read = [(t, _stretched(_read_tables(f, turned), w)) for f, _, t, w in parts]
+    tables = _mixed(read)
     if turn:
         tables = tables._replace(values=tables.values.flip(1, 2))
     return _response(tables, modes, error)
@@ -801,8 +681,9 @@ def open_exposures(
     target: Target | None = None,
     modes: int = 1,
     device: torch.device | str | None = None,
+    instruments: _Path | None = None,
 ) -> list[Exposure]:
-    """The calibrated exposures of JWST, Hubble, Euclid or WISE, one for each detector.
+    """The calibrated exposures of any instrument in the table, one for each detector.
 
     ================ ==============================================================
     Camera           Files
@@ -832,6 +713,9 @@ def open_exposures(
             shape and a WCS but no values, which are not read. This is enough to
             :func:`~torchsky.map.plan` a target, and to find the
             :class:`~torchsky.experimental.tiles.Tiles` of a survey.
+        instruments: a file with more entries for the table, such as those of your own
+            camera. It is written like ``instruments.toml`` of torchsky, which explains
+            itself. An entry with a name that torchsky has takes the place of that one.
 
     Returns:
         Exposures in MJy/sr, in the order of the files and of the detectors in them. One
@@ -844,7 +728,7 @@ def open_exposures(
         raise NotADirectoryError(f"no such folder: {blur}")
     hollow = device is not None and torch.device(device).type == "meta"
     out = []
-    for image in _images(files):
+    for image in _open(files, instruments):
         rows, columns = (slice(0, n) for n in image.shape)
         if target is not None:
             rows, columns = _window(
@@ -856,7 +740,7 @@ def open_exposures(
             response = blur
         else:
             response = _public(image, Path(blur), modes)
-        values = _empty(image.shape) if hollow else image.read()
+        values = _empty(image.shape) if hollow else image.values()
         if values is None:
             continue
         whole = (rows.stop - rows.start, columns.stop - columns.start) == image.shape
@@ -876,6 +760,9 @@ def open_exposures(
                 image.time,
                 photon=values.light,
                 doubt=doubt[0] if doubt else None,
+                passband=image.passband,
+                pointing_error=image.entry.get("pointing_error"),
+                gain_error=image.entry.get("gain_error"),
             )
         )
     return out

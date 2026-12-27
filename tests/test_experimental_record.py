@@ -1710,6 +1710,14 @@ def test_calibrate_keeps_the_pointing_or_knows_it():
     assert abs(half) > known
     assert float(tied["dy_arcsec"]) == pytest.approx(half, rel=0.05)
     assert float(tied["dy_arcsec_error"]) == pytest.approx(known / 2**0.5, rel=0.02)
+    # an exposure may say it itself, and each counts by its own
+    own = replace(moved, pointing_error=known)
+    sure = replace(e, pointing_error=0.0, gain_error=0.0)
+    _, table = rec.calibrate([own, sure], truth)
+    assert float(table["dy_arcsec"][0]) == pytest.approx(float(tied["dy_arcsec"]))
+    assert float(table["dy_arcsec_error"][1]) == float(table["gain_error"][1]) == 0
+    with pytest.raises(ValueError, match="how far off"):
+        rec.calibrate([e], truth)
     with pytest.raises(ValueError, match="pointing_error"):
         calibrate([e], truth, pointing_error=-1.0)
 

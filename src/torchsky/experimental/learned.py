@@ -41,8 +41,9 @@ further out than any in the training is described to it as the nearest that it k
 
 **What it needs.** Exposures in MJy/sr, because the prior compares bands; a background of
 about zero; and :attr:`Exposure.photon <torchsky.experimental.record.Exposure>`, the variance
-that a unit of light adds. The cells of the target should be about 0.3 times as wide as the
-sharpest blur (full width at half maximum), as in the training.
+that a unit of light adds. An exposure whose band is not one of the ``FILTERS`` says its
+wavelength in ``Exposure.passband``. The cells of the target should be about 0.3 times as
+wide as the sharpest blur (full width at half maximum), as in the training.
 
 **Gradients** pass from the sky and the variance of its cells to the values, the variances
 and ``photon`` of the exposures. They take about 4 kB of memory per cell and band. None is
@@ -62,7 +63,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from functools import lru_cache, partial
 from pathlib import Path
 from types import MappingProxyType
@@ -76,6 +77,7 @@ from torch import Tensor, nn
 from ..device import _as_tensor, _to
 from ..map.observation import Target
 from . import _sums
+from ._instruments import bands, entries
 from .record import (
     _CHUNK,
     Around,
@@ -93,130 +95,7 @@ __all__ = ["FILTERS", "Learned", "Rule", "Squares", "Sure"]
 #: of the filters of JWST NIRCam, Hubble (``ACS``, ``UVIS`` and ``IR``), CFHT ``MegaCam``,
 #: ``WISE`` and ``Euclid``.
 FILTERS: Mapping[str, tuple[float, float]] = MappingProxyType(
-    {
-        "F070W": (0.704, 0.128),
-        "F090W": (0.901, 0.194),
-        "F115W": (1.154, 0.225),
-        "F140M": (1.404, 0.142),
-        "F150W": (1.501, 0.318),
-        "F150W2": (1.671, 1.227),
-        "F162M": (1.626, 0.168),
-        "F164N": (1.644, 0.020),
-        "F182M": (1.845, 0.238),
-        "F187N": (1.874, 0.024),
-        "F200W": (1.990, 0.461),
-        "F210M": (2.093, 0.205),
-        "F212N": (2.120, 0.027),
-        "F250M": (2.503, 0.181),
-        "F277W": (2.786, 0.672),
-        "F300M": (2.996, 0.318),
-        "F322W2": (3.247, 1.339),
-        "F323N": (3.237, 0.038),
-        "F335M": (3.365, 0.347),
-        "F356W": (3.563, 0.787),
-        "F360M": (3.621, 0.372),
-        "F405N": (4.055, 0.046),
-        "F410M": (4.092, 0.436),
-        "F430M": (4.280, 0.228),
-        "F444W": (4.421, 1.024),
-        "F460M": (4.624, 0.228),
-        "F466N": (4.654, 0.054),
-        "F470N": (4.707, 0.051),
-        "F480M": (4.834, 0.303),
-        "ACS F435W": (0.433, 0.104),
-        "ACS F475W": (0.475, 0.146),
-        "ACS F502N": (0.502, 0.006),
-        "ACS F550M": (0.558, 0.055),
-        "ACS F555W": (0.536, 0.119),
-        "ACS F606W": (0.592, 0.234),
-        "ACS F625W": (0.631, 0.144),
-        "ACS F658N": (0.658, 0.008),
-        "ACS F660N": (0.660, 0.004),
-        "ACS F775W": (0.769, 0.153),
-        "ACS F814W": (0.805, 0.251),
-        "ACS F850LP": (0.903, 0.123),
-        "UVIS F218W": (0.223, 0.033),
-        "UVIS F225W": (0.237, 0.047),
-        "UVIS F275W": (0.271, 0.041),
-        "UVIS F280N": (0.283, 0.004),
-        "UVIS F336W": (0.335, 0.051),
-        "UVIS F343N": (0.344, 0.025),
-        "UVIS F373N": (0.373, 0.005),
-        "UVIS F390M": (0.390, 0.020),
-        "UVIS F390W": (0.392, 0.089),
-        "UVIS F395N": (0.396, 0.009),
-        "UVIS F410M": (0.411, 0.017),
-        "UVIS F438W": (0.433, 0.061),
-        "UVIS F467M": (0.468, 0.020),
-        "UVIS F469N": (0.469, 0.005),
-        "UVIS F475W": (0.477, 0.134),
-        "UVIS F487N": (0.487, 0.006),
-        "UVIS F502N": (0.501, 0.007),
-        "UVIS F547M": (0.545, 0.065),
-        "UVIS F555W": (0.531, 0.157),
-        "UVIS F606W": (0.589, 0.219),
-        "UVIS F621M": (0.622, 0.061),
-        "UVIS F625W": (0.624, 0.146),
-        "UVIS F631N": (0.630, 0.006),
-        "UVIS F645N": (0.645, 0.008),
-        "UVIS F656N": (0.656, 0.002),
-        "UVIS F657N": (0.657, 0.012),
-        "UVIS F658N": (0.658, 0.003),
-        "UVIS F665N": (0.666, 0.013),
-        "UVIS F673N": (0.677, 0.012),
-        "UVIS F680N": (0.688, 0.037),
-        "UVIS F689M": (0.688, 0.068),
-        "UVIS F763M": (0.761, 0.071),
-        "UVIS F775W": (0.765, 0.118),
-        "UVIS F814W": (0.804, 0.157),
-        "UVIS F845M": (0.844, 0.079),
-        "UVIS F850LP": (0.918, 0.119),
-        "UVIS F953N": (0.953, 0.010),
-        "IR F098M": (0.986, 0.157),
-        "IR F105W": (1.055, 0.265),
-        "IR F110W": (1.153, 0.443),
-        "IR F125W": (1.249, 0.285),
-        "IR F126N": (1.259, 0.015),
-        "IR F127M": (1.274, 0.069),
-        "IR F128N": (1.283, 0.016),
-        "IR F130N": (1.301, 0.016),
-        "IR F132N": (1.319, 0.016),
-        "IR F139M": (1.384, 0.064),
-        "IR F140W": (1.392, 0.384),
-        "IR F153M": (1.532, 0.069),
-        "IR F160W": (1.537, 0.268),
-        "IR F164N": (1.640, 0.021),
-        "IR F167N": (1.664, 0.021),
-        "MegaCam u.MP9301": (0.379, 0.058),
-        "MegaCam u.MP9302": (0.365, 0.051),
-        "MegaCam CaHK.MP9303": (0.395, 0.010),
-        "MegaCam g.MP9401": (0.484, 0.133),
-        "MegaCam g.MP9402": (0.474, 0.136),
-        "MegaCam OIII.MP9501": (0.501, 0.010),
-        "MegaCam OIIIOFF.MP9502": (0.511, 0.010),
-        "MegaCam gri.MP9605": (0.584, 0.367),
-        "MegaCam r.MP9601": (0.625, 0.109),
-        "MegaCam r.MP9602": (0.638, 0.142),
-        "MegaCam HaOFF.MP7604": (0.645, 0.009),
-        "MegaCam Ha.MP7605": (0.658, 0.008),
-        "MegaCam Ha.MP9603": (0.659, 0.011),
-        "MegaCam HaOFF.MP9604": (0.672, 0.011),
-        "MegaCam i.MP9701": (0.768, 0.134),
-        "MegaCam i.MP9702": (0.756, 0.146),
-        "MegaCam i.MP9703": (0.768, 0.140),
-        "MegaCam TiO.MP7701": (0.778, 0.018),
-        "MegaCam CN.MP7803": (0.812, 0.017),
-        "MegaCam z.MP9801": (0.888, 0.105),
-        "MegaCam z.MP9901": (0.901, 0.085),
-        "WISE W1": (3.368, 0.663),
-        "WISE W2": (4.618, 1.042),
-        "WISE W3": (12.07, 5.51),
-        "WISE W4": (22.19, 4.10),
-        "Euclid VIS": (0.710, 0.332),
-        "Euclid Y": (1.079, 0.233),
-        "Euclid J": (1.362, 0.355),
-        "Euclid H": (1.765, 0.456),
-    }
+    {k: v for entry in entries().values() for k, v in bands(entry).items()}
 )
 
 ABOUT = 6  # numbers that describe a band
@@ -982,6 +861,18 @@ def part(record: Record, box: _Box) -> Record:
     )
 
 
+def _passbands(record: Record) -> dict[str, tuple[float, float]]:
+    """Wavelength and width of the bands of a record, by its exposures or by their names."""
+    said = record.passband or (None,) * len(record.bands)
+    known = {b: p or FILTERS.get(b) for b, p in zip(record.bands, said, strict=True)}
+    if unknown := [b for b, p in known.items() if p is None]:
+        raise ValueError(
+            f"no wavelength for {', '.join(unknown)}. Give each of its exposures a "
+            "passband=(pivot, width), in micron"
+        )
+    return {b: p for b, p in known.items() if p is not None}
+
+
 def look(
     rule: Rule, record: Record, filters: Mapping[str, tuple[float, float]], size: int
 ) -> Iterator[tuple[Tile, Seen]]:
@@ -1298,8 +1189,6 @@ class Learned:
     precision, on the device of the record.
 
     Args:
-        filters: pivot wavelength and width (the integral of the transmission over its
-            maximum), in micron, of every band of the record.
         tile: side, in cells, of the squares in which the fine levels and the last solve go
             through a large record. This bounds their memory: about 1 kB per cell and band
             of a square. The squares overlap by a quarter.
@@ -1309,19 +1198,13 @@ class Learned:
         squares: the network that knows how wrong the sky is. ``None`` does the same.
     """
 
-    filters: Mapping[str, tuple[float, float]] = field(default_factory=lambda: FILTERS)
     tile: int = 1024
     rule: Rule | None = None
     sure: Sure | None = None
     squares: Squares | None = None
 
     def __call__(self, record: Record) -> tuple[Tensor, Tensor, tuple[Tensor, ...]]:
-        unknown = [b for b in record.bands if b not in self.filters]
-        if unknown:
-            raise KeyError(
-                f"no wavelength for {', '.join(unknown)}; pass "
-                "Learned({**FILTERS, name: (pivot, width)}), in micron"
-            )
+        filters = _passbands(record)
         rule, sure, squares = _packaged()
         device = record.data.device
         rule = _to(self.rule or rule, device)
@@ -1334,7 +1217,7 @@ class Learned:
         known = variance.new_empty(  # of squares of two by two cells
             (len(mean), KNOWN, -(-rows // 2), -(-columns // 2)), dtype=torch.float32
         )
-        for tile, seen in look(rule, record, self.filters, self.tile):
+        for tile, seen in look(rule, record, filters, self.tile):
             light, cells = settle(last_solve(seen, part(record, tile.box)), sure)
             wrong, halved = squares(cells, 1, width), _sums.halve(cells.detach())
             for whole, new, level in (

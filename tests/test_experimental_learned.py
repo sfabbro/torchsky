@@ -633,13 +633,22 @@ def test_gradients_pass_through_everything(scene):
         torch.testing.assert_close(torch.stack(found), apart, atol=0.1, rtol=0.1)
 
 
+def test_a_filter_of_any_name_counts_by_its_wavelength(scene):
+    _, exposures, _, sky = scene
+    named = [
+        replace(e, band=f"my {e.band}", passband=FILTERS[e.band]) for e in exposures
+    ]
+    record = gather(named[::2], GRID) + gather(named[1::2], GRID)
+    mine = infer(record, Learned())
+    assert mine.bands == tuple(f"my {b}" for b in sky.bands)
+    # to rounding: with wavelengths of filters nearby 0.7 of the noise
+    torch.testing.assert_close(mine.mean, sky.mean, rtol=0, atol=0.1 * NOISE)
+
+
 def test_wrong_input_is_refused(scene):
     _, exposures, record, _ = scene
-    with pytest.raises(KeyError, match="no wavelength for my r"):
+    with pytest.raises(ValueError, match="no wavelength for my r"):
         infer(gather([replace(exposures[0], band="my r")], GRID), Learned())
-    own = Learned({**FILTERS, "my r": (0.64, 0.15)})
-    sky = infer(gather([replace(exposures[0], band="my r")], GRID), own)
-    assert sky.bands == ("my r",)
     blind = replace(record, weight=torch.zeros_like(record.weight), noise=None)
     with pytest.raises(ValueError, match="how noisy F200W is"):
         infer(blind, Learned())
@@ -655,7 +664,7 @@ def test_other_networks_can_take_the_place(scene):
     _, _, record, _ = scene
     torch.manual_seed(0)
     others = Rule(8).eval(), Sure(8).eval(), Squares().eval()
-    sky = infer(record, Learned(FILTERS, 1024, *others))
+    sky = infer(record, Learned(1024, *others))
     assert bool(torch.isfinite(sky.mean).all()) and bool((sky.variance > 0).all())
 
 
