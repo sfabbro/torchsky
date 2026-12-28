@@ -92,21 +92,18 @@ def share_by(c: np.ndarray, value: np.ndarray, edges: tuple[float, ...]) -> dict
 
 
 # ================================================================================ pixels
-def flag_names(h2: dict[str, Any]) -> dict[int, str]:
-    """{bit: name} of a Level-2 FLAGS header's MP_* cards."""
-    return {int(v): k[3:] for k, v in h2.items() if k.startswith("MP_") and isinstance(v, (int, np.integer))}  # fmt: skip
-
-
 def look_at_pixels(frame: str, xy: np.ndarray, ra0: float, dec0: float, half: int, n_control: int, seed: int) -> dict[str, Any]:  # fmt: skip
     """The box (nearest pixel +- `half`) around each tangent-plane position `xy` (n, 2) of one Level-2 frame: flag
-    counts by name, and the light above the frame's sky in units of its noise: brightest kept pixel, its distance
-    from the source [px], the share of the box's positive light in it (a point source: ~0.2-0.5, a hit pixel:
-    ~1). `control`: the mean flag counts of `n_control` random boxes."""
+    counts by name, and the light over the frame's sky in units of its noise: the kept pixel farthest from the
+    sky on either side, its distance from the source [px], its share of the box's absolute light (a point source:
+    ~0.2-0.5, a hit or dead pixel: ~1). `control`: the mean flag counts of `n_control` random boxes."""
     import torchfits
-    from audit_headers_s2 import read_header_upper
+    from audit_headers_s2 import read_header_upper, spherex_flag_bits
 
     fr = T.load_frame(frame, ra0, dec0)
-    names = flag_names(read_header_upper(frame, 2))
+    names = {b: n for n, b in spherex_flag_bits(read_header_upper(frame, 2)).items()}
+    if not names:
+        raise ValueError("the FLAGS header defines no bit")
     flg = np.asarray(torchfits.read_tensor(frame, 2), np.int64)
     H, W = fr.y.shape
     sky, s = float(np.median(fr.y[fr.mask])), math.sqrt(fr.var0)
@@ -118,11 +115,10 @@ def look_at_pixels(frame: str, xy: np.ndarray, ra0: float, dec0: float, half: in
         out: dict[str, Any] = {"n_pix": int(ok.size), "n_kept": int(ok.sum()),
                                "flags": {nm: int(((fl >> b) & 1).sum()) for b, nm in names.items() if ((fl >> b) & 1).any()}}  # fmt: skip
         if ok.any():
-            t = np.where(ok, v, -np.inf)
+            t = np.where(ok, np.abs(v), 0.0)
             j, i = np.unravel_index(int(t.argmax()), t.shape)
-            pos = np.where(ok, np.maximum(v, 0.0), 0.0).sum()
-            out.update(peak_sigma=float(t[j, i]), peak_dist_px=float(math.hypot(i + sl[1].start - cx, j + sl[0].start - cy)),
-                       peak_share=float(t[j, i] / max(pos, 1e-300)), n_above_10=int((t > 10).sum()),
+            out.update(peak_sigma=float(v[j, i]), peak_dist_px=float(math.hypot(i + sl[1].start - cx, j + sl[0].start - cy)),
+                       peak_share=float(t[j, i] / max(t.sum(), 1e-300)), n_above_10=int((t > 10).sum()),
                        peak_flags=[nm for b, nm in names.items() if (int(fl[j, i]) >> b) & 1])  # fmt: skip
         return out
 

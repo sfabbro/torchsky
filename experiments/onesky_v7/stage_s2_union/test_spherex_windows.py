@@ -182,3 +182,35 @@ def test_a_window_outside_the_frame_is_refused(files):
     for win in [(100, 0, 40, 10), (-1, 0, 10, 10), (0, 0, 0, 5)]:
         with pytest.raises(ValueError, match="outside"):
             sl.load_spherex_exposure("frame.fits", window=win)
+
+
+def test_flags_are_read_by_name_in_both_header_forms():
+    import audit_headers_s2 as ah
+
+    qr3 = {"MSKN0000": "TRANSIENT", "MSKM0000": 1, "MSKN0017": "PERSIST", "MSKM0017": 131072,
+           "MSKN0021": "SOURCE", "MSKM0021": 2097152, "MSKD0021": "text", "MSKN0028": "HALO", "MSKM0028": 1 << 28}  # fmt: skip
+    assert ah.spherex_flag_bits(qr3) == {"TRANSIENT": 0, "PERSIST": 17, "SOURCE": 21, "HALO": 28}  # fmt: skip
+    assert ah.spherex_fatal_bitmask(qr3) == 1 | 1 << 17
+    assert ah.spherex_flag_bits({"MP_HOT": 3, "MP_SOURCE": 5}) == {"HOT": 3, "SOURCE": 5}  # fmt: skip
+    assert ah.spherex_fatal_bitmask({"MP_HOT": 3, "MP_SOURCE": 5}) == 1 << 3
+    default = ah.spherex_fatal_bitmask({})
+    assert default == ah.SPHEREX_DEFAULT_FATAL_MASK and default >> 17 & 1
+    assert not default >> 21 & 1 and not default >> 28 & 1
+    with pytest.raises(ValueError):
+        ah.spherex_flag_bits({"MSKN0001": "HOT", "MSKM0001": 3})
+
+
+def test_unflagged_broken_pixels_are_masked_and_bright_sources_kept(files):
+    fr = _frame(np.random.default_rng(0))
+    clean = _frame(np.random.default_rng(0))
+    img, var = fr["arrays"][1], fr["arrays"][3]
+    img[60, 60] = -900.0  # a dead pixel, as noisy as the real ones say they are
+    var[60, 60] = 150.0
+    img[61, 70] = -5.0  # far below the sky for its own ordinary variance
+    var[62, 80] = 0.05  # five times the sky's noise at the sky's level
+    files["x"], files["clean"] = fr, clean
+    got = sl.load_spherex_exposure("x", ra0_deg=10.0, dec0_deg=20.0).exposure.mask
+    ref = sl.load_spherex_exposure("clean", ra0_deg=10.0, dec0_deg=20.0).exposure.mask
+    lost = {tuple(p) for p in np.argwhere(np.asarray(ref) & ~np.asarray(got))}
+    assert lost == {(60, 60), (61, 70), (62, 80)}
+    assert np.asarray(ref)[30:34, 80:84].all() and np.asarray(ref)[90:93, 20:23].all()

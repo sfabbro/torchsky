@@ -34,49 +34,34 @@ import torch
 SMACS_RA0_DEG = 110.8375
 SMACS_DEC0_DEG = -73.4547
 
-# SPHEREx fatal mask bits (explicitly EXCLUDES MP_SOURCE=21 and MP_HALO=28!)
-SPHEREX_FATAL_BIT_NAMES = (
-    "MP_TRANSIENT",
-    "MP_OVERFLOW",
-    "MP_SUR_ERROR",
-    "MP_PHANTOM",
-    "MP_REFERENCE",
-    "MP_NONFUNC",
-    "MP_DICHROIC",
-    "MP_MISSING_DATA",
-    "MP_HOT",
-    "MP_COLD",
-    "MP_PHANMISS",
-    "MP_NONLINEAR",
-    "MP_OUTLIER",
-    "MP_GHOST",
-    "MP_GHOST_FPA",
-    "MP_GHOST_EXT",
-    "MP_BLOOM",
-    "MP_SNOWBALL",
-)
-
-# Default bitmask matching SPHEREx Level-2 headers if MP_* cards are absent
-SPHEREX_DEFAULT_FATAL_MASK = (
-    (1 << 0)
-    | (1 << 1)
-    | (1 << 2)
-    | (1 << 4)
-    | (1 << 5)
-    | (1 << 6)
-    | (1 << 7)
-    | (1 << 9)
-    | (1 << 10)
-    | (1 << 11)
-    | (1 << 14)
-    | (1 << 15)
-    | (1 << 19)
-    | (1 << 22)
-    | (1 << 23)
-    | (1 << 24)
-    | (1 << 26)
-    | (1 << 27)
-)
+# SPHEREx FLAGS bits that make a pixel unusable, with their Level-2 values (for a header without definitions).
+# Not SOURCE (21), which marks good pixels on catalogued sources, nor HALO (28), advisory: in 14 NEP frames its
+# pixels are no more often far from the sky than the others.
+SPHEREX_FATAL_BITS = {
+    "TRANSIENT": 0,
+    "OVERFLOW": 1,
+    "SUR_ERROR": 2,
+    "PHANTOM": 4,
+    "REFERENCE": 5,
+    "NONFUNC": 6,
+    "DICHROIC": 7,
+    "MISSING_DATA": 9,
+    "HOT": 10,
+    "COLD": 11,
+    "FULLSAMPLE": 12,
+    "PHANMISS": 14,
+    "NONLINEAR": 15,
+    "PERSIST": 17,
+    "OUTLIER": 19,
+    "CROSSTALK": 20,
+    "GHOST": 22,
+    "GHOST_FPA": 23,
+    "GHOST_EXT": 24,
+    "STREAK": 25,
+    "BLOOM": 26,
+    "SNOWBALL": 27,
+}
+SPHEREX_DEFAULT_FATAL_MASK = sum(1 << b for b in SPHEREX_FATAL_BITS.values())
 
 # Spitzer IRAC sidecar suffixes (paired with *_cbcd.fits / *_bcd.fits, never audited standalone)
 SPITZER_SIDECAR_SUFFIXES = (
@@ -142,15 +127,29 @@ def parse_iso_to_mjd(date_str: str | None, time_str: str | None = None) -> float
         return None
 
 
+def spherex_flag_bits(flags_header: dict[str, Any]) -> dict[str, int]:
+    """{name: bit} of a Level-2 FLAGS header: MP_<name> = bit cards (QR2), or pairs MSKNnnnn = name,
+    MSKMnnnn = 2^bit (DR1, QR3)."""
+    out = {}
+    for k, v in flags_header.items():
+        if v is None:
+            continue
+        if k.startswith("MP_"):
+            out[k[3:]] = int(v)
+        elif k.startswith("MSKN") and flags_header.get("MSKM" + k[4:]) is not None:
+            value = int(flags_header["MSKM" + k[4:]])
+            if value <= 0 or value & (value - 1):
+                raise ValueError(f"MSKM{k[4:]} = {value} is not a single bit")
+            out[str(v).strip().upper()] = value.bit_length() - 1
+    return out
+
+
 def spherex_fatal_bitmask(flags_header: dict[str, Any]) -> int:
-    """Build exact SPHEREx fatal bitmask from FLAGS header MP_* cards (preserving MP_SOURCE)."""
-    mask = 0
-    found = 0
-    for name in SPHEREX_FATAL_BIT_NAMES:
-        if name in flags_header and flags_header[name] is not None:
-            mask |= 1 << int(flags_header[name])
-            found += 1
-    return mask if found > 0 else SPHEREX_DEFAULT_FATAL_MASK
+    """The bits of `SPHEREX_FATAL_BITS` as this FLAGS header defines them (SPHEREX_DEFAULT_FATAL_MASK if it
+    defines none)."""
+    bits = spherex_flag_bits(flags_header)
+    known = [1 << b for n, b in bits.items() if n in SPHEREX_FATAL_BITS]
+    return sum(known) if known else SPHEREX_DEFAULT_FATAL_MASK
 
 
 def eval_spherex_wcs_wave(

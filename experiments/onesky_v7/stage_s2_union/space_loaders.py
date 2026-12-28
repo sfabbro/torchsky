@@ -46,6 +46,7 @@ from audit_headers_s2 import (  # noqa: E402
     parse_iso_to_mjd,
     read_header_upper,
     spherex_fatal_bitmask,
+    spherex_flag_bits,
 )
 from multi_instrument_ops import PoissonCountsSpec  # noqa: E402
 from psf_models import (  # noqa: E402
@@ -710,6 +711,29 @@ def _load_spherex_bundled_psf(
     return basis, "fallback_gaussian"
 
 
+SPHEREX_MAX_NOISE = 4.0  # times the blank sky's variance
+SPHEREX_BELOW_SKY = 10.0  # standard deviations
+
+
+def spherex_broken_pixels(
+    y: np.ndarray, var: np.ndarray, sky: float, sky_var: float, gain_inv: float
+) -> np.ndarray:
+    """Pixels no flag marks but the file's own VARIANCE gives away; the flat sky variance the fits use would
+    take their values at face value (one dead pixel at -11,000 sky sigma held half a run's held-out chi2).
+
+    * Noisier than SPHEREX_MAX_NOISE times what the sky and the photons of the light on them explain,
+      sky_var + gain_inv (y - sky). Such a pixel weighs at most 1 / SPHEREX_MAX_NOISE of a normal one, so
+      dropping the ~0.5% of them costs under 0.15% of the information.
+    * More than SPHEREX_BELOW_SKY of their own standard deviations below the sky: no source is negative.
+
+    Without a measured gain (`gain_inv` 0) the first test leaves pixels above 10 sky sigma alone."""
+    light = np.maximum(y - sky, 0.0)
+    noisy = var > SPHEREX_MAX_NOISE * (sky_var + gain_inv * light)
+    if gain_inv <= 0.0:
+        noisy &= light <= 10.0 * math.sqrt(sky_var)
+    return noisy | (y - sky < -SPHEREX_BELOW_SKY * np.sqrt(var))
+
+
 def load_spherex_exposure(
     path: str,
     *,
@@ -761,11 +785,11 @@ def load_spherex_exposure(
         h1_psf["CRPIX2A"] = float(h1.get("CRPIX2A", 0.0)) - y0
 
     y = (img - np.where(np.isfinite(zodi), zodi, 0.0)) if subtract_zodi else img
-    # Mask ONLY fatal bits — explicitly preserve MP_SOURCE (bit 21)!
+    # Fatal bits only: SOURCE (bit 21) marks good pixels
     mask = np.isfinite(y) & np.isfinite(var) & (var > 0.0) & ((flg & fatal_mask) == 0)
 
     # Model-only flat sky+readout var0 from blank-sky (~MP_SOURCE) pixels; scalar gain_inv from sources
-    src_bit = 1 << int(h2.get("MP_SOURCE", 21))
+    src_bit = 1 << spherex_flag_bits(h2).get("SOURCE", 21)
     blank = mask & ((flg & src_bit) == 0)
     sky_var = (
         float(np.median(var[blank])) if np.any(blank) else float(np.median(var[mask]))
@@ -786,6 +810,7 @@ def load_spherex_exposure(
             ),
             0.0,
         )
+    mask &= ~spherex_broken_pixels(y, var, bg_med, sky_var, gain_inv)
 
     H, W = y.shape
     wcs = TorchskyTangentWCS(
