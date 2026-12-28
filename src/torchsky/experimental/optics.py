@@ -13,7 +13,7 @@ deprecation period. Nothing here is re-exported from a stable namespace.
 
 with the mirror ``A``, its wavefront ``W``, and a Gaussian of covariance ``C`` for the
 jitter of the telescope and the charge that spreads between pixels. The passband is a mean
-over a few wavelengths.
+over a few wavelengths, weighted by the colour of the star where it is known.
 
 **What the stars tell.** ``W`` in smooth modes, and ``C``, each a polynomial of the place on
 the detector. That is a few numbers where a table has hundreds. So few stars are enough, and
@@ -34,6 +34,8 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 from torch.func import jacfwd, vmap
+
+from ..device import _to
 
 __all__ = ["Optics"]
 
@@ -132,13 +134,14 @@ class _Law:
 
     def __init__(self, optics: Optics, radius: int, device: torch.device) -> None:
         middle, width = optics.passband
-        self.wavelengths = [middle + width * k / 3 for k in (-1, 0, 1)]
+        self.middle, self.step = middle, width / 3
+        self.wavelengths = [middle + self.step * k for k in (-1, 0, 1)]
         # lambda / D in pixels for one micron
         self.unit = 1e-6 / optics.diameter * math.degrees(1) * 3600 / optics.pixel
         # the image repeats after `n` lambda / D: far enough for no ghost on the stamp
         least = math.ceil(3 * (radius + 1) / (self.unit * self.wavelengths[0]))
         n = self.n = max(32, least + least % 2)
-        pupil = optics.pupil.detach().to(device, torch.float64)[None, None]
+        pupil = _to(optics.pupil.detach(), device, torch.float64)[None, None]
         # the mean over cells where there are too many values, straight lines where too few
         mode = "area" if len(optics.pupil) > n else "bilinear"
         self.pupil = torch.nn.functional.interpolate(pupil, size=(n, n), mode=mode)[
@@ -162,14 +165,23 @@ class _Law:
         smooth = torch.linalg.solve_triangular(r, columns, upper=True, left=False)
         return (smooth.T[3:]).unflatten(1, (n, n))
 
-    def image(self, numbers: Tensor, place: Tensor, offsets: Tensor) -> Tensor:
+    def shares(self, wavelength: Tensor) -> Tensor:
+        """How much light each wavelength has, ``(N, 3)``, in a spectrum that is a straight
+        line over the passband and has the mean ``wavelength`` ``(N,)``, micron."""
+        slope = (wavelength - self.middle) / (2 * self.step)
+        third = torch.full_like(slope, 1 / 3)
+        return torch.stack([third - slope, third, third + slope], 1)
+
+    def image(
+        self, numbers: Tensor, place: Tensor, shares: Tensor, offsets: Tensor
+    ) -> Tensor:
         """What the pixels at ``offsets`` along both axes record of a unit of light from a
-        star at ``place``, ``(2,)`` pixels."""
+        star at ``place``, ``(2,)`` pixels, with ``shares`` ``(3,)`` of the wavelengths."""
         n, shape = self.n, numbers[:-3]
         wavefront = torch.einsum("m,mij->ij", shape, self.modes)
         a, b, c = numbers[-3:].unbind()
         out = torch.zeros((), dtype=torch.float64, device=numbers.device)
-        for wavelength in self.wavelengths:
+        for share, wavelength in zip(shares.unbind(), self.wavelengths):
             scale = self.unit * wavelength
             turn = 2 * math.pi / wavelength * wavefront
             field = torch.complex(self.pupil * turn.cos(), self.pupil * turn.sin())
@@ -184,22 +196,26 @@ class _Law:
             pass_ = pass_ * torch.sinc(f) * torch.sinc(f)[:, None]
             x, y = (2 * math.pi * (offsets - p)[:, None] * f for p in place.unbind())
             left, right = (torch.complex(v.cos(), v.sin()) for v in (y, x))
-            out = out + (left @ pass_ @ right.T).real / (n * scale) ** 2
-        return out / len(self.wavelengths)
+            out = out + share * (left @ pass_ @ right.T).real / (n * scale) ** 2
+        return out
 
-    def images(self, numbers: Tensor, place: Tensor, offsets: Tensor) -> Tensor:
+    def images(
+        self, numbers: Tensor, place: Tensor, shares: Tensor, offsets: Tensor
+    ) -> Tensor:
         """:meth:`image` of ``N`` stars."""
-        one = vmap(lambda a, b: self.image(a, b, offsets), chunk_size=_CHUNK)
-        return one(numbers, place)
+        one = vmap(self.image, in_dims=(0, 0, 0, None), chunk_size=_CHUNK)
+        return one(numbers, place, shares, offsets)
 
-    def slopes(self, numbers: Tensor, place: Tensor, offsets: Tensor) -> Tensor:
+    def slopes(
+        self, numbers: Tensor, place: Tensor, shares: Tensor, offsets: Tensor
+    ) -> Tensor:
         """Their change with every number and with the place, ``(N, pixels, count + 2)``."""
 
-        def one(both: Tensor) -> Tensor:
-            return self.image(both[:-2], both[-2:], offsets)
+        def one(both: Tensor, share: Tensor) -> Tensor:
+            return self.image(both[:-2], both[-2:], share, offsets)
 
         both = torch.cat([numbers, place], 1)
-        return vmap(jacfwd(one), chunk_size=_CHUNK)(both).flatten(1, 2)
+        return vmap(jacfwd(one), chunk_size=_CHUNK)(both, shares).flatten(1, 2)
 
 
 def _fit_optics(
@@ -210,6 +226,7 @@ def _fit_optics(
     per_light: Tensor,
     basis: Tensor,
     place: Tensor,
+    wavelength: Tensor | None,
     position_error: float,
     free_level: bool,
 ) -> tuple[_Law, Tensor]:
@@ -222,6 +239,8 @@ def _fit_optics(
         per_light: ``(N,)`` variance that a unit of light adds.
         basis: ``(N, B)`` polynomials at the places of the stars on the detector.
         place: ``(N, 2)`` places from the middle pixel of the stamp.
+        wavelength: ``(N,)`` mean wavelength of the light of every star, micron. ``None``
+            is the middle of the passband.
 
     Returns:
         the law, and its numbers ``(B, count)`` for every polynomial.
@@ -234,6 +253,10 @@ def _fit_optics(
         v[best] for v in (data, variance, valid, basis, place)
     )
     per_light = per_light[best]
+    if wavelength is None:
+        wavelength = torch.full_like(per_light, law.middle)
+    else:
+        wavelength = wavelength[best]
     trials = [
         _descend(
             law,
@@ -244,6 +267,7 @@ def _fit_optics(
             per_light[:, None, None],
             basis,
             place,
+            law.shares(wavelength),
             position_error,
             free_level,
         )
@@ -264,6 +288,7 @@ def _descend(
     per_light: Tensor,
     basis: Tensor,
     listed: Tensor,
+    shares: Tensor,
     position_error: float,
     free_level: bool,
 ) -> tuple[float, Tensor]:
@@ -283,7 +308,7 @@ def _descend(
     tight = 1 / position_error**2
 
     def draw(c: Tensor, place: Tensor) -> Tensor:
-        return law.images((local * c).sum(1), place, offsets)
+        return law.images((local * c).sum(1), place, shares, offsets)
 
     def columns(image: Tensor) -> Tensor:
         parts = [image, torch.ones_like(image)] if free_level else [image]
@@ -323,7 +348,9 @@ def _descend(
         found, left = settle(image, weight)
         now = cost(left, weight, c, place)
 
-        slopes = law.slopes((local * c).sum(1), place, offsets) * found[:, :1, None]
+        slopes = (
+            law.slopes((local * c).sum(1), place, shares, offsets) * found[:, :1, None]
+        )
         root = weight.sqrt().flatten(1)[..., None]
         q, _ = torch.linalg.qr(columns(image) * root + 1e-30)
         slopes = slopes * root

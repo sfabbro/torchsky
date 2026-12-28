@@ -176,6 +176,39 @@ of Euclid in H, against the light in apertures with the sky of a far ring:
 The aperture fluxes are known to about 0.5% on each detector. The fit takes about twice
 as long. The model has no air in it, so it is not for telescopes on the ground.
 
+### Stars and Galaxies of Different Colour
+
+A mirror blurs red light more than blue light, and air does the opposite. The stars that
+measure a PSF are not of the colour of the galaxies whose shapes it has to correct. Give the
+mean wavelength of the light of each star, from its colour, and ask for the PSF at the
+wavelength of a galaxy:
+
+```python
+# fragment: `wavelengths` has one value per source, micron, and NaN where it is not known
+field = StarField(data, variance, x, y, photon=1 / gain, wavelength=wavelengths)
+psf = measure_psf(field, radius=10, start=optics)
+
+red = psf.response_of(0.78)  # `psf.response` is that of the mean star, `psf.wavelength`
+```
+
+It is the mean over the spectrum times the passband, counted in photons. The change with
+wavelength is one more table, the same over the whole detector. With `Optics` it starts from
+what diffraction says, and few stars are enough. With another start the stars alone tell it,
+which takes many of them, of different colours.
+
+In a simulated wide filter the size of the PSF for a source of a mean wavelength about 12% below the
+middle, at the middle and 12% above it is wrong by
+
+| Exposure | Stars | Without wavelengths | With them |
+|---|---|---|---|
+| From space, start from the optics | 20 | 13%, 2%, −6% | 1.2%, 0.2%, −0.2% |
+| From the ground, round start | 80 | −4.5%, −1.3%, 1.6% | −0.3%, −0.2%, −0.2% |
+
+On 260 images of stars in the visible camera of Euclid that the fits did not use, with
+wavelengths from Gaia's colours and about 15 stars per fit, a PSF without colour was too
+wide for blue stars and too narrow for red ones. With wavelengths and the optics that trend
+went away. With wavelengths and a round start it stayed: 15 faint stars are too few to tell it.
+
 ### Start From an Observatory's Table
 
 ```python

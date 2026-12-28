@@ -265,6 +265,32 @@ def airy(x: float, y: float, scale: float, hole: float) -> torch.Tensor:
     return peak * torch.nn.functional.avg_pool2d(field[None] ** 2, fine)[0]
 
 
+def test_a_blur_for_the_colour_of_a_source():
+    """Red stars are wider here. The blur of a colour has the width of that colour."""
+    r = torch.Generator().manual_seed(4)
+    x, y = (torch.rand(40, generator=r, dtype=F64) * 200 for _ in range(2))
+    wavelength = 0.6 + 0.2 * torch.rand(40, generator=r, dtype=F64)
+    edges = torch.arange(201, dtype=F64) - 0.5
+    sigma = 2.0 * wavelength[:, None]  # pixels
+
+    def across(center):
+        return torch.erf((edges - center[:, None]) / (sigma * 2**0.5)).diff() / 2
+
+    light = torch.einsum("sy,sx->yx", across(y), across(x)) * 2e5
+    data = torch.poisson(light + LEVEL, generator=r) - LEVEL
+    variance = torch.full_like(data, LEVEL)
+    field = StarField(data, variance, x, y, photon=1.0, wavelength=wavelength)
+    psf = measure_psf(field, 8, order=0)
+
+    def width(table):
+        o = (torch.arange(len(table), dtype=F64) - len(table) // 2) / psf.oversample
+        return float(((table * o**2).sum() / table.sum() - 1 / 12).sqrt())
+
+    for colour in (0.62, 0.78):
+        assert abs(width(psf.at(100, 100, colour)) / (2 * colour) - 1) < 0.01
+    assert abs(width(psf.at(100, 100)) / (2 * float(wavelength.mean())) - 1) < 0.01
+
+
 def test_diffraction_tells_the_light_in_the_wings():
     """Six stars tell the optics, and with it the light that a level under them hides."""
     x, y = (torch.tensor(v, dtype=F64) for v in ([40.3, 121, 200.6], [50.1, 180.8]))

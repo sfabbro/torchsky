@@ -40,6 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   optics and what these do not explain, so ten stars are enough, and fluxes count the light
   in faint wings. `start` also takes a table that changes over the detector. Guide: [Few
   Stars, From Space](../models/measure-psf.md#few-stars-from-space).
+- `StarField(wavelength=)` takes the mean wavelength of the light of each star, and
+  `MeasuredPSF.response_of(wavelength)` gives the blur for a source of another colour, such
+  as a galaxy whose shape is measured. Guide: [Measure a PSF](../models/measure-psf.md).
 - `Exposure(passband=, pointing_error=, gain_error=)` (experimental): the wavelength of a
   band, for `Learned`, and how far off pointing and scale may be, for `calibrate`. So neither
   needs numbers of its own for a telescope.
