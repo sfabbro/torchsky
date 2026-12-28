@@ -43,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `StarField(wavelength=)` takes the mean wavelength of the light of each star, and
   `MeasuredPSF.response_of(wavelength)` gives the blur for a source of another colour, such
   as a galaxy whose shape is measured. Guide: [Measure a PSF](../models/measure-psf.md).
+- `torchsky.experimental.sequence` (experimental): `fit_sequence` fits planets beside a star
+  whose blur changes from frame to frame, both at once, so that no light of a planet is lost
+  to the star. Guide: [A Planet Beside a Star](../models/measure-psf.md#a-planet-beside-a-star).
 - `Exposure(passband=, pointing_error=, gain_error=)` (experimental): the wavelength of a
   band, for `Learned`, and how far off pointing and scale may be, for `calibrate`. So neither
   needs numbers of its own for a telescope.

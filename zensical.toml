@@ -125,6 +125,7 @@ nav = [
       "reference/experimental-psf.md",
       "reference/experimental-record.md",
       "reference/experimental-render.md",
+      "reference/experimental-sequence.md",
       "reference/experimental-telescopes.md",
       "reference/experimental-tiles.md",
       "reference/experimental-trailed.md",

@@ -462,6 +462,13 @@ related = ["models/psf-conventions.md"]
 intro = "Gaussian and point items rendered through a tabulated PSF with shape modes onto detector pixels: exact flux at every sub-pixel position, an exact adjoint, closed-form centre and covariance gradients, tiling, and kernel learning."
 
 [[module]]
+name = "torchsky.experimental.sequence"
+slug = "experimental-sequence"
+tier = "experimental"
+related = ["models/measure-psf.md"]
+intro = "Planets beside a star whose blur changes from frame to frame: both fitted at once, so the star's changes take none of the planets' light."
+
+[[module]]
 name = "torchsky.experimental.telescopes"
 slug = "experimental-telescopes"
 tier = "experimental"

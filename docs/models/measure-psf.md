@@ -209,6 +209,40 @@ wavelengths from Gaia's colours and about 15 stars per fit, a PSF without colour
 wide for blue stars and too narrow for red ones. With wavelengths and the optics that trend
 went away. With wavelengths and a round start it stayed: 15 faint stars are too few to tell it.
 
+### Behind Adaptive Optics
+
+The PSF changes from one exposure to the next, and it grows longer with the distance from
+the guide star, about with the square of it. So measure it on each exposure, with `order=2`
+or with the default, which tries it. On single 48 s exposures of the globular cluster M92
+with NIRC2 at Keck, with 10 to 15 stars in a field of 10 arcseconds, the PSF leaves 4 to 6%
+of a star that it did not see. The start from `Optics` has no air in it and does not fit here.
+
+### A Planet Beside a Star
+
+There the star is the PSF, and it changes from frame to frame. The usual way learns these
+changes from the frames themselves and takes them off, and a part of the planet with them.
+[`fit_sequence`](../reference/experimental-sequence.md) fits both at once:
+
+```python
+# fragment: `frames` (K, H, W) hold the star at one place; the field turns around it
+from torchsky.experimental.sequence import fit_sequence
+
+# planet[k] is the PSF at the place of the planet on frame k, for a unit of light
+fit = fit_sequence(frames, planet[None], rank=20, weight=weight)
+fit.flux, fit.error
+```
+
+`rank` is the number of images whose mixtures make the star. Take the one for which the
+fluxes at places without a planet scatter least. That scatter is also the error to believe:
+close to the star it is several times `fit.error`, because speckles are no independent noise.
+Keep the known planets in the fit while you do so.
+
+On 173 frames of HR 8799 with NIRC2 at Keck in L′, planted planets kept their light to 4% in
+the mean at 0.38 to 1.7 arcseconds, with no correction. Principal components of the same
+frames kept 4 to 61% of it, which then has to be calibrated with planted planets. After that
+both ways find the planets b, c and d with nearly the same signal-to-noise ratio, 19 to 39
+and 20 to 32. Neither finds e, at 0.38 arcseconds, in this sequence.
+
 ### Start From an Observatory's Table
 
 ```python

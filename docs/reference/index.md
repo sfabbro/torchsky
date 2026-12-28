@@ -101,6 +101,7 @@ reference pages carry the contracts.
 | `torchsky.experimental.psf` | experimental | [reference](experimental-psf.md) |
 | `torchsky.experimental.record` | experimental | [reference](experimental-record.md) |
 | `torchsky.experimental.render` | experimental | [reference](experimental-render.md) |
+| `torchsky.experimental.sequence` | experimental | [reference](experimental-sequence.md) |
 | `torchsky.experimental.telescopes` | experimental | [reference](experimental-telescopes.md) |
 | `torchsky.experimental.tiles` | experimental | [reference](experimental-tiles.md) |
 | `torchsky.experimental.trailed` | experimental | [reference](experimental-trailed.md) |
