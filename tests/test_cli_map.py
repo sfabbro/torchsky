@@ -812,6 +812,19 @@ def test_cli_map_writes_requested_noise_correlation_plane(
         )
 
 
+def test_map_field_knows_the_bands_of_all_cameras_and_takes_none_for_granted() -> None:
+    from torchsky.cli.map_command import _field_spectral_kwargs
+
+    def of(band: str, *options: str) -> dict:
+        line = ["map", "out.fits", "in.fits", "--method", "field", *options]
+        return _field_spectral_kwargs(build_parser().parse_args(line), band)
+
+    known = of("Euclid VIS", "--field-spectral-source", "builtin")
+    assert known["wavelength"] == pytest.approx(7100.0)
+    with pytest.raises(SystemExit, match="--svo-facility"):
+        of("F277W")
+
+
 def test_cli_map_field_dry_run_writes_plan_json(monkeypatch, tmp_path) -> None:
     from torchsky.cli import main
 

@@ -71,7 +71,7 @@ def leftover(skies: dict[str, Sky], exposure: Exposure) -> dict[str, float]:
     shown = bright / (exposure.variance + exposure.photon * bright.clamp(min=0)).sqrt()
     squares = []
     for sky in skies.values():
-        [e], _ = calibrate([exposure], sky, gain_error=0.01, reference=True)
+        [e], _ = calibrate([exposure], sky, reference=True)
         model = predict(sky, e)
         squares.append(
             (e.data - model).square() / (e.variance + e.photon * model.clamp(min=0))
@@ -121,9 +121,11 @@ def main() -> None:
         }
     )  # fmt: skip
 
-    # The whole analysis: a first sky, the exposures corrected with it, and the final sky.
+    # The whole analysis: a first sky, the exposures corrected with it, and the final sky
+    # in two passes, because the first one still holds a part of every cosmic ray.
     sky = infer(gather(given, target), Learned())
-    given, moved = calibrate(given, sky, gain_error=0.01, reject=RAY)
+    given, moved = calibrate(given, sky, reject=RAY)
+    sky = infer(gather(given, target), Learned())
     record = gather(given, target, sky=sky)
     sky = infer(record, Learned())
 

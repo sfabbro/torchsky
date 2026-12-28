@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import Tensor
 
 from .observation import (
     ImageObservation,
+    ObservationLike,
     PlannedImagePlaneCubeTarget,
     PlannedImagePlaneTarget,
 )
@@ -97,6 +98,19 @@ def _world_to_tangent_plane(
     return xi, eta
 
 
+def _pixel_to_frame(
+    wcs: WCS, pixels: Tensor, frame: str, equinox: float | None
+) -> Tensor:
+    """Longitude and latitude ``(N, 2)`` in a celestial frame of pixels ``(N, 2)``."""
+    lon, lat = wcs.pixel_to_world(pixels[:, 0], pixels[:, 1])
+    if getattr(wcs, "celestial_frame", "ICRS") != frame or (
+        equinox is not None and getattr(wcs, "celestial_equinox", None) != equinox
+    ):
+        lon, lat = wcs.convert_celestial(lon, lat, frame, to_equinox=equinox)
+    world = torch.stack((lon, lat), dim=-1).detach()
+    return _to(world, device="cpu", dtype=torch.float64)
+
+
 def _adaptive_tangent_boundary(
     wcs: WCS,
     *,
@@ -109,12 +123,8 @@ def _adaptive_tangent_boundary(
     max_depth: int,
 ) -> Tensor:
     def project(pixel_tensor: Tensor) -> Tensor:
-        world = wcs.pixel_to_world(pixel_tensor)
-        if isinstance(world, tuple):
-            world = torch.stack(world[:2], dim=-1)
-        world = _to(world.detach(), device="cpu", dtype=torch.float64)
         xi, eta = _world_to_tangent_plane(
-            world,
+            _pixel_to_frame(wcs, pixel_tensor, "ICRS", None),
             center_ra_deg=center_ra_deg,
             center_dec_deg=center_dec_deg,
         )
@@ -149,15 +159,8 @@ def _adaptive_projected_boundary(
     max_depth: int,
 ) -> Tensor:
     def project(pixel_tensor: Tensor) -> Tensor:
-        lon, lat = wcs.pixel_to_world(pixel_tensor[:, 0], pixel_tensor[:, 1])
-        if getattr(wcs, "celestial_frame", "ICRS") != target_frame or (
-            target_equinox is not None
-            and getattr(wcs, "celestial_equinox", None) != target_equinox
-        ):
-            lon, lat = wcs.convert_celestial(
-                lon, lat, target_frame, to_equinox=target_equinox
-            )
-        px, py = target_wcs.world_to_pixel(lon, lat)
+        world = _pixel_to_frame(wcs, pixel_tensor, target_frame, target_equinox)
+        px, py = target_wcs.world_to_pixel(world[:, 0], world[:, 1])
         return _to(
             torch.stack((px, py), dim=-1).detach(), device="cpu", dtype=torch.float64
         )
@@ -280,7 +283,8 @@ def _plan_union_footprint_target(
     obs_centers: list[tuple[float, float]] = []
     pixel_scales: list[float] = []
     footprint_records: list[tuple[WCS, int, int]] = []
-    for observation in observations:
+    for number, observation in enumerate(observations):
+        name = getattr(observation, "path", None) or f"observation {number}"
         header = _observation_header_for_footprint(observation, device=device)
         wcs = _sky_wcs(header)
         height, width = _true_image_shape(header)
@@ -293,31 +297,16 @@ def _plan_union_footprint_target(
             ],
             dtype=torch.float64,
         )
-        footprint = wcs.pixel_to_world(pixel_edges)
-        if isinstance(footprint, tuple):
-            footprint = torch.stack(footprint[:2], dim=-1)
-        footprint = _to(footprint.detach(), device="cpu", dtype=torch.float64)
+        footprint = _pixel_to_frame(wcs, pixel_edges, target_frame, equinox)
         if footprint.shape != (4, 2) or not bool(torch.all(torch.isfinite(footprint))):
-            raise RuntimeError(
-                f"Could not determine finite footprint for {observation.path}"
-            )
-        if getattr(wcs, "celestial_frame", "ICRS") != target_frame or (
-            equinox is not None and getattr(wcs, "celestial_equinox", None) != equinox
-        ):
-            lon_c, lat_c = wcs.convert_celestial(
-                footprint[:, 0],
-                footprint[:, 1],
-                target_frame,
-                to_equinox=equinox,
-            )
-            footprint = torch.stack((lon_c, lat_c), dim=-1)
+            raise RuntimeError(f"Could not determine finite footprint for {name}")
         determinant = torch.linalg.det(
             _to(wcs.cd.detach(), device="cpu", dtype=torch.float64)
         )
         obs_scale = math.sqrt(abs(float(determinant)))
         if not math.isfinite(obs_scale) or obs_scale <= 0.0:
             raise RuntimeError(
-                f"Could not determine a non-singular spatial pixel scale for {observation.path}"
+                f"Could not determine a non-singular spatial pixel scale for {name}"
             )
         footprints.append(footprint)
         obs_centers.append(_spherical_union_center(footprint))
@@ -678,7 +667,7 @@ def plan_image_plane_cube_target_from_header(
 
 
 def plan(
-    observations: Sequence[ImageObservation],
+    observations: Sequence[ImageObservation | ObservationLike],
     *,
     projection: str = "TAN",
     frame: str = "icrs",
@@ -695,7 +684,8 @@ def plan(
 ) -> PlannedImagePlaneTarget:
     """Plan a 2D celestial target grid from a set of observations."""
     return plan_image_plane_target(
-        observations,
+        # only the frame and the shape of each are read, which an exposure has too
+        cast(Sequence[ImageObservation], observations),
         reference_index=reference_index,
         header_overrides=header_overrides,
         device=device,

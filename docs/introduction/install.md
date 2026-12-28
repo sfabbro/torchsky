@@ -83,7 +83,8 @@ Exact pins match `[build-system].requires` in `pyproject.toml`.
 Optional extras (from `pyproject.toml`):
 
 - **`map`**: `astropy` and `astroquery` for SVO filter profiles used by
-  ``torchsky map --method field --field-spectral-source=svo`` (the default source).
+  ``torchsky map --method field --field-spectral-source=svo`` (the default source), which
+  also needs ``--svo-facility`` and ``--svo-instrument``.
   Install with `pip install 'torchsky[map]'` when using PyPI wheels, or install
   those packages in your env.
 

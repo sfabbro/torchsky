@@ -1368,6 +1368,10 @@ class WCS(
             jac = torch.stack(jac_cols, dim=-1)
             cd_sub = jac[keep_axes, :]
 
+        # The polynomial of TPV acts on pixels, before CDELT, unless the header has a CD matrix.
+        pixel_first = (
+            self._is_tpv and self._tpv_uses_pixel_intermediate and not dropped_celestial
+        )
         for new_axis, old_axis in enumerate(keep_axes, start=1):
             old_num = old_axis + 1
             ctype = str(self.wcs_params.get(f"CTYPE{old_num}", ""))
@@ -1395,7 +1399,16 @@ class WCS(
                 header[f"CUNIT{new_axis}"] = self.wcs_params[f"CUNIT{old_num}"]
             if self._pixel_shape is not None:
                 header[f"NAXIS{new_axis}"] = int(self._pixel_shape[old_axis])
-            for out_axis, _old_out in enumerate(keep_axes, start=1):
+            if pixel_first:
+                header[f"CDELT{new_axis}"] = (
+                    float(self.cdelt[old_axis].item()) / unit_factor
+                )
+            for out_axis, old_out in enumerate(keep_axes, start=1):
+                if pixel_first:
+                    header[f"PC{new_axis}_{out_axis}"] = float(
+                        self.pc_full[old_axis, old_out].detach().cpu().item()
+                    )
+                    continue
                 header[f"CD{new_axis}_{out_axis}"] = (
                     float(cd_sub[new_axis - 1, out_axis - 1].detach().cpu().item())
                     / unit_factor
@@ -1429,7 +1442,7 @@ class WCS(
             for key, value in self._copy_wcs_header().items():
                 if str(key).startswith(("A_", "B_", "AP_", "BP_")):
                     header[str(key)] = value
-        return WCS(
+        kept = WCS(
             header,
             key=self.wcs_key,
             tabular_axes=tabular_axes,
@@ -1438,6 +1451,13 @@ class WCS(
             det2im1=self.det2im1 if identity_axes else None,
             det2im2=self.det2im2 if identity_axes else None,
         )
+        matrix, offset = self._pixel_affine_matrix, self._pixel_affine_offset
+        if matrix is not None and offset is not None and not dropped_celestial:
+            first, second = (keep_axes.index(a) for a in self._pixel_affine_axes())
+            if first > second:
+                matrix, offset = matrix.flip(0, 1), offset.flip(0)
+            kept._set_pixel_affine(matrix, offset)
+        return kept
 
     def _require_wcs_device(self, value: Tensor, name: str) -> Tensor:
         """Differentiable forms need the WCS on the coordinates' device.
@@ -1467,14 +1487,21 @@ class WCS(
 
     def _pad_image_pixels(self, pixels: Tensor, origin: float) -> Tensor:
         """Append coordinates of implicit length-one FITS image axes."""
-        if self.pixel_n_dim == self.naxis or pixels.shape[-1:] == (self.naxis,):
+        if self.naxis == 1 or pixels.shape[-1:] == (self.naxis,):
             return pixels
         if pixels.shape[-1:] != (self.pixel_n_dim,):
-            raise ValueError(f"pixels must have trailing dimension {self.pixel_n_dim}")
+            raise self._wrong_axes("pixels", pixels, self.pixel_n_dim)
         fixed = pixels.new_full(
             (*pixels.shape[:-1], self.naxis - self.pixel_n_dim), origin
         )
         return torch.cat((pixels, fixed), dim=-1)
+
+    def _wrong_axes(self, name: str, given: Tensor, axes: int) -> ValueError:
+        got = given.shape[-1] if given.ndim else 1
+        hint = " (WCS.celestial has the two sky axes alone)" if got == 2 < axes else ""
+        return ValueError(
+            f"{name} must have trailing dimension {axes}, not {got}{hint}"
+        )
 
     def pixel_to_world(self, *args, **kwargs) -> Union[Tensor, Tuple[Tensor, ...]]:
         """
@@ -1746,6 +1773,8 @@ class WCS(
             )
 
         original_shape = world.shape
+        if self.naxis > 1 and original_shape[-1:] != (self.naxis,):
+            raise self._wrong_axes("world", world, self.naxis)
         world_flat = world.reshape(-1, self.naxis)
 
         # 1. Check if first 2 axes are spatial
@@ -1830,11 +1859,14 @@ class WCS(
 
 
 def _sky_wcs(source: Any) -> WCS:
-    """``source``, a :class:`WCS` or a header, as a WCS whose world is ``(lon, lat)``.
+    """The sky axes of ``source``, a :class:`WCS` or a header, with the world ``(lon, lat)``.
 
     Code that reads ``lon, lat = wcs.pixel_to_world(x, y)`` needs this for headers that list
-    latitude first. Other WCS-like objects are returned as they are.
+    latitude first, and for those with more axes, such as the frequency and the Stokes
+    parameter of a radio image. Other WCS-like objects are returned as they are.
     """
     if hasattr(source, "keys"):
         source = WCS(source)
-    return source._longitude_first() if isinstance(source, WCS) else cast(WCS, source)
+    if not isinstance(source, WCS):
+        return cast(WCS, source)
+    return (source.celestial if source.naxis > 2 else source)._longitude_first()

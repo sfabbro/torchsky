@@ -160,15 +160,14 @@
   ],
   "torchsky.experimental": [
     "defects",
-    "exposure_fit",
     "learned",
     "matched",
     "orbits",
     "psf",
     "record",
     "render",
-    "scene_fit",
     "telescopes",
+    "tiles",
     "trailed"
   ],
   "torchsky.extinction": [
@@ -259,19 +258,6 @@
     "main",
     "text"
   ],
-  "torchsky.instrument": [
-    "ACSWFCDataQuality",
-    "InstrumentDescription",
-    "JWSTDataQuality",
-    "JWSTExposureTiming",
-    "NIRCAM_METADATA_SOURCES",
-    "NIRCAM_UPDEC_BANDS",
-    "NIRCamImagingBand",
-    "WFC3IRDataQuality",
-    "instrument_description",
-    "jwst_exposure_timing",
-    "nircam_imaging_band"
-  ],
   "torchsky.log_lambda": [
     "C_KM_S",
     "convolve_log_lambda",
@@ -322,19 +308,6 @@
   ],
   "torchsky.map.evidence": [
     "EvidenceSnapshot"
-  ],
-  "torchsky.map.exposure_fit": [
-    "ExposurePrediction",
-    "ProductSolver",
-    "ReferenceCatalogue",
-    "SkyFit",
-    "SkyFitConfig",
-    "SkyProduct",
-    "fit_sky",
-    "half_difference",
-    "load_exposures",
-    "predict_exposure",
-    "split_halves"
   ],
   "torchsky.map.field.chromatic": [
     "ChromaticPSFField",

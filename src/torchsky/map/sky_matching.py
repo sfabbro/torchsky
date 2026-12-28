@@ -14,10 +14,12 @@ from torch import Tensor
 from .observation import (
     MapResult,
     Observation,
+    ObservationLike,
     OutlierConfig,
     SkyConfig,
     StackConfig,
     Target,
+    _as_observations,
 )
 from .sky import CrossExposureSkyCorrector, MeshSkyEstimator
 from .quality import DQPolicy, DQRejectionLog
@@ -93,7 +95,7 @@ def _load_existing_observation_valid_mask(
 
 @overload
 def detect_outliers(
-    observations: Sequence[Observation],
+    observations: Sequence[Observation | ObservationLike],
     coadd_result: MapResult | None = None,
     *,
     config: OutlierConfig | None = None,
@@ -116,7 +118,7 @@ def detect_outliers(
 
 @overload
 def detect_outliers(
-    observations: Sequence[Observation],
+    observations: Sequence[Observation | ObservationLike],
     coadd_result: MapResult | None = None,
     *,
     config: OutlierConfig | None = None,
@@ -138,7 +140,7 @@ def detect_outliers(
 
 
 def detect_outliers(
-    observations: Sequence[Observation],
+    observations: Sequence[Observation | ObservationLike],
     coadd_result: MapResult | None = None,
     *,
     config: OutlierConfig | None = None,
@@ -176,6 +178,7 @@ def detect_outliers(
     float rounding at the image's own scale (unit-covariant, unlike an absolute
     constant). ``min_floor`` remains an explicit threshold floor in data units.
     """
+    observations = _as_observations(observations)
     if not observations:
         raise ValueError("At least one Observation is required")
     cfg = config or OutlierConfig()
@@ -407,7 +410,7 @@ def _robust_scalar_sky(
 
 
 def match_sky(
-    observations: Sequence[Observation],
+    observations: Sequence[Observation | ObservationLike],
     *,
     target: Target | Mapping[str, Any] | WCS | None = None,
     config: SkyConfig | None = None,
@@ -437,6 +440,7 @@ def match_sky(
     JWST/Roman ``stcal.skymatch`` global modes (``"global"``, ``"match"``, ``"global+match"``),
     and global overlap-graph rectification (``"constant"``, ``"planar"``, ``"mesh"``).
     """
+    observations = _as_observations(observations)
     if not observations:
         raise ValueError("At least one Observation is required")
     cfg = config or SkyConfig(mode="overlap_constant")

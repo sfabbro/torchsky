@@ -18,7 +18,7 @@ import torch
 from torch import Tensor
 from torchfits import write
 
-from .observation import Observation
+from .observation import Observation, _as_observations
 from .operators.radiometry import WeightRangeError
 from ..device import _to, resolve_device
 from ..sphere.sparse import SparseHealpixMap
@@ -41,6 +41,7 @@ def in_noise_units(
             try:
                 return coadd(observations, *args, **kwargs)
             except WeightRangeError as error:
+                observations = _as_observations(observations)
                 unit = error.unit
                 device = resolve_device(kwargs.get("device"), observations)
                 if unit is None or device.type == "mps":

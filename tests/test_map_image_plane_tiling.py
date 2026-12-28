@@ -17,9 +17,11 @@ from torchsky.map.image_plane_coadd import (
     coadd_image_plane,
 )
 from torchsky.map.planning import (
+    plan,
     plan_image_plane_target,
 )
 from torchsky.map.observation import ImageObservation
+from torchsky.map.operators.subdivision import bounded_subdivide_boundary
 
 pytest.importorskip("torchsky._cpp")
 from map_image_plane_support import (
@@ -370,6 +372,102 @@ def test_plan_union_footprint_contains_curved_sip_edges(tmp_path: Path) -> None:
     assert bool(torch.all(target_pixels[:, 0] <= float(target.shape[1]) - 0.499999))
     assert bool(torch.all(target_pixels[:, 1] >= -0.500001))
     assert bool(torch.all(target_pixels[:, 1] <= float(target.shape[0]) - 0.499999))
+
+
+@pytest.mark.parametrize(
+    "names, frame",
+    [
+        (("GLON-TAN", "GLAT-TAN"), "GALACTIC"),
+        (("ELON-TAN", "ELAT-TAN"), "ECLIPTIC"),
+        (("RA---TAN", "DEC--TAN"), "FK4"),
+    ],
+)
+def test_plan_contains_an_image_in_another_frame(names, frame) -> None:
+    """The grid in ICRS lies around an image whose WCS is not in ICRS."""
+    header = {
+        "CTYPE1": names[0],
+        "CTYPE2": names[1],
+        "CRVAL1": 120.0,
+        "CRVAL2": 40.0,
+        "CRPIX1": 50.5,
+        "CRPIX2": 40.5,
+        "CD1_1": -1.0 / 3600.0,
+        "CD1_2": 0.0,
+        "CD2_1": 0.0,
+        "CD2_2": 1.0 / 3600.0,
+    }
+    if frame == "FK4":
+        header |= {"RADESYS": "FK4", "EQUINOX": 1950.0}
+    target = plan([ImageObservation(data=torch.ones(80, 100), header=header)])
+    wcs = torchsky.WCS(header)
+    assert wcs.celestial_frame == frame
+    corners = torch.tensor(
+        [[-0.5, -0.5], [99.5, -0.5], [99.5, 79.5], [-0.5, 79.5]]
+    ).double()
+    world = wcs.convert_celestial(*wcs.pixel_to_world(*corners.unbind(1)), "ICRS")
+    x, y = target.wcs.world_to_pixel(*world)
+    height, width = target.shape
+    # up to the one cell in which a turned corner ends
+    for at, size in ((x, width), (y, height)):
+        assert -1.5 < float(at.min()) < 0.5
+        assert size - 1.5 < float(at.max()) < size + 0.5
+
+
+def test_plan_says_which_image_shows_no_sky_at_its_corners() -> None:
+    """An image without a file is named by its place in the list."""
+    header = {
+        "CTYPE1": "RA---TAN",
+        "CTYPE2": "DEC--TAN",
+        "CRVAL1": 120.0,
+        "CRVAL2": 40.0,
+        "CRPIX1": 50.5,
+        "CRPIX2": 50.5,
+        "CDELT1": -1.0,
+        "CDELT2": 1.0,
+    }
+    half_a_sphere = {"CTYPE1": "RA---SIN", "CTYPE2": "DEC--SIN"}
+    images = [
+        ImageObservation(data=torch.ones(100, 100), header=header | more)
+        for more in ({}, half_a_sphere)
+    ]
+    with pytest.raises(RuntimeError, match="footprint for observation 1"):
+        plan(images)
+
+
+def test_the_outline_of_an_image_is_refined_where_it_bends() -> None:
+    """Straight lines between the points stay within the tolerance of a curved border."""
+
+    def bend(points):
+        x, y = points.unbind(1)
+        return torch.stack([x + 0.3 * y**2, y + 0.2 * torch.sin(3 * x)], 1)
+
+    corners = torch.tensor([[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0]]).double()
+    calls = []
+
+    def counted(points):
+        calls.append(len(points))
+        return bend(points)
+
+    border = bounded_subdivide_boundary(
+        tuple(corners), map_points=counted, tolerance=1e-3, max_depth=12
+    )
+    assert torch.equal(border[0], border[-1])
+    t = torch.linspace(0, 1, 2001).double()[:, None]
+    true = bend(
+        torch.cat([a + t * (b - a) for a, b in zip(corners, corners.roll(-1, 0))])
+    )
+    a, way = border[:-1], border.diff(dim=0)
+    along = ((true[:, None] - a) * way).sum(-1) / (way**2).sum(-1)
+    near = a + along.clamp(0, 1)[..., None] * way
+    distance = (true[:, None] - near).norm(dim=-1)
+    assert float(distance.amin(1).max()) < 1.2e-3
+    # in the order of the border, whose last point is the first one again
+    assert bool((distance[:-1].argmin(1).diff() >= -1).all())
+    assert len(border) > 20 and len(calls) < 10
+    with pytest.raises(RuntimeError, match="tolerance"):
+        bounded_subdivide_boundary(
+            tuple(corners), map_points=bend, tolerance=1e-9, max_depth=2
+        )
 
 
 def test_coadd_image_plane_identical_wcs(tmp_path) -> None:

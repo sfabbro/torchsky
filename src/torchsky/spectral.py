@@ -1874,11 +1874,7 @@ def _fits_cube_beam(
     if beam_hdu is None:
         if "BMAJ" not in header or "BMIN" not in header:
             return None
-        return GaussianBeam(
-            torch.tensor(float(header["BMAJ"]), dtype=torch.float64),
-            torch.tensor(float(header["BMIN"]), dtype=torch.float64),
-            torch.tensor(float(header.get("BPA", 0)), dtype=torch.float64),
-        )
+        return GaussianBeam.from_header(header)
 
     hdu = hdul[beam_hdu]
     columns = {

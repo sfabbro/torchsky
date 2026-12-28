@@ -46,9 +46,11 @@ one target add and subtract.
 
 **Conventions.** Pixel centres are 0-indexed, ``x`` along columns and ``y`` along
 rows. Exposures of one band share one unit of surface brightness (for example
-MJy/sr), and fluxes are in that unit times arcsec^2. Every array lives on the
-device of the exposures' tensors and in their dtype; positions are computed in
-float64.
+MJy/sr), and fluxes are in that unit times arcsec^2. Values per beam become surface
+brightness when they are divided by the solid angle of the beam; the noise of such an
+image is alike as far as the beam reaches, so its variance needs two thirds of the
+beam's area in pixels as a factor. Every array lives on the device of the exposures'
+tensors and in their dtype; positions are computed in float64.
 
 **Accuracy.** A sky is read between its cells by quintic splines. With three cells
 across the blur a read is right to about 0.05%; :meth:`Record.read_error` gives the
@@ -81,8 +83,9 @@ from torch.autograd.function import once_differentiable
 
 from ..device import _to
 from ..map.image_plane_common import _convert_world_between_wcs
-from ..map.observation import Target
+from ..map.observation import ImageObservation, Target
 from ..map.operators.nested_kernel import _fast_len
+from ..spectral_measure import GaussianBeam
 from ..wcs.core import WCS, _sky_wcs
 from . import _sums
 from .render import PSFModes
@@ -106,11 +109,20 @@ __all__ = [
 # Values placed on the grid at a time; bounds the memory of large exposures.
 _CHUNK = 1 << 20
 # Positions at which a processor reads splines at a time: what they need fits its cache.
-_AT_ONCE = 1 << 14
+_AT_ONCE = 1 << 16
 # Pitch, in detector pixels, of the lattice that finds the part of an exposure on a target.
 _LATTICE = 64
 # Nodes per axis of the splines that read a sky between cells.
 _NODES = 6
+# Their weights at a position ``t`` past a node, times 120: one row for each power of ``t``.
+_QUINTIC = (
+    (1, 26, 66, 26, 1, 0),
+    (-5, -50, 0, 50, 5, 0),
+    (10, 20, -60, 20, 10, 0),
+    (-10, 20, 0, -20, 10, 0),
+    (5, -20, 30, -20, 5, 0),
+    (-1, 5, -10, 10, -5, 1),
+)
 # Cells of margin for the filter behind them; the reach of a cell falls by 0.43 per cell.
 _ROOM = 16
 # Share of the largest value below which the result of a blur is only rounding.
@@ -137,6 +149,11 @@ _WIDE = 33
 # Pixels that two exposures must have in common to tell what noise they share. They give
 # their correlation to 0.03.
 _COMMON = 1000
+# Errors by which a number that white noise makes zero has to differ from it.
+_SURE = 3.0
+# Places at which exposures are compared to learn how the light of a point scatters. They
+# give its variance to 0.3%.
+_PLACES = 1 << 18
 # Share of the values that count as independent after the second difference both ways.
 _FINE = (18 / 35) ** 2
 # Step of the search for the least shared noise. It sets the speed, not the result.
@@ -163,18 +180,14 @@ _MIDDLE = 1, 1, 0.5, 0.173, 0.272, 0.206, 0.241, 0.216, 0.233, 0.22, 0.23, 0.225
 def _splines(t: Tensor, order: int = 0) -> list[Tensor]:
     """Weights ``(..., _NODES)`` of the quintic B-splines around a position with fraction
     ``t``, and their derivatives up to ``order``."""
-    w, lower = [torch.ones_like(t)], []
-    for d in range(1, _NODES):
-        lower.append(torch.stack(w, -1) if d >= _NODES - order else None)
-        left = [torch.zeros_like(t), *w]
-        right = [*w, torch.zeros_like(t)]
-        w = [((t + d - j) * left[j] + (j + 1 - t) * right[j]) / d for j in range(d + 1)]
-    out = [torch.stack(w, -1)]
-    for k in range(1, order + 1):
-        slope = lower[-k]
-        for _ in range(k):
-            slope = F.pad(slope, (1, 0)) - F.pad(slope, (0, 1))
-        out.append(slope)
+    powers = [torch.ones_like(t), t]
+    while len(powers) < _NODES:
+        powers.append(powers[-1] * t)
+    power, rows = torch.stack(powers, -1), t.new_tensor(_QUINTIC) / 120
+    out = [power @ rows]
+    for _ in range(order):
+        rows = rows[1:] * torch.arange(1, len(rows), device=t.device)[:, None]
+        out.append(power[..., : len(rows)] @ rows)
     return out
 
 
@@ -189,18 +202,23 @@ def _spline_response(turns: Tensor) -> Tensor:
     return (64 + 52 * c + 4 * c * c) / 120
 
 
-def _knots(maps: Tensor) -> Tensor:
-    """Coefficients of the splines that pass through ``maps`` ``(M, H, W)``.
+def _filtered(maps: Tensor, gain: Callable[[Tensor], Tensor]) -> Tensor:
+    """``maps`` ``(M, H, W)`` with every frequency times ``gain`` along each axis.
 
     The maps go on beyond the grid with the value of their border."""
     wide = F.pad(maps[None], [_ROOM] * 4, mode="replicate")[0]
     size = tuple(_fast_len(n) for n in wide.shape[-2:])
     kind = {"dtype": maps.dtype, "device": maps.device}
-    y = _spline_response(torch.fft.fftfreq(size[0], **kind))[:, None]
-    x = _spline_response(torch.fft.rfftfreq(size[1], **kind))
-    out = torch.fft.irfft2(torch.fft.rfft2(wide, s=size) / (y * x), s=size)
+    y = gain(torch.fft.fftfreq(size[0], **kind))[:, None]
+    x = gain(torch.fft.rfftfreq(size[1], **kind))
+    out = torch.fft.irfft2(torch.fft.rfft2(wide, s=size) * (y * x), s=size)
     h, w = maps.shape[-2:]
     return out[:, _ROOM : _ROOM + h, _ROOM : _ROOM + w]
+
+
+def _knots(maps: Tensor) -> Tensor:
+    """Coefficients of the splines that pass through ``maps`` ``(M, H, W)``."""
+    return _filtered(maps, lambda turns: 1 / _spline_response(turns))
 
 
 def _cubic(t: Tensor) -> Tensor:
@@ -209,6 +227,20 @@ def _cubic(t: Tensor) -> Tensor:
     return torch.stack(
         [-t * b * c / 6, a * b * c / 2, -a * t * c / 2, a * t * b / 6], -1
     )
+
+
+def _softened(maps: Tensor) -> Tensor:
+    """Light ``(M, H, W)`` as sums show it that no sky held.
+
+    Splines tell what a value sees of the light, and cubic weights share it between cells.
+    In the mean over all places of a cell this blurs the light a little."""
+
+    def kept(turns: Tensor) -> Tensor:
+        c = torch.cos(2 * math.pi * turns)
+        both = 11200 + c * (11141 + c * (807 - c * (457 + 11 * c)))
+        return both / 22680 / _spline_response(turns)
+
+    return _filtered(maps, kept)
 
 
 def _leaning(t: Tensor, low: Tensor, high: Tensor) -> Tensor:
@@ -242,12 +274,23 @@ class _Taps(NamedTuple):
     wy: Tensor  # (N, nodes)
     width: int
 
-    def nodes(self) -> Iterator[tuple[Tensor, Tensor]]:
-        """Flat index and weight of every node in turn."""
-        for i in range(self.wy.shape[1]):
-            for j in range(self.wx.shape[1]):
-                index = self.start + (i * self.width + j)
-                yield index, self.wy[:, i] * self.wx[:, j]
+    def parts(self) -> Iterator[_Taps]:
+        """Some of the positions in turn, on a processor as many as its cache holds."""
+        some = _at_once(self.start.device, len(self.start))
+        ways = (m.split(some) for m in (self.start, self.wx, self.wy))
+        for start, wx, wy in zip(*ways, strict=True):
+            yield _Taps(start, wx, wy, self.width)
+
+    def rows(self) -> Iterator[tuple[Tensor, Tensor]]:
+        """Flat index ``(nodes, N)`` of every row of nodes in turn, and its weight."""
+        side = torch.arange(self.wx.shape[1], device=self.start.device)[:, None]
+        for i, weight in enumerate(self.wy.mT):
+            yield self.start + side + i * self.width, weight
+
+
+def _at_once(device: torch.device, count: int) -> int:
+    """How many of ``count`` positions this device reads at a time."""
+    return _AT_ONCE if device.type == "cpu" else max(count, 1)
 
 
 def _inside(x: Tensor, y: Tensor, shape: tuple[int, int]) -> Tensor:
@@ -298,11 +341,12 @@ def _box(taps: _Taps) -> tuple[tuple[slice, slice], _Taps]:
 
 def _read(maps: Tensor, taps: _Taps) -> Tensor:
     """Weighted sums ``(M, N)`` of ``maps`` ``(M, H, W)`` over the nodes."""
-    flat = maps.reshape(maps.shape[0], -1)
-    out = flat.new_zeros(flat.shape[0], taps.start.numel())
-    for index, weight in taps.nodes():
-        out = out + flat[:, index] * weight
-    return out
+    flat, out = maps.reshape(maps.shape[0], -1), []
+    for part in taps.parts():
+        across = part.wx.mT
+        rows = [(flat[:, at] * across).sum(1) * w for at, w in part.rows()]
+        out.append(sum(rows[1:], rows[0]))
+    return torch.cat(out, 1)
 
 
 def _read_slopes(
@@ -312,33 +356,26 @@ def _read_slopes(
     of the first ``count`` of them along ``x`` and along ``y``. With ``order`` two, also
     their second derivatives: along ``x``, along both, and along ``y``.
 
-    Every node is read once for all of these, and on a processor for as many positions at a
-    time as its cache holds."""
+    Every node is read once for all of these."""
     flat, width = maps.reshape(maps.shape[0], -1), int(maps.shape[2])
-    some = _AT_ONCE if maps.device.type == "cpu" else max(len(x), 1)
+    some = _at_once(maps.device, len(x))
+    side = torch.arange(_NODES, device=maps.device)[:, None]
     orders = [(n - k, k) for n in range(order + 1) for k in range(n + 1)]
     parts = []
     for u, v in zip(x.split(some), y.split(some), strict=True):
         low = [torch.floor(at.detach()) for at in (u, v)]
         wx, wy = (
-            [_to(w, maps.device, maps.dtype) for w in _splines(at - a, order)]
+            [_to(w.mT, maps.device, maps.dtype) for w in _splines(at - a, order)]
             for at, a in zip((u, v), low, strict=True)
         )
         x0, y0 = (a.long() - (_NODES // 2 - 1) for a in low)
-        start = _to(y0 * width + x0, maps.device)
+        row = _to(y0 * width + x0, maps.device) + side
         out = [flat.new_zeros(count if sum(k) else len(flat), len(u)) for k in orders]
         for i in range(_NODES):
-            rows = [
-                torch.zeros_like(out[0]),
-                *map(torch.zeros_like, out[1 : order + 1]),
-            ]
-            for j in range(_NODES):
-                node = flat[:, start + (i * width + j)]
-                rows[0] = rows[0] + node * wx[0][:, j]
-                for k in range(1, order + 1):
-                    rows[k] = rows[k] + node[:count] * wx[k][:, j]
+            node = flat[:, row + i * width]
+            rows = [(node[: count if k else None] * w).sum(1) for k, w in enumerate(wx)]
             for n, (k, m) in enumerate(orders):
-                out[n] = out[n] + rows[k][: len(out[n])] * wy[m][:, i]
+                out[n] = out[n] + rows[k][: len(out[n])] * wy[m][i]
         parts.append(out)
     return [torch.cat(m, 1) for m in zip(*parts, strict=True)]
 
@@ -366,9 +403,14 @@ def _sample_slopes(knots: Tensor, x: Tensor, y: Tensor, order: int = 1) -> Tenso
 
 def _add(out: Sequence[Tensor], values: Sequence[Tensor], taps: _Taps) -> None:
     """Add ``values`` to the flat grids ``out``: the transpose of :func:`_read`."""
-    for index, weight in taps.nodes():
-        for o, v in zip(out, values, strict=True):
-            o.index_add_(0, index, weight * v)
+    some = _at_once(taps.start.device, len(taps.start))
+    parts = zip(taps.parts(), *(v.split(some) for v in values), strict=True)
+    for part, *mine in parts:
+        for row, weight in part.rows():
+            for index, across in zip(row, part.wx.mT, strict=True):
+                share = weight * across
+                for o, v in zip(out, mine, strict=True):
+                    o.index_add_(0, index, share * v)
 
 
 class _Blur:
@@ -405,14 +447,17 @@ def _times(weight: Tensor, maps: Tensor) -> Tensor:
 
 
 class _Spectral(torch.autograd.Function):
-    """``U f(v) U^T`` of symmetric matrices ``U v U^T``, where ``f`` also gives its slope.
+    """``U f(v) U^T`` of symmetric matrices ``U v U^T`` ``(N, P, P)``, where ``f`` also gives
+    its slope.
 
     The gradient holds the divided differences of ``f``. Autograd of ``eigh`` divides by
     the gaps between eigenvalues, and these are zero in a cell without data."""
 
     @staticmethod
     def forward(ctx, matrix, change):  # type: ignore[override]
-        values, vectors = torch.linalg.eigh(matrix)
+        # a GPU asks for a megabyte of room for each matrix, however small it is
+        parts = [torch.linalg.eigh(some) for some in matrix.split(_CHUNK >> 10)]
+        values, vectors = (torch.cat(m) for m in zip(*parts, strict=True))
         new, slope = change(values)
         ctx.save_for_backward(values, vectors, new, slope)
         return (vectors * new[..., None, :]) @ vectors.mT
@@ -760,9 +805,11 @@ class Response:
 
     Args:
         psf: the tables ``T_q``. Mode 0 is the blur itself, and all are scaled so that it
-            sums to one; the others change its shape. A tensor ``(Q, K, K)`` with ``K`` odd
-            is taken as it is, already on the cells of the target, for a beam that is known
-            on the sky.
+            sums to one; the others change its shape. A
+            :class:`~torchsky.spectral_measure.GaussianBeam` is the beam that the header of
+            a radio image gives. A tensor ``(Q, K, K)`` with ``K`` odd is taken as it is,
+            already on the cells of the target, for any other beam that is known on the sky,
+            such as one of an interferometer, which can sum to nothing.
         weights: the coefficients ``c_q``: ``None`` for one mode; ``(Q,)`` numbers that
             hold over the whole exposure; or a callable from detector pixel positions
             ``(x, y)`` to ``(..., Q)``, for a blur that changes over the detector.
@@ -773,33 +820,51 @@ class Response:
             count it once the light is known: in a record that was gathered about a sky.
     """
 
-    psf: PSFModes | Tensor
+    psf: PSFModes | GaussianBeam | Tensor
     weights: Tensor | Callable[[Tensor, Tensor], Tensor] | None = None
     at: tuple[float, float] | None = None
     error: float = 0.0
 
     def __post_init__(self) -> None:
-        k = self._tables
-        if not isinstance(k, Tensor) or not k.is_floating_point():
-            raise TypeError("psf must be a PSFModes or a floating-point tensor")
-        if k.ndim != 3 or k.shape[1] != k.shape[2] or k.shape[1] % 2 == 0:
-            raise ValueError("psf must have shape (Q, K, K) with K odd")
-        if k.shape[0] == 0 or not bool(torch.isfinite(k).all()):
-            raise ValueError("psf must be nonempty and finite")
-        if self.weights is None and k.shape[0] > 1:
+        if isinstance(self.psf, GaussianBeam):
+            if not self.psf.is_scalar:
+                raise ValueError("an exposure has one beam: select its channel")
+        else:
+            k = self.psf.modes if isinstance(self.psf, PSFModes) else self.psf
+            if not isinstance(k, Tensor) or not k.is_floating_point():
+                raise TypeError(
+                    "psf must be a PSFModes, a GaussianBeam or a floating-point tensor"
+                )
+            if k.ndim != 3 or k.shape[1] != k.shape[2] or k.shape[1] % 2 == 0:
+                raise ValueError("psf must have shape (Q, K, K) with K odd")
+            if k.shape[0] == 0 or not bool(torch.isfinite(k).all()):
+                raise ValueError("psf must be nonempty and finite")
+            rounding = torch.finfo(k.dtype).eps * k[0].numel()
+            if isinstance(self.psf, PSFModes) and not bool(
+                k[0].sum() > rounding * k[0].abs().max()
+            ):
+                raise ValueError(
+                    "the tables cannot be scaled to a blur that sums to one, since theirs "
+                    "sums to nothing: give the beam of an interferometer as a tensor on the "
+                    "cells of the target"
+                )
+        if self.weights is None and self._count > 1:
             raise ValueError("a psf of several modes needs weights")
-        if isinstance(self.weights, Tensor) and self.weights.shape != k.shape[:1]:
+        if isinstance(self.weights, Tensor) and self.weights.shape != (self._count,):
             raise ValueError("weights must be one number per mode, or a callable")
         if not 0 <= self.error < math.inf:
             raise ValueError("the error of a blur must be finite and not negative")
 
     @property
-    def _tables(self) -> Tensor:
-        return self.psf.modes if isinstance(self.psf, PSFModes) else self.psf
+    def _count(self) -> int:
+        """The number of tables."""
+        if isinstance(self.psf, GaussianBeam):
+            return 1
+        return len(self.psf.modes if isinstance(self.psf, PSFModes) else self.psf)
 
     def _coefficients(self, x: Tensor, y: Tensor) -> Tensor:
         """The coefficients ``(..., Q)`` of the tables at detector pixels ``(x, y)``."""
-        shape = (*x.shape, self._tables.shape[0])
+        shape = (*x.shape, self._count)
         if self.weights is None:
             return torch.ones(shape, dtype=x.dtype, device=x.device)
         if isinstance(self.weights, Tensor):
@@ -810,33 +875,74 @@ class Response:
         return c
 
 
-def _cells(exposure: Exposure, target: Target) -> Tensor:
-    """Steps on the target, in cells, of one detector pixel along its rows and columns, ``(2, 2)``."""
+def _steps(
+    exposure: Exposure, place: Callable[[Tensor, Tensor], tuple[Tensor, Tensor]]
+) -> Tensor:
+    """What one detector pixel along its rows and columns adds to ``place``, ``(2, 2)``."""
     like, at = exposure.data, exposure.response.at
     if at is None:
         at = (like.shape[1] - 1) / 2, (like.shape[0] - 1) / 2
     kind = {"dtype": torch.float64, "device": _work_device(like)}
     x, y = (torch.tensor([c - 0.5, c + 0.5, c, c], **kind) for c in at)
-    px, py = _place(_as_wcs(exposure.wcs), target.wcs, x, y[[2, 3, 0, 1]])
-    steps = [torch.stack([p[1] - p[0], p[3] - p[2]]) for p in (px, py)]
-    cells = torch.stack(steps).detach()
-    if not bool(torch.isfinite(cells).all()) or float(cells.det().abs()) == 0.0:
+    steps = [torch.stack([p[1] - p[0], p[3] - p[2]]) for p in place(x, y[[2, 3, 0, 1]])]
+    out = torch.stack(steps).detach()
+    if not bool(torch.isfinite(out).all()) or float(out.det().abs()) == 0.0:
         raise ValueError(
             "the middle of an exposure is not on the projection of the target, or its WCS "
             "is not valid"
         )
-    return cells
+    return out
+
+
+def _cells(exposure: Exposure, target: Target) -> Tensor:
+    """Steps on the target, in cells, of one detector pixel along its rows and columns, ``(2, 2)``."""
+    return _steps(exposure, partial(_place, _as_wcs(exposure.wcs), target.wcs))
+
+
+def _degrees(exposure: Exposure) -> Tensor:
+    """The same steps in degrees on the sky, to the east and to the north."""
+
+    def place(x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
+        lon, lat = _sky_wcs(exposure.wcs).pixel_to_world(x, y)
+        east = torch.remainder(lon - lon[0] + 180, 360) - 180
+        return east * lat.mean().deg2rad().cos(), lat
+
+    return _steps(exposure, place)
+
+
+def _pixels(
+    exposure: Exposure, target: Target, x: Tensor, y: Tensor
+) -> tuple[Tensor, Tensor]:
+    """The columns and rows of an exposure at places on the target, to a hundredth, by steps
+    along a plane. Only the way from the detector to the sky has to be known."""
+    wcs, back = _as_wcs(exposure.wcs), torch.linalg.inv(_cells(exposure, target))
+    x, y, back = x.double(), y.double(), _to(back, x.device)
+    height, width = exposure.data.shape
+    u, v = (torch.full_like(x, (n - 1) / 2) for n in (width, height))
+    for _ in range(_TURNS):
+        before = u, v
+        px, py = _place(wcs, target.wcs, u, v)
+        du, dv = back @ torch.stack([x - px, y - py])
+        # places far off the detector do not count, and its WCS may not hold there
+        u, v = (u + du).clamp(-9, width + 8), (v + dv).clamp(-9, height + 8)
+        went = torch.maximum((u - before[0]).abs(), (v - before[1]).abs())
+        if not bool((went > 0.01).any()):
+            break
+    return u, v
 
 
 def _noise(exposure: Exposure, target: Target) -> Tensor:
-    """What the noise of an exposure is like, whatever its mask: three numbers.
+    """What the noise of an exposure is like: three numbers.
 
     The weight that it adds to a cell, the variance that one unit of light adds to a value
     over that of a value without light, and the square of the error of its blur. The first
-    two are means over the values, weighted by their inverse variances, so that values with
-    next to no weight do not count."""
+    two are means over the values in use, weighted by their inverse variances, so that
+    values with next to no weight do not count. If a mask hides all values, they are means
+    over the hidden ones."""
     like, variance = exposure.data, exposure.variance
-    ok = torch.isfinite(variance) & (variance > 0)
+    ok = exposure.keep
+    if not bool(ok.any()):
+        ok = torch.isfinite(variance) & (variance > 0)
     if not bool(ok.any()):
         return like.new_zeros(3)
     device, dtype = _work_device(like), torch.float64
@@ -857,6 +963,9 @@ def _kernel(exposure: Exposure, target: Target) -> Tensor:
     psf, like = exposure.response.psf, exposure.data
     if isinstance(psf, Tensor):
         return _to(psf, like.device, like.dtype)
+    if isinstance(psf, GaussianBeam):
+        sky = _degrees(exposure) @ torch.linalg.inv(_cells(exposure, target))
+        return _to(psf.kernel(sky.to(like.dtype))[None], like.device)
     device = _work_device(like)
     table = _to(psf.modes, device, torch.float64)
     table = table * psf.oversample**2 / table[0].sum()
@@ -980,16 +1089,22 @@ class Exposure:
         wcs: a FITS-style header, a :class:`~torchsky.wcs.WCS`, or any object with a
             ``pixel_to_world(x, y)`` that gives degrees in the frame of the target.
         response: the blur of the instrument.
-        band: name of the filter.
+        band: name of the filter, or of the range of energy or frequency.
         mask: ``(H, W)`` Boolean, ``True`` for the values to use. Values that are not
             finite or have no positive variance are never used.
         time_mjd: when it was taken, for the caller's own selections.
         photon: the variance that one unit of light adds to a value, a number or
             ``(H, W)``. It counts wherever a sky says how much light there is, never the
             values themselves, which would bias faint fluxes low.
-        doubt: ``(H, W)`` Boolean, ``True`` for values that a cosmic ray may have hit, as
-            far as an archive can tell. They are not used until :func:`calibrate` finds
-            that they hold no more light than a sky does.
+        doubt: ``(H, W)`` Boolean, ``True`` for values that something may have spoilt, such
+            as a cosmic ray, as far as an archive can tell. They are not used until
+            :func:`calibrate` finds that they hold no more light than a sky does.
+        passband: pivot wavelength and width of the band, in micron, for a prior that
+            compares bands. The width is the integral of the transmission over its largest
+            value.
+        pointing_error: how far off ``wcs`` may be, in arcsec along each axis, and
+        gain_error: how far off the scale of the values may be, as a share of it. Both are
+            standard deviations, for :func:`calibrate`.
     """
 
     data: Tensor
@@ -1001,6 +1116,9 @@ class Exposure:
     time_mjd: float | None = None
     photon: Tensor | float = 0.0
     doubt: Tensor | None = None
+    passband: tuple[float, float] | None = None
+    pointing_error: float | None = None
+    gain_error: float | None = None
 
     def __post_init__(self) -> None:
         if self.data.ndim != 2 or not self.data.is_floating_point():
@@ -1017,6 +1135,10 @@ class Exposure:
             raise TypeError("mask must be Boolean, True for the values to use")
         if self.doubt is not None and self.doubt.dtype != torch.bool:
             raise TypeError("doubt must be Boolean, True for values that may be hit")
+        if self.passband is not None:
+            pivot, width = self.passband
+            if not (0 < pivot < math.inf and 0 < width < math.inf):
+                raise ValueError("passband must be a wavelength and a width, in micron")
 
     @property
     def keep(self) -> Tensor:
@@ -1030,6 +1152,23 @@ class Exposure:
         ok = ok & (self.variance > 0)
         return ok if self.mask is None else ok & self.mask
 
+    def as_observation(self) -> ImageObservation:
+        """This exposure without its blur, as :mod:`torchsky.map` reads it: with the inverse
+        variance as weight, and only the values that are used.
+
+        :func:`~torchsky.map.coadd`, :func:`~torchsky.map.resample` and the like call this
+        themselves, so they take exposures as they are."""
+        keep = self.keep
+        return ImageObservation(
+            data=self.data,
+            wcs=self.wcs,
+            weight_map=torch.where(keep, 1 / self.variance.where(keep, 1), 0),
+            weight_is_inverse_variance=True,
+            mask=keep,
+            band_name=self.band,
+            mjd_obs=self.time_mjd,
+        )
+
 
 @dataclass(frozen=True, eq=False)
 class Sky:
@@ -1037,7 +1176,7 @@ class Sky:
 
     Args:
         target: the grid.
-        bands: names of the filters.
+        bands: their names.
         mean: ``(B, Q, H, W)``, one map per kernel of the blur, in the data's unit. Every
             cell needs a value: one hole would reach the whole map through the blur.
         variance: ``(B, H, W)``, of mode 0, or ``None`` if it is not known.
@@ -1113,7 +1252,7 @@ class Sky:
         is that of one sum, whose weight is the derivative of the function.
 
         Args:
-            band: the filter.
+            band: the name of a band.
             ra_deg: ``(N,)`` positions in the frame of the target.
             dec_deg: ``(N,)`` positions.
             weight: gives the weight at so many arcsec east and north of a position, for two
@@ -1265,7 +1404,7 @@ class Record:
 
     Args:
         target: the grid.
-        bands: names of the filters.
+        bands: their names.
         data: ``(B, Q, H, W)``, the sums ``D_q``.
         weight: ``(B, Q, Q, H, W)``, the sums ``W_qp``.
         kernel: ``(B, Q, K, K)``, the blur.
@@ -1279,6 +1418,11 @@ class Record:
             sums hold only the difference from it with the error of sharing.
         misplaced: ``(B, H, W)``, the variance that errors of the blurs add to the flux of a
             point source on every cell. ``None`` stands for zeros.
+        passband: pivot wavelength and width of each band, in micron, or
+            ``None`` where the exposures do not say it.
+        grain: ``(B, 1, H, W)``, what one photon adds to the sums of a cell, in a record
+            whose weights count the photons of a sky already (see :meth:`residual`). A
+            change has a second map, for the photons of the earlier date.
     """
 
     target: Target
@@ -1290,6 +1434,8 @@ class Record:
     noise: Tensor | None = None
     about: Tensor | None = None
     misplaced: Tensor | None = None
+    passband: tuple[tuple[float, float] | None, ...] | None = None
+    grain: Tensor | None = None
 
     def _noise_or_zeros(self) -> Tensor:
         if self.noise is None:
@@ -1310,6 +1456,8 @@ class Record:
             None if self.noise is None else self.noise[one],
             None if self.about is None else self.about[one],
             None if self.misplaced is None else self.misplaced[one],
+            None if self.passband is None else self.passband[one],
+            None if self.grain is None else self.grain[one],
         )
 
     def _each(self) -> Iterator[Record]:
@@ -1352,32 +1500,53 @@ class Record:
         s = _matching(self, sky)
         return (s * (_times(self.weight, s) - 2 * self.data)).sum()
 
-    def _light(self, sky: Sky | None) -> Tensor | None:
+    def _light(self, sky: Sky | None, listed: Tensor | None = None) -> Tensor | None:
         """The light ``(B, Q, H, W)`` that the exposures saw: of the sky that the record was
-        gathered about, or else of ``sky``. ``None`` if neither is known."""
-        if self.about is not None or sky is None:
+        gathered about, or else of ``sky`` and of ``listed`` sources beside it, as an image
+        ``(H, W)``. ``None`` if none is known."""
+        if self.about is not None or (sky is None and listed is None):
             return self.about
-        return _matching(self, sky)
+        light = self.data * 0 if sky is None else _matching(self, sky)
+        return (
+            light if listed is None else light + _to(listed, light.device, light.dtype)
+        )
 
-    def _lit(self, sky: Sky | None) -> Record:
+    def _photons(self, light: Tensor) -> Tensor:
+        """How many times as large ``light`` makes the variance of every cell, ``(B, H, W)``."""
+        noise = self._noise_or_zeros()
+        return 1 + noise[:, 1, None, None] * light[:, 0].clamp(min=0)
+
+    def _lit(self, sky: Sky | None, listed: Tensor | None = None) -> Record:
         """The record with the photon noise of the light in its weights, once and for all."""
-        light = self._light(sky)
+        light, noise = self._light(sky, listed), self._noise_or_zeros()
         if light is None:
             return self
-        noise = self._noise_or_zeros()
-        less = 1 + noise[:, 1, None, None] * light[:, 0].clamp(min=0)
-        less = 1 / less[:, None]
+        less = 1 / self._photons(light)[:, None]
         return replace(
             self,
             data=self.data * less,
             weight=self.weight * less[:, None],
             noise=noise * noise.new_tensor([1.0, 0.0, 1.0]),
+            grain=noise[:, 1, None, None, None] * less,
         )
 
-    def _weighed(self, sky: Sky | None) -> Record:
+    def _grains(self) -> Tensor:
+        """What one photon that comes, and one that is missing, add to the sums of every
+        cell or, with their signs turned, take from them: ``(B, 2, H, W)`` or one number for
+        all cells. A sky without light has no photons to miss."""
+        if self.grain is None:
+            grain = self._noise_or_zeros()[:, 1, None, None, None]
+        else:
+            grain = self.grain
+        return F.pad(grain, (0, 0, 0, 0, 0, 2 - grain.shape[1]))
+
+    def _weighed(self, sky: Sky | None, listed: Tensor | None = None) -> Record:
         """The record with the photon noise of the light, and with what the errors of the
-        blurs make of it, once and for all."""
-        r, light, noise = self._lit(sky), self._light(sky), self._noise_or_zeros()
+        blurs make of it, once and for all. Of sources that are ``listed``, ``(2, H, W)``,
+        the second image is for the errors of the blurs."""
+        everything, known = (None, None) if listed is None else listed
+        r, light = self._lit(sky, everything), self._light(sky, known)
+        noise = self._noise_or_zeros()
         if light is None or not bool((noise[:, 2] > 0).any()):
             return r
         wrong = noise[:, 2, None, None] * _misplaced(light[:, 0], r.kernel[:, 0])
@@ -1394,6 +1563,23 @@ class Record:
         r = self._weighed(sky)
         data = r.data - _times(r.weight, _matching(self, sky))
         return replace(r, data=data, about=None)
+
+    def _beyond(self, sky: Sky | None, listed: Tensor | None = None) -> Record:
+        """What ``sky`` leaves of one band, or all of its light, as if no sky had held any.
+        The light of ``listed`` sources stays, and is in the noise.
+
+        The sums blur the light that no sky held (see :func:`_softened`). Through a blur two
+        cells wide, a point would lack 2% of its light and a shift 7% of its length. So the
+        light that the sums hold exactly is blurred as well, and the kernel has this blur."""
+        r = self._weighed(sky, listed)
+        r = replace(r, kernel=_softened(r.kernel[0])[None], about=None)
+        if self.about is None and sky is None:
+            return r
+        light = r.data * 0 if sky is None else _matching(self, sky)
+        held = r.data * 0 if self.about is None else self.about
+        if not torch.equal(held, light):
+            light = held - _softened((held - light)[0])[None]
+        return replace(r, data=r.data - _times(r.weight, light))
 
     def change(self, before: Record, sky: Sky) -> Record:
         """The record of what changed since ``before``, whatever sky the two share.
@@ -1448,8 +1634,13 @@ class Record:
             gain = torch.where(noise > 0, light / noise.where(noise > 0, 1), 0)
         data, weight = data * gain[:, None], weight * (gain * light)[:, None, None]
         wrong = [r.misplaced for r in (new, old) if r.misplaced is not None]
+        ends = [m * r._grains()[:, :1] for m, r in ((mine, new), (other, old))]
         return replace(
-            new, data=data, weight=weight, misplaced=sum(wrong) if wrong else None
+            new,
+            data=data,
+            weight=weight,
+            misplaced=sum(wrong) if wrong else None,
+            grain=torch.cat(ends, 1) * gain[:, None],
         )
 
     def coadd(self, band: str, fwhm_arcsec: float) -> tuple[Tensor, Tensor]:
@@ -1495,70 +1686,79 @@ class Record:
         return math.sqrt(float((power * error).sum() / power.sum()))
 
     def detect(
-        self, band: str, snr: float, *, negative: bool = False
+        self,
+        band: str,
+        snr: float,
+        *,
+        negative: bool = False,
+        beside: bool = False,
+        background: bool | str = True,
     ) -> dict[str, Tensor]:
         """Point sources above ``snr``, by the matched filter over all exposures together.
 
         This is the best test for an isolated source. Its flux takes no account of
-        neighbours: pass the positions to :meth:`measure` for that. The photon noise of the
-        sky that the record was gathered about counts, and so do the errors of the blurs.
+        neighbours: ask for sources ``beside`` each other, or pass the positions to
+        :meth:`measure` for that.
+
+        The ratio ``snr`` tells how rare it is that a sky without the source shows as much
+        light: as rare as this ratio is in normal noise. With few photons in the area of the
+        blur, as in X-rays, that takes more light than ``snr`` times the error. The photons
+        of all other light that the record was gathered about count as noise, those of the
+        source do not, and the errors of the blurs count too. For the error of a flux ask
+        :meth:`measure`.
 
         Args:
-            band: the filter.
+            band: the name of a band.
             snr: smallest signal-to-noise ratio.
             negative: look for sources that are missing instead (see :meth:`change`).
+            beside: whether each source has to reach ``snr`` beside the others too, all
+                solved together as in :meth:`measure`. The faintest go first, until the light
+                needs every source that stays. For a filter alone, the wings of a star that
+                lies at the edge of the data are more sources beyond it, and faint smooth
+                light lifts noise above ``snr``. Flux and ratio are then those beside the
+                others.
+            background: the level that is solved with sources ``beside`` each other, as in
+                :meth:`measure`.
 
         Returns:
             ``ra_deg``, ``dec_deg``, ``flux`` and ``snr``, brightest first.
         """
-        r = self._select(band)._weighed(None)
-        signal = _Blur(r.kernel, self.target.shape).back(r.data)[0]
-        signal = -signal if negative else signal
-        norm = _curvature(_curve(r.weight, r.kernel), r.kernel)[0]
-        least = _ROUNDING * float(norm.max())
-        ratio = signal / norm.clamp(min=_tiny(norm)).sqrt()
-        ratio = torch.where(norm > least, ratio, 0.0)
-        # between the cells it is higher, but never twice as high
-        peak = _tops(ratio) & (ratio > snr / 2)
-        peak[[0, -1]] = False
-        peak[:, [0, -1]] = False
-        maps = [signal, norm.clamp(min=max(least, _tiny(norm)))]
-        if r.misplaced is not None:
-            maps.append(r.misplaced[0].clamp(min=_tiny(norm)).sqrt())
-        maps = _knots(F.pad(torch.stack(maps)[None], [_NODES] * 4, mode="replicate")[0])
-        device = _work_device(ratio)
-        y, x = (_to(p, device, torch.float64) for p in torch.nonzero(peak).unbind(1))
-
-        def height(x: Tensor, y: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-            """Signal-to-noise ratio and flux of a source at any place, and what wrong
-            blurs add to the variance of its flux, for that of the noise."""
-            signal, norm, *wrong = _sample(maps, x + _NODES, y + _NODES)
-            more = norm * wrong[0] ** 2 if wrong else torch.zeros_like(norm)
-            return signal / norm.sqrt(), signal / norm, more
-
-        # the top of the parabola through three points along each axis, closer every time
-        for side in (1.0, 0.25, 0.0625):
-            top, step = height(x, y)[0], []
-            for dx, dy in ((side, 0.0), (0.0, side)):
-                low, high = (height(x + i * dx, y + i * dy)[0] for i in (-1, 1))
-                bend = (2 * top - low - high).clamp(min=1e-30)
-                shift = ((high - low) / (2 * bend)).clamp(-1, 1)
-                step.append(_to(shift, device, torch.float64) * side)
-            x, y = x + step[0], y + step[1]
-        ratio, flux, more = height(x, y)
-        ratio = ratio / (1 + more).sqrt()
+        one, sign = self._select(band), -1.0 if negative else 1.0
+        noise, device = one._noise_or_zeros(), _work_device(one.data)
+        # The question is whether a sky without the source would show as much. So its own
+        # photons are no noise.
+        dark = replace(one, noise=noise * noise.new_tensor([1.0, 0.0, 1.0]))
+        filters = [_Filter(dark._beyond(None), sign)]
+        x, y = filters[0].tops(snr / 2)
+        if beside and one.about is not None and float(noise[0, 1]) > 0:
+            # beside a bright source, weights that count its photons show faint ones better
+            filters.append(_Filter(one._beyond(None), sign))
+            x, y = _with_others(x, y, *filters[1].tops(snr / 2), self.target.shape)
+        (signal, norm, wrong), *lit = (f(x, y) for f in filters)
+        kernel = _to(filters[0].kernel[0, 0], device, torch.float64)
+        grain = one._grains()[0, int(negative)].expand(self.target.shape)
+        photon = _to(grain[_nearest(x, y, self.target.shape)], device, torch.float64)
+        photon = photon * (kernel**2).sum()
+        counts = _Counts.of(kernel) if bool((photon > 0).any()) else None
+        flux = signal / norm
+        ratio = _sure(counts, flux, 1 / norm, wrong, photon / norm)
         best = torch.argsort(ratio, descending=True)
         best = best[ratio[best] > snr]
-        ra, dec = self.target.wcs.pixel_to_world(
-            *(p[_to(best, device)] for p in (x, y))
+        ra, dec = self.target.wcs.pixel_to_world(x[best], y[best])
+        flux, ratio = flux[best] * sign, ratio[best]
+        if beside:
+            field = self._field(band, ra, dec, None, background)
+            share = lit[0][1] / norm if lit else torch.ones_like(norm)
+            field = field._replace(
+                counts=counts, photon=photon[best], share=share.clamp(max=1)[best]
+            )
+            stay, flux, ratio = field.needed(snr, sign)
+            ra, dec = ra[stay], dec[stay]
+        flux, ratio = (
+            _to(m, self.data.device, self.data.dtype)
+            for m in (flux * _pitch(self.target) ** 2, ratio)
         )
-        area = _pitch(self.target) ** 2 * (-1.0 if negative else 1.0)
-        return {
-            "ra_deg": ra,
-            "dec_deg": dec,
-            "flux": flux[best] * area,
-            "snr": ratio[best],
-        }
+        return {"ra_deg": ra, "dec_deg": dec, "flux": flux, "snr": ratio}
 
     def measure(
         self,
@@ -1567,65 +1767,129 @@ class Record:
         dec_deg: Tensor,
         *,
         sky: Sky | None = None,
-        background: bool = True,
+        about: Sky | None = None,
+        background: bool | str = True,
         radius_arcsec: float | None = None,
     ) -> Fluxes:
         """Fluxes of point sources at given positions, all blends solved together.
 
         The field is solved in tiles ten radii wide, each with every source within two
-        radii of it, and a tile keeps the sources inside it. The photon noise of the sky
-        that the record was gathered about counts, or else that of ``sky``, and so do the
-        errors of the blurs.
+        radii of it, and a tile keeps the sources inside it. The errors count the photons of
+        the sky that the record was gathered about, or else those of the sources and of
+        ``sky``, and what the errors of the blurs make of this light.
+
+        With few photons in the area of the blur, as in X-rays, take a record that was
+        gathered without a sky. The fluxes are then those of the exact fit to the counts. A
+        sky that was fitted to the same few photons gives less weight to the cells where
+        more of them fell by chance, and every source lacks up to half an error of its light.
 
         Args:
-            band: the filter.
+            band: the name of a band.
             ra_deg: ``(N,)`` positions in the frame of the target.
             dec_deg: ``(N,)`` positions.
             sky: a model of everything that is not in the list. The fluxes are then
                 measured on what it leaves, and an error of the model is corrected by
                 the data to first order.
-            background: solve one level per tile too.
+            about: instead, a sky that has the sources too. They are fitted to its image,
+                where all cells count alike, and the data correct this to first order. A
+                galaxy is no point, and how much of its light a point takes depends on the
+                weights of the cells. About a sky, it does not depend on the exposures. For
+                a star both ways give the same.
+            background: whether to solve a level too, one for each tile. ``"own"`` gives one
+                to every source instead, over the cells that it is nearest to. Take that
+                among galaxies: what their light has beyond that of a point goes to their
+                own levels then, and not to a common one, which would make the others
+                fainter. In a crowd of stars, one level for all is known better.
             radius_arcsec: how far from its centre a source is fitted. ``None`` takes the
                 whole kernel. Less is faster, but the light beyond it goes to the
                 neighbours, which matters where bright sources are crowded.
         """
-        r = self._select(band)
-        r = r._weighed(None) if sky is None else r.residual(sky)
-        device = _work_device(r.data)
         ra_deg, dec_deg = (  # a list of numbers would come out in single precision
             p if isinstance(p, Tensor) else torch.as_tensor(p, dtype=torch.float64)
             for p in (ra_deg, dec_deg)
         )
+        if sky is not None and about is not None:
+            raise ValueError(
+                "give a sky without the sources or one about them, not both"
+            )
+        whole = sky if about is None else about
+        fit = partial(
+            self._field, band, ra_deg, dec_deg, whole, background, radius_arcsec
+        )
+        field = fit()
+        flux, error, pairs, values = field.solved()
+        said = self._noise_or_zeros()[_index(self.bands, band), 1:]
+        if self.about is None and about is None and bool((said > 0).any()):
+            # The errors of the blurs carry light far. A source that the exposures did not
+            # see may have any flux, and would spoil the errors of all others. So only the
+            # light counts there that is known. Noise alone brings none of N values further
+            # than this many errors.
+            least = math.sqrt(2 * math.log(max(1, len(flux))))
+            # What a wrong weight does to a flux is of second order. After two rounds it is
+            # a hundredth of an error, also for a few photons.
+            for _ in range(2):
+                noise = (error**2 - field.wrong).sqrt()
+                known = flux.where(flux.abs() > least * noise, 0)
+                field = fit(torch.stack([field.light(f) for f in (flux, known)]))
+                flux, error, pairs, values = field.solved()
+        if about is not None:
+            kernel = self.kernel[_index(self.bands, band)][:1]
+            image = _to(
+                _softened(_maps(about, self.target, band, kernel)),
+                *(flux.device, flux.dtype),
+            )
+            alike = field._replace(
+                data=image, weight=torch.ones_like(image)[None], kernel=field.kernel[:1]
+            )
+            flux = flux + alike.solved()[0]
+        n, area = flux.numel(), _pitch(self.target) ** 2
+        covariance = torch.sparse_coo_tensor(
+            pairs, values * area**2, (n, n), check_invariants=False
+        )
+        return Fluxes(flux * area, error * area, covariance, ra_deg, dec_deg)
+
+    def _field(
+        self,
+        band: str,
+        ra_deg: Tensor,
+        dec_deg: Tensor,
+        sky: Sky | None = None,
+        background: bool | str = True,
+        radius_arcsec: float | None = None,
+        listed: Tensor | None = None,
+    ) -> _Field:
+        """The sums of a band with some sources in them (see :meth:`measure`). The light of
+        ``listed`` sources is in their noise (see :meth:`_weighed`)."""
+        if background not in (True, False, "own"):
+            raise ValueError(f"background is True, False or 'own', not {background!r}")
+        r = self._select(band)._beyond(sky, listed)
+        device = _work_device(r.data)
         data, weight, kernel = (
             _to(m[0], device, torch.float64) for m in (r.data, r.weight, r.kernel)
         )
-        pitch, radius = _pitch(self.target), kernel.shape[-1] // 2
+        radius = kernel.shape[-1] // 2
         if radius_arcsec is not None:
-            radius = max(1, min(radius, math.ceil(radius_arcsec / pitch)))
+            cells = math.ceil(radius_arcsec / _pitch(self.target))
+            radius = max(1, min(radius, cells))
         kernel = _grow(kernel, kernel.shape[-1] + _NODES)  # room to read its border
         x, y = self.target.wcs.world_to_pixel(
             *(_to(p, device, torch.float64) for p in (ra_deg, dec_deg))
         )
-        rounding = 10 * torch.finfo(r.data.dtype).eps
-        solved = _solve_fluxes(
-            data, weight, kernel, x, y, radius, 10 * radius, background, rounding
-        )
-        flux, error, pairs, values = solved
-        n = flux.numel()
+        wrong = torch.zeros_like(x)
         if r.misplaced is not None:
             at = (  # a source beyond the edge has what the edge has
                 p.clamp(0, m - 1)
                 for p, m in zip((x, y), self.target.shape[::-1], strict=True)
             )
-            wrong = _to(r.misplaced, device, torch.float64)
-            wrong = _sample(_knots(wrong.clamp(min=_tiny(wrong)).sqrt()), *at)[0] ** 2
-            wrong = _to(wrong, error.device, error.dtype)
-            error = (error**2 + wrong).sqrt()
-            values = values + torch.where(pairs[0] == pairs[1], wrong[pairs[0]], 0)
-        covariance = torch.sparse_coo_tensor(
-            pairs, values * pitch**4, (n, n), check_invariants=False
+            moved = _to(r.misplaced, device, torch.float64)
+            moved = _sample(_knots(moved.clamp(min=_tiny(moved)).sqrt()), *at)[0]
+            wrong = _to(moved**2, device, torch.float64)
+        rounding = 10 * torch.finfo(r.data.dtype).eps
+        return _Field(
+            *(data, weight, kernel, x, y, wrong),
+            *(torch.zeros_like(x), torch.ones_like(x)),
+            *(radius, 10 * radius, background, rounding),
         )
-        return Fluxes(flux * pitch**2, error * pitch**2, covariance, ra_deg, dec_deg)
 
     def motion(
         self,
@@ -1644,6 +1908,10 @@ class Record:
         it is by the square of its error. That is taken out. A source has no answer if the
         values cost least for a shift out of its own cells, or if its shift is as uncertain.
 
+        All cells of a source count alike, whatever its light. Weights that fall towards its
+        middle would stay there when it moves, and hold it back where the sky or a blur has
+        its shape a little wrong.
+
         The errors count the photon noise of the light, and what a wrong blur may do to the
         values that are there. For the shifts they take it that a blur moves light sideways
         as easily as in or out. Two dates should show the same parts of a star. If one lacks
@@ -1651,17 +1919,22 @@ class Record:
         pointing are not in here, but in the table of :func:`calibrate`.
 
         Args:
-            band: the filter.
+            band: the name of a band.
             ra_deg: ``(N,)`` positions in the frame of the target.
             dec_deg: ``(N,)`` positions.
             sky: one sky for all dates.
         """
         r = self._select(band)
         q, device = _modes(r.kernel[0]), _work_device(r.data)
-        light, r = _maps(sky, self.target, band, r.kernel[0]), r.residual(sky)
-        light, data, weight, kernel = (
+        light = _maps(sky, self.target, band, r.kernel[0])
+        photons = r._photons(light[None] if r.about is None else r.about)
+        r = r._beyond(sky)
+        photons, light, data, weight, kernel = (
             _to(m, device, torch.float64)
-            for m in (light[:q], r.data[0, :q], r.weight[0, :q, :q], r.kernel[0, :q])
+            for m in (
+                *(photons[0], _softened(light[:q]), r.data[0, :q]),
+                *(r.weight[0, :q, :q], r.kernel[0, :q]),
+            )
         )
         ra_deg, dec_deg = (
             p if isinstance(p, Tensor) else torch.as_tensor(p, dtype=torch.float64)
@@ -1676,7 +1949,8 @@ class Record:
         radius = float((kernel[0] ** 2).sum()) ** -0.5
         rounding = 10 * torch.finfo(r.data.dtype).eps
         moved, covariance = _solve_motions(
-            data, weight, light, kernel, lost, x, y, radius, rounding
+            *(data * photons, weight * photons, light, photons),
+            *(kernel, lost, x, y, radius, rounding),
         )
         # how far one cell along each axis goes to the east and to the north
         turn = moved.new_zeros(len(x), 3, 3)
@@ -1742,6 +2016,7 @@ def _solve_motions(
     data: Tensor,
     weight: Tensor,
     light: Tensor,
+    photons: Tensor,
     kernel: Tensor,
     lost: Tensor | None,
     x: Tensor,
@@ -1752,8 +2027,9 @@ def _solve_motions(
     """Shifts in cells and gain of every source ``(N, 3)``, and their covariance.
 
     Newton's steps go on until one is below a tenth of its own error. A step counts only if
-    the cost falls. Else a quarter of it comes next. ``lost`` is the square of the flux that
-    wrong blurs may lose in every cell."""
+    the cost falls. Else a quarter of it comes next. The weights leave out that the light
+    makes the variance of a cell ``photons`` times as large, and the errors count it.
+    ``lost`` is the square of the flux that wrong blurs may lose in every cell."""
     (h, w), n = data.shape[-2:], len(x)
     knots, light = _knots(light), light.flatten(1)
     half = math.ceil(radius)
@@ -1845,7 +2121,9 @@ def _solve_motions(
         # against the error.
         share = ((here.normal @ bias[..., None])[..., 0] * bias).sum(1, keepdim=True)
         state = state - bias / (1 + share)
-        error = inverse.diagonal(dim1=1, dim2=2).sqrt()
+        noise = here.weighed * photons.flatten()[cell]
+        noise = torch.einsum("aqjc,bqjc->jab", here.design, noise)
+        error = (inverse @ noise @ inverse).diagonal(dim1=1, dim2=2).sqrt()
         known = known & settled & near(state, error)
         # nor is there an answer where the cost has no least value
         known = known & (torch.linalg.cholesky_ex(here.normal - here.bend)[1] == 0)
@@ -1853,7 +2131,9 @@ def _solve_motions(
             shown = _between(kernel, oy, ox)
             dark = lost.flatten()[cell] * ((gx >= 0) & (gx < w) & (gy >= 0) & (gy < h))
             response = torch.einsum("aqjc,qcs->ajs", here.weighed, shown)
-            inverse = inverse + inverse @ _lost(response, dark, shown[0]) @ inverse
+            noise = noise + _lost(response, dark, shown[0])
+        inverse = inverse @ noise @ inverse
+        if lost is not None:
             # light that is lost around a star hardly shifts it, but a lopsided blur does
             middle = dark[:, len(ox) // 2] * (kernel[0] ** 2).sum()
             power = (here.design[:2, 0] ** 2 * on).sum(-1).clamp(min=1e-300)  # (2, S)
@@ -1912,26 +2192,229 @@ def _tops(values: Tensor) -> Tensor:
     return (values == highest) & (values > torch.maximum(above, left))
 
 
-def _stamps(
-    knots: Tensor, x: Tensor, y: Tensor, radius: int, middles: bool = True
-) -> Tensor:
-    """Images ``(Q, N, 2 radius + 1, 2 radius + 1)`` of unit point sources, around their
-    cells, or around the cell at zero."""
-    width, middle = knots.shape[-1], knots.shape[-1] // 2
-    side = torch.arange(2 * radius + 1, device=x.device)[:, None]
-    nodes = torch.arange(1 - _NODES // 2, _NODES // 2 + 1, device=x.device)
+def _nearest(x: Tensor, y: Tensor, shape: tuple[int, int]) -> tuple[Tensor, Tensor]:
+    """Row and column of the cell of a map that each place is nearest to."""
+    row, column = (
+        p.round().long().clamp(0, n - 1) for p, n in zip((y, x), shape, strict=True)
+    )
+    return row, column
 
-    def along(p: Tensor) -> Tensor:
-        """Weights ``(N, 2 radius + 1, K)`` of the splines in every cell along one axis."""
-        first = middle - radius + (p.round() if middles else 0) - p
-        low = torch.floor(first)
-        weights = _spline(first - low)[:, None].expand(-1, 2 * radius + 1, -1)
-        index = low.long()[:, None, None] + side + nodes
-        return knots.new_zeros(p.numel(), 2 * radius + 1, width).scatter_(
-            2, index, weights
+
+def _with_others(
+    x: Tensor, y: Tensor, more_x: Tensor, more_y: Tensor, shape: tuple[int, int]
+) -> tuple[Tensor, Tensor]:
+    """The places, and those of the others that have none of them within two rows and
+    columns."""
+    taken = torch.zeros(1, 1, *shape, device=x.device)
+    taken[(0, 0, *_nearest(x, y, shape))] = 1
+    taken = F.max_pool2d(taken, 5, 1, 2)[0, 0]
+    free = taken[_nearest(more_x, more_y, shape)] == 0
+    return torch.cat([x, more_x[free]]), torch.cat([y, more_y[free]])
+
+
+class _Filter:
+    """The matched filter of one band. For any places it gives the signal of a point source,
+    the information on its flux, and what the errors of the blurs add to the variance of
+    that flux."""
+
+    def __init__(self, record: Record, sign: float) -> None:
+        self.kernel, shape = record.kernel, record.target.shape
+        signal = sign * _Blur(self.kernel, shape).back(record.data)[0]
+        norm = _curvature(_curve(record.weight, self.kernel), self.kernel)[0]
+        tiny, least = _tiny(norm), _ROUNDING * float(norm.max())
+        ratio = signal / norm.clamp(min=tiny).sqrt()
+        self.ratio = torch.where(norm > least, ratio, 0.0)
+        maps = [signal, norm.clamp(min=max(least, tiny))]
+        if record.misplaced is not None:
+            maps.append(record.misplaced[0].clamp(min=tiny).sqrt())
+        maps = F.pad(torch.stack(maps)[None], [_NODES] * 4, mode="replicate")[0]
+        self.knots, self.device = _knots(maps), _work_device(norm)
+
+    def __call__(self, x: Tensor, y: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        signal, norm, *wrong = (
+            _to(m, self.device, torch.float64)
+            for m in _sample(self.knots, x + _NODES, y + _NODES)
+        )
+        return signal, norm, wrong[0] ** 2 if wrong else torch.zeros_like(norm)
+
+    def tops(self, least: float) -> tuple[Tensor, Tensor]:
+        """The places between the cells where the ratio of signal and noise is highest. It
+        exceeds ``least`` in the cells next to them."""
+        peak = _tops(self.ratio) & (self.ratio > least)
+        peak[[0, -1]] = False
+        peak[:, [0, -1]] = False
+        y, x = (
+            _to(p, self.device, torch.float64) for p in torch.nonzero(peak).unbind(1)
         )
 
-    return along(y) @ knots[:, None] @ along(x).mT
+        def height(x: Tensor, y: Tensor) -> Tensor:
+            signal, norm, _ = self(x, y)
+            return signal / norm.sqrt()
+
+        # the top of the parabola through three points along each axis, closer every time
+        for side in (1.0, 0.25, 0.0625):
+            top, step = height(x, y), []
+            for dx, dy in ((side, 0.0), (0.0, side)):
+                low, high = (height(x + i * dx, y + i * dy) for i in (-1, 1))
+                bend = (2 * top - low - high).clamp(min=1e-30)
+                step.append(((high - low) / (2 * bend)).clamp(-1, 1) * side)
+            x, y = x + step[0], y + step[1]
+        return x, y
+
+
+class _Counts(NamedTuple):
+    """How rare a flux is that a matched filter finds in noise of photons.
+
+    The filter adds up photons, each with the height of the blur where it falls. For few of
+    them the sum is not normal: with two photons in the area of a blur, empty fields show 50
+    times as many ratios above 5. The saddle point of the cumulants of the sum gives its
+    chance (Lugannani & Rice 1980, https://doi.org/10.2307/1426607), here as the ratio of
+    normal noise with the same chance. It depends on two numbers only, the flux over the
+    photons that the blur collects without the source, and the square root of these. The
+    tables are in the first."""
+
+    flux: Tensor  # (T,) log(1 + flux), from zero
+    shape: Tensor  # (T,) the ratio of a large flux, for that of normal noise
+    shift: Tensor  # (T,) what is added to it, times shape and the root of the photons
+
+    @classmethod
+    def of(cls, kernel: Tensor) -> _Counts:
+        """The tables of a blur, of any shape. Its sum should be one."""
+        k = kernel.flatten()
+        square = (k**2).sum()
+        each = k / square  # the part of a photon in every cell that the flux counts
+        t, sums = torch.linspace(0, 40, 257, dtype=k.dtype, device=k.device)[1:], []
+        t = t / each.max()
+        for some in t.split(16):
+            x = some[:, None] * each
+            more = torch.expm1(x)
+            sums.append(
+                torch.stack(
+                    [
+                        (k * more).sum(1),
+                        square * (more - x).sum(1),
+                        (k * each * (more + 1)).sum(1),
+                    ]
+                )
+            )
+        flux, kept, spread = torch.cat(sums, 1)
+        gain = 2 * (t * flux - kept)
+        shift = torch.log(t**2 * spread / gain) / (2 * flux)
+        first = (k * each**2).sum() / 6  # the limits for no flux
+        return cls(
+            F.pad(torch.log1p(flux), (1, 0)),
+            F.pad(gain.sqrt() / flux, (1, 0), value=1.0),
+            torch.cat([first[None], shift]),
+        )
+
+    def __call__(self, ratio: Tensor, root: Tensor) -> Tensor:
+        """The ratio with the same chance in normal noise, for a flux ``ratio`` times its
+        error, where ``root`` is the square root of the photons in the noise."""
+        x = torch.log1p((ratio / root).clamp(min=0)).contiguous()
+        i = torch.searchsorted(self.flux, x).clamp(1, len(self.flux) - 1)
+        low, high = self.flux[i - 1], self.flux[i]
+        t = ((x - low) / (high - low)).clamp(max=1)
+        shape, shift = (torch.lerp(m[i - 1], m[i], t) for m in self[1:])
+        return ratio * shape + shift / (shape * root)
+
+
+def _sure(
+    counts: _Counts | None,
+    flux: Tensor,
+    variance: Tensor,
+    wrong: Tensor,
+    photon: Tensor,
+) -> Tensor:
+    """Signal-to-noise ratios of fluxes, or those of normal noise with the same chance. The
+    ``variance`` is taken as that of photons that add the flux ``photon`` each, so where a
+    detector adds noise of its own, the ratios come out a little low and never high. What
+    the errors of the blurs add, ``wrong``, is taken as normal."""
+    total = variance + wrong
+    ratio = flux / total.sqrt()
+    if counts is None:
+        return ratio
+    return counts(ratio, total.sqrt() * (total / variance) / photon)
+
+
+def _stamps(
+    knots: Tensor,
+    x: Tensor,
+    y: Tensor,
+    radius: int,
+    middles: bool = True,
+    shares: Tensor | None = None,
+) -> Tensor:
+    """Images ``(Q, N, 2 radius + 1, 2 radius + 1)`` of unit point sources, around their
+    cells, or around the cell at zero. With the ``shares`` ``(N, Q)`` of the modes, their
+    sum ``(1, N, 2 radius + 1, 2 radius + 1)``."""
+    side, middle = 2 * radius + 1, knots.shape[-1] // 2
+    wide = side + _NODES - 1
+    windows = knots.unfold(1, wide, 1).unfold(2, wide, 1)
+
+    def along(p: Tensor) -> tuple[Tensor, Tensor]:
+        """The first knot that the cells read along one axis, and the weights ``(N, 1, 1,
+        _NODES)`` that they all share, since they lie one cell apart."""
+        first = middle - radius + (p.round() if middles else 0) - p
+        low = torch.floor(first)
+        return low.long() + 1 - _NODES // 2, _spline(first - low)[:, None, None]
+
+    (row, down), (column, across) = along(y), along(x)
+    if shares is None:
+        near = windows[:, row, column]
+    else:
+        near = knots.new_zeros(1, len(x), wide, wide)
+        for mode, share in zip(windows, shares.T, strict=True):
+            near[0].addcmul_(mode[row, column], share[:, None, None])
+    half = near.new_zeros(*near.shape[:2], side, wide)
+    for k in range(_NODES):
+        half.addcmul_(near[:, :, k : k + side], down[..., k])
+    out = near.new_zeros(*near.shape[:2], side, side)
+    for k in range(_NODES):
+        out.addcmul_(half[..., k : k + side], across[..., k])
+    return out
+
+
+def _products(a: Tensor, b: Tensor, x: Tensor, y: Tensor) -> Tensor:
+    """Sums ``(M, M)`` over a map of the products of every image of ``a`` with every one of
+    ``b``. Both are ``(Q, M, S, S)``, and the first cell of image ``m`` lies at
+    ``x[m], y[m]``.
+
+    What the images have in one square of the map are the rows of two small matrices, and
+    the sums over the square are their product. With sides of a third of an image, few
+    cells of the squares lie beyond the images that reach into them."""
+    q, m, s = a.shape[:3]
+    side = -(-s // 3)
+    wide = (s + 2 * side - 2) // side  # squares along an image
+    at = torch.stack((y - y.min(), x - x.min()))
+    down, along = (at // side)[..., None] + torch.arange(wide, device=x.device)
+    square = down[..., None] * (along.max() + 1) + along[:, None]
+    _, of, count = torch.unique(
+        square.flatten(), return_inverse=True, return_counts=True
+    )
+    order, start = of.argsort(), count.cumsum(0) - count
+    # a border of zeros around every image, and an empty image after the last
+    a, b = (
+        F.pad(t.permute(1, 2, 3, 0), (0, 0, 1, 1, 1, 1, 0, 1)).flatten(0, 2)
+        for t in (a, b)
+    )
+    first, span = F.pad(-(at % side), (0, 1)), torch.arange(side, device=x.device)
+    rank, out = count.argsort(descending=True), a.new_zeros(m + 1, m + 1)
+    while len(rank):  # squares with up to twice as many images go together
+        n = int(count[rank[0]])
+        some = rank[: _CHUNK // (n * q * side**2) + 1]
+        some = some[2 * count[some] >= n]
+        rank = rank[len(some) :]
+        slot = torch.arange(n, device=x.device)
+        part = order[(start[some][:, None] + slot).clamp(max=len(order) - 1)]
+        i = torch.where(slot < count[some][:, None], part // wide**2, m)
+        step = torch.stack((part // wide % wide, part % wide)) * side + first[:, i]
+        v, u = (step[..., None] + span).clamp(-1, s) + 1
+        cell = (i[..., None] * (s + 2) + v)[..., None] * (s + 2) + u[..., None, :]
+        left, right = (
+            t.index_select(0, cell.flatten()).view(*i.shape, -1) for t in (a, b)
+        )
+        out.index_put_((i[..., None], i[:, None]), left @ right.mT, accumulate=True)
+    return out[:m, :m]
 
 
 def _inverse(matrix: Tensor, rounding: float) -> tuple[Tensor, Tensor]:
@@ -1939,6 +2422,14 @@ def _inverse(matrix: Tensor, rounding: float) -> tuple[Tensor, Tensor]:
 
     Directions with less than ``rounding`` times the largest eigenvalue are left out, and
     the unknowns that have a part in them are marked."""
+    seen = torch.nonzero(matrix.diagonal() > 0)
+    if len(seen) < len(matrix):  # LAPACK can give up on a matrix with many empty rows
+        inverse, lost = torch.zeros_like(matrix), matrix.diagonal() <= 0
+        if len(seen):
+            inverse[seen, seen.T], lost[seen.T] = _inverse(
+                matrix[seen, seen.T], rounding
+            )
+        return inverse, lost
     factor, failed = torch.linalg.cholesky_ex(matrix)
     if not int(failed):
         inverse = torch.cholesky_inverse(factor)
@@ -1952,94 +2443,250 @@ def _inverse(matrix: Tensor, rounding: float) -> tuple[Tensor, Tensor]:
     return basis @ basis.T, (vectors[:, ~good] ** 2).sum(1) > 1e-6
 
 
-def _solve_fluxes(
-    data: Tensor,
-    weight: Tensor,
-    kernel: Tensor,
-    x: Tensor,
-    y: Tensor,
-    radius: int,
-    tile: int,
-    background: bool,
-    rounding: float,
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Fluxes, errors and covariance (index pairs and values), all in cells.
+class _Blend(NamedTuple):
+    """What the light says about the sources in one part of a field."""
 
-    A combination of sources with less relative information than ``rounding`` has none."""
-    device, dtype = x.device, torch.float64
-    h, w = data.shape[-2:]
-    modes, knots, uniform = kernel.shape[0], _knots(kernel), kernel.sum((1, 2))
-    side = 2 * radius + 1
-    span = torch.arange(side, device=device)
-    oy, ox = (v.reshape(-1) - radius for v in torch.meshgrid(span, span, indexing="ij"))
-    cx, cy = (torch.nan_to_num(v, nan=-1.0).round().long() for v in (x, y))
-    flux = torch.zeros(x.numel(), dtype=dtype, device=device)
-    error = torch.full_like(flux, math.inf)
-    pairs = [torch.zeros(2, 0, dtype=torch.long, device=device)]
-    values = [flux[:0]]
-    seen = torch.nonzero((cx >= 0) & (cy >= 0) & (cx < w) & (cy < h))[:, 0]
-    seen = seen[torch.argsort(cx[seen])]
-    for ty in range(0, h, tile):
-        low, high = ty - 2 * radius, ty + tile + 2 * radius
-        row = seen[(cy[seen] >= low) & (cy[seen] < high)]
-        for tx in range(0, w, tile):
-            ends = torch.tensor(
-                [tx - 2 * radius, tx + tile + 2 * radius], device=device
-            )
-            start, stop = torch.searchsorted(cx[row], ends).tolist()
-            j = row[start:stop]
-            jx, jy, m = cx[j], cy[j], j.numel()
-            own = (jx >= tx) & (jx < tx + tile) & (jy >= ty) & (jy < ty + tile)
-            if not bool(own.any()):
-                continue
-            # the sources of the tile and its surroundings, in the cells around each
-            x0, x1 = max(0, tx - 3 * radius), min(w, tx + tile + 3 * radius + 1)
-            y0, y1 = max(0, ty - 3 * radius), min(h, ty + tile + 3 * radius + 1)
-            box = (..., slice(y0, y1), slice(x0, x1))
-            d, iv = data[box].flatten(1), weight[box].flatten(2)
-            gx, gy = jx[:, None] + ox, jy[:, None] + oy
+    sources: Tensor  # (M,) those in the part and around it
+    own: Tensor  # (M,) which of them lie in the part
+    # (M, M) and (M,), or one more: the level comes last
+    normal: Tensor
+    right: Tensor
+
+    def solved(self, rounding: float) -> tuple[Tensor, Tensor]:
+        """The covariance of the unknowns, and which of them the light cannot tell: those in
+        a combination with less relative information than ``rounding``."""
+        # in units of each unknown's own error; directions without data are left out
+        unit = self.normal.diagonal().clamp(min=1e-300).rsqrt()
+        inverse, lost = _inverse(self.normal * unit[:, None] * unit, rounding)
+        return inverse * unit[:, None] * unit, lost
+
+    def needed(
+        self,
+        covariance: Tensor,
+        lost: Tensor,
+        sure: Callable[[Tensor, Tensor], Tensor],
+        snr: float,
+        sign: float,
+        rounding: float,
+    ) -> Tensor:
+        """Which sources ``(M,)`` reach ``snr`` beside the others that do, from what
+        :meth:`solved` gives. The faintest one goes first, and leaves its light to the
+        others. See :meth:`_Field.needed`."""
+        count = len(self.sources)
+        there = torch.ones_like(lost)
+        alone = sign * self.right / self.normal.diagonal().clamp(min=1e-300).sqrt()
+        # without one of two that the light cannot tell apart, it tells the other
+        while bool(lost[:count].any()):
+            there[torch.where(lost, alone, math.inf)[:count].argmin()] = False
+            on = (there[:, None] & there).to(self.normal.dtype)
+            covariance, lost = self._replace(normal=self.normal * on).solved(rounding)
+            covariance, lost = covariance * on, lost & there
+        flux, there = (covariance @ self.right)[:count], there[:count]
+        covariance = covariance[:count, :count].clone()
+        while bool(there.any()):
+            ratio = sure(sign * flux, covariance.diagonal())
+            ratio = torch.where(there, ratio, math.inf)
+            k = int(ratio.argmin())
+            if float(ratio[k]) >= snr:
+                break
+            there[k] = False
+            row = covariance[k].clone()
+            share = row / row[k]
+            flux = flux - share * flux[k]
+            covariance.addr_(share, row, alpha=-1)
+        return there
+
+
+class _Field(NamedTuple):
+    """The sums of one band and some sources in them, all in cells. It is solved in square
+    parts, each with every source within two radii of it."""
+
+    data: Tensor  # (Q, H, W)
+    weight: Tensor  # (Q, Q, H, W)
+    kernel: Tensor  # (Q, K, K)
+    x: Tensor  # (N,)
+    y: Tensor  # (N,)
+    wrong: Tensor  # (N,) what the errors of the blurs add to the variances
+    # To judge whether a source is there: what a photon adds to its signal, and the share of
+    # the information on it that the light in the noise leaves.
+    photon: Tensor  # (N,)
+    share: Tensor  # (N,)
+    radius: int  # how far from its centre a source counts
+    side: int  # of a part
+    # whether every part has a level of its own, or every source ("own")
+    background: bool | str
+    # A combination of sources with less relative information than this has none.
+    rounding: float
+    counts: _Counts | None = None  # the chance of photons, if they are the noise
+
+    def blends(self, gone: Tensor | None = None) -> Iterator[_Blend]:
+        """The parts with sources in them, one after the other. With the places ``(2, G)`` of
+        sources that were in the field, only the parts that saw one of these."""
+        kernel, x, y = self[2:5]
+        data, weight = self.data.flatten(1), self.weight.flatten(2)
+        radius, tile, background = self.radius, self.side, self.background
+        device, dtype = x.device, torch.float64
+        h, w = self.data.shape[-2:]
+        modes, knots, uniform = kernel.shape[0], _knots(kernel), kernel.sum((1, 2))
+        side = 2 * radius + 1
+        span = torch.arange(-radius, radius + 1, device=device)
+        oy, ox = (v.reshape(-1) for v in torch.meshgrid(span, span, indexing="ij"))
+        cx, cy = (torch.nan_to_num(v, nan=-1.0).round().long() for v in (x, y))
+        seen = torch.nonzero((cx >= 0) & (cy >= 0) & (cx < w) & (cy < h))[:, 0]
+        seen = seen[torch.argsort(cx[seen])]
+        for ty in range(0, h, tile):
+            low, high = ty - 2 * radius, ty + tile + 2 * radius
+            row = seen[(cy[seen] >= low) & (cy[seen] < high)]
+            for tx in range(0, w, tile):
+                ends = torch.tensor(
+                    [tx - 2 * radius, tx + tile + 2 * radius], device=device
+                )
+                if gone is not None:
+                    near = (gone[0] >= ends[0]) & (gone[0] < ends[1])
+                    if not bool((near & (gone[1] >= low) & (gone[1] < high)).any()):
+                        continue
+                start, stop = torch.searchsorted(cx[row], ends).tolist()
+                j = row[start:stop]
+                jx, jy, m = cx[j], cy[j], j.numel()
+                own = (jx >= tx) & (jx < tx + tile) & (jy >= ty) & (jy < ty + tile)
+                if not bool(own.any()):
+                    continue
+                # the sources of the tile and its surroundings, in the cells around each
+                gx, gy = jx[:, None] + ox, jy[:, None] + oy
+                on = (gx >= 0) & (gx < w) & (gy >= 0) & (gy < h)
+                gx, gy = gx.clamp(0, w - 1), gy.clamp(0, h - 1)
+                cell = gy * w + gx
+                shape = _stamps(knots, x[j], y[j], radius).flatten(2) * on
+                seen_by, held = torch.zeros_like(shape), torch.zeros_like(shape[0])
+                for q, iv in enumerate(weight):  # all modes at once take much memory
+                    iv = iv[:, cell]
+                    seen_by[q] = (iv * shape).sum(0)
+                    if background:
+                        held += uniform[q] * torch.einsum("p,pjc->jc", uniform, iv)
+                size = m + (m if background == "own" else int(background))
+                normal = torch.zeros(size, size, dtype=dtype, device=device)
+                right = torch.zeros(size, dtype=dtype, device=device)
+                light = data[:, cell]
+                right[:m] = (shape * light).sum((0, 2))
+                a, b = (t.view(modes, m, side, side) for t in (seen_by, shape))
+                normal[:m, :m] = _products(a, b, jx, jy)
+                if background:  # every cell belongs to the nearest source and its level
+                    x0, x1 = max(0, tx - 3 * radius), min(w, tx + tile + 3 * radius + 1)
+                    y0, y1 = max(0, ty - 3 * radius), min(h, ty + tile + 3 * radius + 1)
+                    cell = (gy - y0) * (x1 - x0) + gx - x0  # in the box of the part
+                    of = torch.arange(m, device=device)[:, None].expand_as(cell)
+                    apart = (gx - x[j][:, None]) ** 2 + (gy - y[j][:, None]) ** 2
+                    touch = shape[0] != 0
+                    if background is True:
+                        # further out, light of sources that are not among these would go
+                        # into the level of all
+                        touch &= (gx - tx >= -radius) & (gx - tx < tile + radius)
+                        touch &= (gy - ty >= -radius) & (gy - ty < tile + radius)
+                    least = apart.new_full(((y1 - y0) * (x1 - x0),), math.inf)
+                    least.scatter_reduce_(0, cell[touch], apart[touch], "amin")
+                    first = touch & (apart <= least[cell])
+                    owner = torch.zeros_like(least, dtype=torch.long)
+                    owner.scatter_reduce_(
+                        0, cell[first], of[first], "amin", include_self=False
+                    )
+                    mine = first & (owner[cell] == of)
+                    level = of[:, 0] * (background == "own")
+                    light, common = (
+                        torch.einsum("q,qjc->jc", uniform, t) for t in (light, seen_by)
+                    )
+                    right[m:].index_add_(0, level, (light * mine).sum(1))
+                    normal[:m, m:].scatter_add_(1, level[owner[cell]], common * touch)
+                    normal[m:, :m] = normal[:m, m:].mT
+                    normal[m:, m:].index_put_(
+                        (level, level), (held * mine).sum(1), accumulate=True
+                    )
+                yield _Blend(j, own, normal, right)
+
+    def light(self, flux: Tensor) -> Tensor:
+        """The image ``(H, W)`` of the sources with these fluxes."""
+        h, w = self.data.shape[-2:]
+        knots, out = _knots(self.kernel[:1]), self.data.new_zeros(h * w)
+        span = torch.arange(-self.radius, self.radius + 1, device=flux.device)
+        inside = (self.x > -0.5) & (self.x < w - 0.5)  # false for NaN
+        inside &= (self.y > -0.5) & (self.y < h - 0.5)
+        for j in torch.nonzero(inside)[:, 0].split(_CHUNK // len(span) ** 2 + 1):
+            x, y = self.x[j], self.y[j]
+            gx = x.round().long()[:, None, None] + span
+            gy = y.round().long()[:, None, None] + span[:, None]
             on = (gx >= 0) & (gx < w) & (gy >= 0) & (gy < h)
-            cell = (gy.clamp(y0, y1 - 1) - y0) * (x1 - x0) + gx.clamp(x0, x1 - 1) - x0
-            shape = _stamps(knots, x[j], y[j], radius).flatten(2) * on
-            seen_by = torch.einsum("qpjc,pjc->qjc", iv[:, :, cell], shape)
-            size = m + int(background)
-            normal = torch.zeros(size, size, dtype=dtype, device=device)
-            right = torch.zeros(size, dtype=dtype, device=device)
-            right[:m] = torch.einsum("qjc,qjc->j", shape, d[:, cell])
-            # every pair of sources whose squares overlap, summed over the cells of one of them
-            shift_x, shift_y = jx[:, None] - jx, jy[:, None] - jy
-            near = (shift_x.abs() < side) & (shift_y.abs() < side)
-            for some in near.triu().nonzero().split(_CHUNK // side**2 + 1):
-                i, k = some.unbind(1)
-                v, u = (span + shift[i, k][:, None] for shift in (shift_y, shift_x))
-                on_v, on_u = (
-                    ((t >= 0) & (t < side)).to(dtype)[..., None] for t in (v, u)
-                )
-                v, u = v.clamp(0, side - 1), u.clamp(0, side - 1)
-                index = (k[:, None] * side + v)[..., None] * side + u[:, None]
-                product = seen_by[:, i] * shape.flatten(1)[:, index.flatten(1)]
-                product = product.view(modes, -1, side, side) @ on_u
-                normal[i, k] = normal[k, i] = (product * on_v).sum((0, 2, 3))
-            if background:
-                touched = torch.zeros_like(d[0], dtype=torch.bool)
-                touched[cell[shape[0] != 0]] = True
-                held = torch.einsum("p,qpc->qc", uniform, iv[:, :, touched])
-                normal[m, m] = uniform @ held.sum(1)
-                normal[:m, m] = normal[m, :m] = torch.einsum(
-                    "qjc,q->j", seen_by, uniform
-                )
-                right[m] = uniform @ d[:, touched].sum(1)
-            # solved in units of each unknown's own error; directions without data are left out
-            unit = normal.diagonal().clamp(min=1e-300).rsqrt()
-            covariance, lost = _inverse(normal * unit[:, None] * unit, rounding)
-            covariance = covariance * unit[:, None] * unit
+            image = _stamps(knots, x, y, self.radius)[0] * flux[j, None, None]
+            out.index_add_(0, (gy * w + gx)[on], image[on])
+        return out.view(h, w)
+
+    def solved(self) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Fluxes, errors and covariance (index pairs and values)."""
+        flux = torch.zeros_like(self.x)
+        error = torch.full_like(flux, math.inf)
+        pairs = [torch.zeros(2, 0, dtype=torch.long, device=flux.device)]
+        values = [flux[:0]]
+        for blend in self.blends():
+            covariance, lost = blend.solved(self.rounding)
             spread = covariance.diagonal().clamp(min=0).sqrt()
-            q = torch.nonzero(own)[:, 0]
-            flux[j[q]] = (covariance @ right)[q]
+            j, q = blend.sources, torch.nonzero(blend.own)[:, 0]
+            flux[j[q]] = (covariance @ blend.right)[q]
             error[j[q]] = torch.where(lost, math.inf, spread)[q]
-            pairs.append(torch.stack([j[q].repeat_interleave(m), j.repeat(q.numel())]))
-            values.append(covariance[q, :m].reshape(-1))
-    return flux, error, torch.cat(pairs, 1), torch.cat(values)
+            pairs.append(
+                torch.stack([j[q].repeat_interleave(len(j)), j.repeat(len(q))])
+            )
+            values.append(covariance[q, : len(j)].reshape(-1))
+        error, pair = (error**2 + self.wrong).sqrt(), torch.cat(pairs, 1)
+        mine = torch.where(pair[0] == pair[1], self.wrong[pair[0]], 0)
+        return flux, error, pair, torch.cat(values) + mine
+
+    def _judge(self, blend: _Blend, sign: float) -> Callable[[Tensor, Tensor], Tensor]:
+        """What gives the signal-to-noise ratios of the sources of ``blend``, from their
+        fluxes and the variances of these.
+
+        The question is whether the light would be the same without a source. So the photons
+        of all other light in its area are noise, and its own are not. What a source sees of
+        the other light is the flux that it would have alone, less the one that it has."""
+        j, wrong = blend.sources, self.wrong[blend.sources]
+        norm = blend.normal.diagonal()[: len(j)].clamp(min=1e-300)
+        alone = sign * blend.right[: len(j)] / norm
+        photon, share = self.photon[j], self.share[j]
+
+        def sure(flux: Tensor, variance: Tensor) -> Tensor:
+            others = 1 + photon * (alone - flux).clamp(min=0)
+            variance = variance.clamp(min=1e-300) * share * others
+            return _sure(self.counts, flux, variance, wrong, photon * share / norm)
+
+        return sure
+
+    def needed(self, snr: float, sign: float) -> tuple[Tensor, Tensor, Tensor]:
+        """Which sources reach ``snr`` beside the others that do, brightest first, and their
+        fluxes and signal-to-noise ratios there. ``sign`` is -1 for missing sources."""
+        there = torch.ones(len(self.x), dtype=torch.bool, device=self.x.device)
+        flux, ratio = torch.zeros_like(self.x), torch.zeros_like(self.x)
+        cells, left = torch.stack((self.x, self.y)).round(), None
+        while True:
+            stay = torch.nonzero(there)[:, 0]
+            rows = ("x", "y", "wrong", "photon", "share")
+            now = self._replace(**{k: getattr(self, k)[stay] for k in rows})
+            gone = torch.zeros_like(there)
+            for blend in now.blends(left):  # in the others nothing has changed
+                j, own = stay[blend.sources], blend.own
+                covariance, lost = blend.solved(self.rounding)
+                light = (covariance @ blend.right)[: len(j)]
+                sure = now._judge(blend, sign)
+                beside = sure(sign * light, covariance.diagonal()[: len(j)])
+                beside = torch.where(lost[: len(j)], 0.0, beside)
+                flux[j[own]], ratio[j[own]] = light[own], beside[own]
+                if bool((beside[own] < snr).any()):
+                    rest = (sure, snr, sign, self.rounding)
+                    gone[j[own & ~blend.needed(covariance, lost, *rest)]] = True
+            if not bool((ratio[there] < snr).any()):
+                break
+            if not bool(gone.any()):  # two parts do not agree about their border
+                gone[torch.where(there, ratio, math.inf).argmin()] = True
+            there, left = there & ~gone, cells[:, gone]
+        order = torch.argsort(torch.where(there, ratio, -math.inf), descending=True)
+        order = order[: int(there.sum())]
+        return order, flux[order], ratio[order]
 
 
 # ------------------------------------------------------------------ joining and matching
@@ -2049,9 +2696,13 @@ def _join(target: Target, parts: Sequence[tuple[int, Record]]) -> Record:
     count: dict[str, int] = {}
     noise: dict[str, list[tuple[Tensor, Tensor]]] = {}
     wrong: dict[str, list[tuple[Tensor, Tensor]]] = {}
+    grain: dict[str, list[tuple[Tensor, Tensor]]] = {}
+    passband: dict[str, tuple[float, float] | None] = {}
     moved = []
     for sign, r in parts:
         for i, name in enumerate(r.bands):
+            said = None if r.passband is None else r.passband[i]
+            passband[name] = passband.get(name) or said
             own = r.kernel[i, : _modes(r.kernel[i])]
             kernels[name], share = _span(kernels.get(name, own), own)
             count[name] = count.get(name, 0) + sign * r.count[i]
@@ -2061,6 +2712,9 @@ def _join(target: Target, parts: Sequence[tuple[int, Record]]) -> Record:
             if any(r.misplaced is not None for _, r in parts):
                 own = r.data[i, 0] * 0 if r.misplaced is None else r.misplaced[i]
                 wrong.setdefault(name, []).append((total, own))
+            if any(r.grain is not None for _, r in parts):
+                own = r._grains()[i].expand(2, *target.shape)
+                grain.setdefault(name, []).append((total, own))
     modes = max(len(k) for k in kernels.values())
     size = max(k.shape[-1] for k in kernels.values())
     like = parts[0][1].data
@@ -2085,8 +2739,14 @@ def _join(target: Target, parts: Sequence[tuple[int, Record]]) -> Record:
             about = None
         elif not torch.equal(r.about, about):
             about = None
-    more = torch.stack([_mean(wrong[b]) for b in names]).clamp(min=0) if wrong else None
-    return Record(target, names, data, weight, kernel, counts, typical, about, more)
+    more, ends = (
+        torch.stack([_mean(rows[b]) for b in names]).clamp(min=0) if rows else None
+        for rows in (wrong, grain)
+    )
+    said = tuple(passband[b] for b in names)
+    return Record(
+        target, names, data, weight, kernel, counts, typical, about, more, said, ends
+    )
 
 
 def _mean(rows: Sequence[tuple[Tensor, Tensor]]) -> Tensor:
@@ -2247,7 +2907,7 @@ class _Sums:
         self.data: list[Tensor] = []
         self.weight: dict[tuple[int, int], Tensor] = {}
         self.noise: list[tuple[Tensor, Tensor]] = []
-        self.count = 0
+        self.count, self.passband = 0, first.passband
 
     def _empty(self) -> Tensor:
         return self.like.new_zeros(self.target.shape)
@@ -2313,6 +2973,7 @@ class _Sums:
             total = total + iv.sum()
         self.count += int(seen)
         self.noise.append((total, _noise(e, self.target)))
+        self.passband = self.passband or e.passband
 
     def _level(self, side: _Side, p: _Piece) -> Tensor:
         """What the pixels of a piece find on one side. Nothing comes from beyond the edge of
@@ -2336,6 +2997,7 @@ class _Sums:
             self.kernel[None],
             (self.count,),
             _mean(self.noise)[None],
+            passband=(self.passband,),
         )
 
 
@@ -2499,8 +3161,8 @@ def calibrate(
     exposures: Iterable[Exposure],
     sky: Sky,
     *,
-    pointing_error: float = 0.3,
-    gain_error: float = math.inf,
+    pointing_error: float | None = None,
+    gain_error: float | None = None,
     background_error: float = math.inf,
     motion_error: float = 0.0,
     reject: float | None = None,
@@ -2513,6 +3175,11 @@ def calibrate(
     distance (Huber). The photon noise of the sky, its stated variance and the light
     that a wrong blur moves add to the noise of a value.
 
+    Only light that stands out of the noise of the exposure says where it points and how
+    bright it is. Of the rest nobody knows how much is noise that the sky took from the
+    exposures. Such noise would hold each of them where it stands, and one with more noise
+    than it states would look brighter in every round.
+
     With a blur that may be wrong (:attr:`Response.error`), the exposure is what most patches
     of the sky agree on. Each patch is as wide as the kernel of the blur, and has a gain and a
     level of its own beside those of the exposure. So neither a source that has changed nor
@@ -2522,10 +3189,14 @@ def calibrate(
         exposures: read one at a time.
         sky: the sky they are compared with.
         pointing_error: standard deviation of the pointing about the header before the fit,
-            in arcsec along each axis. The fit starts from the best whole cell within three
-            of these. Zero keeps the pointing. A header stays a header and a ``WCS`` a
-            ``WCS``; any other object comes back within one that moves it.
+            in arcsec along each axis. ``None`` takes :attr:`Exposure.pointing_error`: it is
+            the telescope's own, so there is no other default. The fit starts from the best
+            whole cell within three of these. Zero keeps the pointing. A header stays a
+            header and a ``WCS`` a ``WCS``; any other object comes back within one that
+            moves it.
         gain_error: standard deviation of the gain about one before the fit; zero keeps it.
+            ``None`` takes :attr:`Exposure.gain_error`, or lets the gain go free where an
+            exposure has none.
         background_error: the same for the background about zero.
         motion_error: how far a star may have moved since the other exposures, as a
             standard deviation in arcsec along each axis. One bright star that moved would
@@ -2557,19 +3228,22 @@ def calibrate(
         and ``dy_arcsec`` along the axes of the target, ``gain`` and ``background``, each
         with its ``_error``, and ``rejected``, the number of values left out.
     """
-    errors = {
-        "pointing_error": pointing_error,
-        "gain_error": gain_error,
-        "background_error": background_error,
-    }
-    for name, value in (*errors.items(), ("motion_error", motion_error)):
-        if not value >= 0:
-            raise ValueError(f"{name} must be zero or more")
-    out, rows, left = [], [], []
+    out, rows, left, gains = [], [], [], []
     for e in exposures:
-        fixed, row, beside = _calibrate(
-            e, sky, tuple(errors.values()), motion_error, reject
-        )
+        pointing = e.pointing_error if pointing_error is None else pointing_error
+        gain = e.gain_error if gain_error is None else gain_error
+        if pointing is None:
+            raise ValueError(
+                f"how far off may the pointing of {e.band} be? Give its exposures a "
+                "pointing_error in arcsec, or calibrate one for all of them"
+            )
+        known = pointing, math.inf if gain is None else gain, background_error
+        names = "pointing_error", "gain_error", "background_error", "motion_error"
+        for name, value in zip(names, (*known, motion_error), strict=True):
+            if not value >= 0:
+                raise ValueError(f"{name} must be zero or more")
+        fixed, row, beside = _calibrate(e, sky, known, motion_error, reject)
+        gains.append(known[1])
         out.append(fixed)
         rows.append(row)
         if beside is not None:
@@ -2584,9 +3258,11 @@ def calibrate(
         for k, (wrong, doubt) in enumerate(_wrong(out, left, sky.target, reject)):
             out[k] = replace(out[k], mask=out[k]._usable & ~wrong, doubt=doubt)
             table["rejected"][k] = int(wrong.sum())
-    if gain_error > 0 and not reference:
+    if any(gains) and not reference:
         bands, gain = [e.band for e in out], table["gain"]
-        table["gain"] = _relative(bands, gain, table["gain_error"], gain_error)
+        table["gain"] = _relative(
+            bands, gain, table["gain_error"], gain.new_tensor(gains)
+        )
         for k, back in enumerate((gain / table["gain"]).tolist()):
             data, variance = out[k].data * back, out[k].variance * back**2
             photon = out[k].photon * back
@@ -2594,14 +3270,14 @@ def calibrate(
     return out, table
 
 
-def _relative(bands: list[str], gain: Tensor, error: Tensor, known: float) -> Tensor:
+def _relative(bands: list[str], gain: Tensor, error: Tensor, known: Tensor) -> Tensor:
     """The gains without what those of a band have in common.
 
     They are fits to a sky that is too bright or too faint by an unknown factor. ``known``
     is the standard deviation of each about one before the fit, and ``error`` after it. So
     a gain is the mean of one and of what the exposure alone tells of it, and only the
     share of the second loses the factor. The mean of what is left is one."""
-    share = 1 - (error / known) ** 2
+    share = 1 - (error / known).where(known > 0, 1) ** 2
     seen = (gain - 1 + share).clamp(min=0)  # the share times what it tells
     left = gain.clone()
     for band in set(bands):
@@ -2639,8 +3315,15 @@ def _calibrate(
     nothing = f"an exposure of {e.band} has no values on the sky's target"
     if int(sure.sum()) < 8:
         raise ValueError(nothing)
+    weight = noise.new_zeros(target.shape)
+    weight = weight.index_put(_nearest(x, y, target.shape), 1 / noise, True)
+    each, grain, _ = _to(_noise(e, target), device, dtype)
+    light, blur = (_to(m[0], device, dtype) for m in (maps, kernel))
+    clear = _clear(light, blur, weight, grain / each)
     points, reach = known[0] > 0, int(min(3 * known[0] / pitch, max(target.shape)))
-    first = _coarse_shift(e, sky, maps, reach) if reach else (0.0, 0.0)
+    first = (0.0, 0.0)
+    if reach:
+        first = _coarse_shift(e, sky, maps * _to(clear, maps.device), reach)
     known = (known[0] / pitch, known[0] / pitch, *known[1:])
     free = torch.tensor([s != 0 for s in known], device=device)
     prior = torch.tensor([1 / s**2 if s else 0.0 for s in known], dtype=dtype)
@@ -2660,7 +3343,7 @@ def _calibrate(
         on = _inside(at_x, at_y, target.shape)
         mine, at_x, at_y = mine[on], at_x[on], at_y[on]
         read = _read_slopes(layers, modes, at_x, at_y, 2)
-        light, some = seen.light.clone(), seen.c[:, mine]
+        light, some = seen.light.clone(), seen.c[:, mine] * seen.clear[mine]
         for i, m in enumerate(read):
             light[i, mine] = (_to(m[:modes], device, dtype) * some).sum(0)
         more = _to(read[0][modes:], device, dtype)
@@ -2742,7 +3425,8 @@ def _calibrate(
                 f = patches.agree(normal, curve, right, own, stray, about, prior, some)
                 if f is None:
                     raise ValueError(
-                        f"the sky of {e.band} has nothing to calibrate against"
+                        f"the sky of {e.band} has nothing to calibrate against: no light "
+                        "in it stands out of the noise of an exposure without a gain_error"
                     )
                 if not bool(_moves(f.p - last[0], f.covariance.diagonal().sqrt())):
                     break
@@ -2822,6 +3506,7 @@ def _calibrate(
         usual = patches.motion**2 * torch.eye(2, dtype=dtype, device=device)
         alone = alone.where(~led[..., None], usual)
         t = f.p + F.pad(away, (0, 2))
+        seen = seen._replace(data=d, noise=noise, clear=torch.ones_like(d))
         seen = look(seen, t, torch.ones_like(led[:, 0]))
         seen = seen.judged(f.p[2], torch.ones_like(seen.weight))[0]
         values = seen.at(t)
@@ -2847,6 +3532,7 @@ def _calibrate(
     seen = look(seen, p + own, torch.ones(len(own), dtype=torch.bool, device=device))
     if not bool((seen.share > 0).any()):
         raise ValueError(nothing)
+    seen = seen.without(clear[_nearest(x + p[0], y + p[1], target.shape)])
     (f, seen), left = fit(p, own, seen, sure), None
     if reject is not None:
         left = beside(f, seen, reject)
@@ -2950,6 +3636,7 @@ class _Seen(NamedTuple):
     data: Tensor
     noise: Tensor
     photon: Tensor
+    clear: Tensor  # one where the light stands out of the noise, and zero elsewhere
     unsure: Tensor  # variance of the light that the sky states
     wrong: Tensor  # and the one that a wrong blur adds
     # (6, N) the light, its slopes along x and y, and the second ones along xx, xy and yy
@@ -2967,8 +3654,20 @@ class _Seen(NamedTuple):
         data = known[3]
         zero, light = torch.zeros_like(data), data.new_zeros(6, len(data))
         place = data.new_zeros(patches.count, 4)
-        rest = zero, zero, light, zero, zero, zero, place
+        rest = zero + 1, zero, zero, light, zero, zero, zero, place
         return cls._make([patches.index, *known, *rest])
+
+    def without(self, clear: Tensor) -> _Seen:
+        """The same with no other light than where it is ``clear`` ``(N,)``. The rest is taken
+        from the data as it is here, and says nothing about the numbers."""
+        clear = _to(clear, self.data.device, self.data.dtype)
+        rest = self.light[0] * (1 - clear)
+        return self._replace(
+            data=self.data - rest,
+            noise=self.noise + self.photon * rest.clamp(min=0),
+            light=self.light * clear,
+            clear=clear,
+        )
 
     def only(self, patches: Tensor) -> _Seen:
         """The values of some ``patches`` ``(count,)``."""
@@ -3429,23 +4128,6 @@ class _Jury:
             pull[again] = self._pulls(_Suspects(*(m[again] for m in s)))[0]
         return self._marks(s, ~used & (pull > self.reject))
 
-    def _pixel(self, j: int, x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
-        """The columns and rows of an exposure at places on the target, to a hundredth, by
-        steps along a plane. Only that of the detector to the sky has to be known."""
-        e, back = self.exposures[j], torch.linalg.inv(self.cells[j])
-        height, width = e.data.shape
-        u, v = (torch.full_like(x, (n - 1) / 2) for n in (width, height))
-        for _ in range(_TURNS):
-            before = u, v
-            px, py = _place(e.wcs, self.frame, u, v)
-            du, dv = back @ torch.stack([x - px, y - py])
-            # places far off the detector do not count, and its WCS may not hold there
-            u, v = (u + du).clamp(-9, width + 8), (v + dv).clamp(-9, height + 8)
-            went = torch.maximum((u - before[0]).abs(), (v - before[1]).abs())
-            if not bool((went > 0.01).any()):
-                break
-        return u, v
-
     def _suspects(self, maps: Sequence[Tensor]) -> _Suspects:
         """The values that the maps mark, one per exposure, with those around them."""
         who, at, places = [], [], []
@@ -3465,7 +4147,7 @@ class _Jury:
         for j, (e, used) in enumerate(zip(self.exposures, self.used, strict=True)):
             height, width = e.data.shape
             some = torch.nonzero(who != j)[:, 0]
-            u, v = self._pixel(j, x[some], y[some])
+            u, v = _pixels(e, self.target, x[some], y[some])
             on = (u > -2) & (u < width + 1) & (v > -2) & (v < height + 1)
             some, u, v = some[on], u[on].round(), v[on].round()
             # the pixels around it lie on a plane, to a thousandth of a cell
@@ -3534,9 +4216,9 @@ class _Jury:
                 out[i, k] = _to(m[v, u], x.device, x.dtype)
             wrong[i, k] = e.response.error
             c = e.response._coefficients(u.to(e.data.dtype), v.to(e.data.dtype))
-            images = _stamps(self.knots[j], x[i, k], y[i, k], self.half, False)
-            c = _to(c, x.device, x.dtype).T[..., None]
-            light[i, k] = (images.flatten(2) * c).sum(0)
+            c, knots = _to(c, x.device, x.dtype), self.knots[j]
+            images = _stamps(knots, x[i, k], y[i, k], self.half, False, c)
+            light[i, k] = images[0].flatten(1)
         light = light / (light**2).sum(-1, keepdim=True).sqrt().clamp(min=_tiny(light))
         alike = light @ light.mT
         mean, variance, same = _foretold(value, own, shared.sqrt(), alike)
@@ -3702,6 +4384,32 @@ def _with_variances(
     return torch.cat(out)
 
 
+def _clear(light: Tensor, kernel: Tensor, weight: Tensor, photon: Tensor) -> Tensor:
+    """The cells ``(H, W)`` where ``light`` stands out of the noise of one exposure, whose
+    values have these inverse variances: ``weight``, summed over the values in each cell.
+
+    There a point source through the blur ``(K, K)``, beside a level of its own, is above
+    all that noise shows in as many cells. Of fainter light nobody knows how much is noise
+    that the sky took from the exposures. Such noise would say of an exposure that it stands
+    where it should, and that its scale is that of its true noise over the stated one. One
+    ``photon`` gives this flux."""
+    level = torch.ones_like(kernel)
+    ways = torch.stack([kernel, level, kernel**2])[:, None]
+    blur = _Blur(ways, (int(light.shape[0]), int(light.shape[1])))
+    signal, total, _ = blur.back((weight * light)[None, None])
+    share, whole, norm = blur.back(weight[None, None])
+    whole = whole.clamp(min=_ROUNDING * float(whole.max()))
+    signal, norm = (signal - share * total / whole).abs(), norm - share**2 / whole
+    least = math.sqrt(2 * math.log(light.numel()))
+    clear = signal > least * norm.clamp(min=_ROUNDING * float(norm.max())).sqrt()
+    if float(photon) > 0:
+        # few photons come together by chance more often than normal noise is as high
+        error = 1 / norm[clear].sqrt()
+        ratio = signal[clear] * error
+        clear[clear.clone()] = _Counts.of(kernel)(ratio, error / photon) > least
+    return clear
+
+
 def _coarse_shift(
     e: Exposure, sky: Sky, maps: Tensor, reach: int
 ) -> tuple[float, float]:
@@ -3784,30 +4492,40 @@ def _moved(wcs: Any, target: Target, shift: tuple[float, float], image: Any) -> 
 
 
 def whiten(exposures: Iterable[Exposure], sky: Sky) -> tuple[list[Exposure], Tensor]:
-    """Take out of each exposure the noise that it shares with the others.
+    """Take out of each exposure the noise that its values share, and state what is left.
 
-    A record needs noise that is new in every value. But a part of it can stay on the
-    pixels of a detector from one exposure to the next, such as the noise of the dark
-    frame that was subtracted from all of them. Exposures that look at one place with
-    the same pixels then agree on light that is not there.
+    A record needs noise that is new in every value. Three kinds of noise are not.
 
-    Where the same pixel looks at different places, two exposures have nothing but this
-    part in common. So what ``sky`` leaves in them tells how much each pair shares.
-    Exposures that look at one place share light too. There only the highest frequencies
-    of the pixels tell, where the blur lets almost no light through. The least pattern
-    that explains all pairs is taken.
-
-    Each value then loses what the exposures of other places tell about its noise, and
-    its variance becomes what they cannot tell: the mean and the variance of a normal
+    One stays on the pixels of a detector from one exposure to the next, such as the noise
+    of the dark frame that was subtracted from all of them. Exposures that look at one
+    place with the same pixels then agree on light that is not there. Where the same pixel
+    looks at different places, two exposures have nothing but this part in common. So what
+    ``sky`` leaves in them tells how much each pair shares. Exposures that look at one
+    place share light too. There only the highest frequencies of the pixels tell, where
+    the blur lets almost no light through. The least pattern that explains all pairs is
+    taken. Each value then loses what the exposures of other places tell about its noise,
+    and its variance becomes what they cannot tell: the mean and the variance of a normal
     distribution whose other values are known. What is left in the exposures of one band
     and one place stays in their data. Their variance grows, so that their sum has the
     noise of this part once, and not as if it averaged away. The noise that is new is
     scaled to the scatter that is seen.
 
-    Exposures that share nothing leave each other as they are. So filters and detectors
-    can be mixed, if all arrays have one shape and every exposure of a detector has the
-    same pixel at the same place of its array. Give the exposures as they came, not
-    those that an earlier call returned.
+    One is common to the values of a row or a column, because the electronics drift while
+    they read the detector. The drift is a sum of levels: one for a row, one for each half
+    of it, and so on. Each value loses what the rest of its row and its column tells about
+    them. Values so close that they can hold the same source do not tell of each other.
+
+    One is common to neighbours, and nothing else tells it. The light of a point then
+    scatters more from one exposure to the next than its values say. The variances of a
+    band grow by as much. One exposure alone has no next one: what its neighbours share
+    then passes for light, and its variance comes out too small. State this noise in the
+    variance, and do not call ``whiten``.
+
+    Exposures that share nothing leave each other as they are, and nothing is taken from
+    rows, columns or neighbours that is not certain by three times the error of white
+    noise. So filters and detectors can be mixed, if every exposure of a detector has the
+    same pixel at the same place of its array. Give the exposures as they came, not those
+    that an earlier call returned.
 
     Values more than four standard deviations from the sky, such as cosmic rays, tell
     nothing about the pattern. What is wider than 33 pixels stays, because it could be
@@ -3826,14 +4544,37 @@ def whiten(exposures: Iterable[Exposure], sky: Sky) -> tuple[list[Exposure], Ten
     exposures = list(exposures)
     if not exposures:
         raise ValueError("whiten needs at least one exposure")
-    if len({tuple(e.data.shape) for e in exposures}) > 1:
-        raise ValueError("whiten needs exposures whose arrays have one shape")
+    target, n = sky.target, len(exposures)
+    out, first = list(exposures), exposures[0].data
+    share, one_place = (first.new_zeros(n, n) for _ in range(2))
     with torch.no_grad():
         rows = []
         for e in exposures:
             shown, noise, followed = _shown(sky, e)
-            rows.append(_remainder(e, shown, noise, followed))
-        return _parted(exposures, rows, list(_apart(exposures, sky.target)))
+            rows.append(_remainder(e, target, shown, noise, followed))
+        for shape in dict.fromkeys(e.data.shape for e in exposures):
+            of = [k for k, e in enumerate(exposures) if e.data.shape == shape]
+            some = [exposures[k] for k in of]
+            blocks = list(_apart(some, target))
+            better, part = _parted(some, [rows[k] for k in of], blocks)
+            for k, e in zip(of, better, strict=True):
+                out[k] = e
+            alike = torch.stack([b.alike for b in blocks]).double().mean(0)
+            i = torch.tensor(of, device=first.device)
+            for m, some_of in ((share, part), (one_place, alike)):
+                m[i[:, None], i] = _to(some_of, m.device, m.dtype)
+        for band in dict.fromkeys(e.band for e in exposures):
+            of = [k for k, e in enumerate(exposures) if e.band == band]
+            i = torch.tensor(of, device=first.device)
+            more = _of_a_point(
+                [exposures[k] for k in of],
+                [rows[k] for k in of],
+                sky,
+                (share * one_place)[i[:, None], i],
+            )
+            for k in of:
+                out[k] = replace(out[k], variance=more * out[k].variance)
+    return out, share
 
 
 def _shown(sky: Sky, e: Exposure) -> tuple[Tensor, Tensor, Tensor]:
@@ -3857,11 +4598,16 @@ def _shown(sky: Sky, e: Exposure) -> tuple[Tensor, Tensor, Tensor]:
 
 
 def _remainder(
-    e: Exposure, shown: Tensor, noise: Tensor, followed: Tensor | None = None
+    e: Exposure,
+    target: Target,
+    shown: Tensor,
+    noise: Tensor,
+    followed: Tensor | None = None,
 ) -> _Remainder:
-    """An exposure without the light ``shown`` and without the wide mean of what is left.
-    Values that ``noise`` leaves out or that are far off do not count. ``followed`` is the
-    part of ``noise`` that comes from the sky, if this sky was fitted to the same values."""
+    """An exposure without the light ``shown``, without the wide mean of what is left, and
+    without the noise that the rest of its row and column tells of each value. Values that
+    ``noise`` leaves out or that are far off do not count. ``followed`` is the part of
+    ``noise`` that comes from the sky, if this sky was fitted to the same values."""
     there = noise > 0
     if not bool(there.any()):
         raise ValueError(f"an exposure of {e.band} has no values on the sky's target")
@@ -3887,9 +4633,13 @@ def _remainder(
 
     around = mean(left * weight) / mean(weight).clamp(min=_tiny(weight))
     own = float((weight[there] / more).sum() / weight.sum())
-    return _Remainder(
-        torch.where(weight > 0, left - around, 0.0), weight, scale, min(own, 1.0)
-    )
+    left = torch.where(weight > 0, left - around, 0.0)
+    blur = _on_pixels(e, target)
+    lines = _drifts(left, weight, 3 * _width(blur[0]))
+    left = torch.where(weight > 0, left - lines, 0.0)
+    alone = weight if followed is None else weight * (noise / (noise - followed))
+    alone = torch.where(weight > 0, alone, 0.0)
+    return _Remainder(left, weight, scale, min(own, 1.0), lines, alone, blur)
 
 
 def _parted(
@@ -3915,7 +4665,7 @@ def _parted(
     out = []
     for k, (e, r) in enumerate(zip(exposures, rows, strict=True)):
         variance = e.variance * new[k] * r.scale + rest[k]
-        out.append(replace(e, data=e.data - told[k], variance=variance))
+        out.append(replace(e, data=e.data - r.lines - told[k], variance=variance))
     return out, _to(share, left.device, left.dtype)
 
 
@@ -3926,6 +4676,186 @@ class _Remainder(NamedTuple):
     weight: Tensor  # (H, W), one over the variance that is seen, or zero
     scale: float  # this variance over the stated one
     own: float  # the part of it that the exposure states; photons and the sky add the rest
+    lines: Tensor  # (H, W), the noise that the rest of its row and column tells
+    alone: Tensor  # (H, W), ``weight`` without the variance of the sky
+    blur: Tensor  # (4, K, K), the light of a point in its pixels (see ``_on_pixels``)
+
+
+def _on_pixels(e: Exposure, target: Target) -> Tensor:
+    """The blur of an exposure on its own pixels, ``(4, K, K)``, for a point on the middle
+    of a pixel and half a pixel further along the rows, along the columns, and along both."""
+    kernel = _to(_kernel(e, target)[:1], _work_device(e.data), torch.float64)
+    kernel = _grow(kernel, kernel.shape[-1] + _NODES)  # room to read its border
+    cells, middle = _cells(e, target), kernel.shape[-1] // 2
+    half = int((middle - 2) / float(torch.linalg.matrix_norm(cells, math.inf)) - 0.5)
+    o = torch.arange(-half, half + 1, dtype=cells.dtype, device=cells.device)
+    halves = o.new_tensor([0.0, 0.5])
+    down, along, y, x = torch.meshgrid(halves, halves, o, o, indexing="ij")
+    at = torch.stack([(x - along).reshape(-1), (y - down).reshape(-1)])
+    at = middle + cells @ at
+    return _sample(_knots(kernel), at[0], at[1]).view(4, len(o), len(o))
+
+
+def _width(blur: Tensor) -> float:
+    """The diameter of a disk that collects as much noise as a point source."""
+    return 2 * math.sqrt(float(blur.sum() ** 2 / blur.square().sum()) / math.pi)
+
+
+def _of_a_point(
+    exposures: Sequence[Exposure],
+    rows: Sequence[_Remainder],
+    sky: Sky,
+    shared: Tensor,
+) -> float:
+    """The variance of the light of a point in the exposures of one band, over what the noise
+    of their single values lets expect. It is larger where neighbours have noise in common.
+
+    Exposures that look at one place are compared with their mean. So it does not matter how
+    far the sky follows their noise, or which light it lacks. ``shared`` ``(n, n)`` is the
+    part of their noise that two of them have in common there. The answer is one unless the
+    exposures say for certain that it is another."""
+    target, device = sky.target, _work_device(rows[0].left)
+    light = _to(sky[exposures[0].band][0], device)
+    step = max(1, round(math.sqrt(light.numel() / _PLACES)))
+    light = light[::step, ::step]
+    y, x = (step * p for p in torch.nonzero(light <= light.median()).unbind(1))
+    pull, much = (light.new_zeros(len(rows), len(x)) for _ in range(2))
+    for k, (e, r) in enumerate(zip(exposures, rows, strict=True)):
+        shape = (int(r.left.shape[0]), int(r.left.shape[1]))
+        left, weight, blur = (
+            _to(m, device, light.dtype) for m in (r.left, r.alone, r.blur)
+        )
+        u, v = _pixels(e, target, x, y)
+        on = _inside(u, v, shape)
+        # The next of the points for which the blur is known. What lies between is far less
+        # than a blur.
+        u, v = ((2 * p[on]).round().long() for p in (u, v))
+        which = 2 * (v % 2) + u % 2, v // 2, u // 2
+        for out, some, one in ((pull, weight * left, blur), (much, weight, blur**2)):
+            some = some.expand(4, 1, *shape)
+            out[k, on] = _Blur(one[:, None], shape).back(some)[which]
+    pull, much = (_to(m, device, torch.float64) for m in (pull, much))
+    known = much > much.amax(1, keepdim=True) / 2
+    known &= known.sum(0) > 1
+    much = torch.where(known, much, 0.0)
+    ratio = torch.where(known, pull / much.clamp(min=_tiny(much)).sqrt(), 0.0)
+    part = (much / much.sum(0).clamp(min=_tiny(much))).sqrt()
+    # All in units of the noise of each: what is left without the mean, and its variance.
+    left = ratio - part * (part * ratio).sum(0)
+    common = _to(shared, device, torch.float64) @ part
+    stated = 1 - part**2 - 2 * part * common + part**2 * (part * common).sum(0)
+    z = left[known] / stated[known].sqrt()
+    # How many values are new: the light of a point has the noise of all pixels under it.
+    blur = rows[0].blur[None, :1]
+    alike = F.conv2d(blur, blur, padding=blur.shape[-1] - 1)
+    alike = (alike / alike.amax()).square().sum()
+    cells = float(torch.linalg.det(_cells(exposures[0], target)).abs())
+    new = float(known.sum() - known.any(0).sum())
+    new /= max(1.0, float(alike) * cells / step**2)
+    if new < 1:
+        return 1.0
+    spread = 1.4826 * z.abs().median()
+    more = float(z[z.abs() < _CLIP * spread].square().mean())
+    return more if abs(more - 1) > _SURE * math.sqrt(2 / new) else 1.0
+
+
+def _drifts(left: Tensor, weight: Tensor, near: float) -> Tensor:
+    """The noise that the rest of its row and of its column tells of every value.
+
+    A detector is read along its rows or its columns, and the noise of the electronics
+    drifts more slowly than that. So the values of a row share a level, those of each half
+    of it one more, and so on down to pairs. Values less than ``near`` pixels apart, which
+    can hold the same source, do not tell of each other."""
+    first = math.ceil(math.log2(max(near, 1.0)))
+    values, weights = (_to(m, _work_device(m), torch.float64) for m in (left, weight))
+    total = torch.zeros_like(values)
+    for _ in range(2):  # along the rows, then along the columns
+        told = _by_the_rest(values, weights, _levels(values, weights), first)
+        total = (total + told).T
+        values, weights = torch.where(weights > 0, values - told, 0.0).T, weights.T
+    return _to(total, left.device, left.dtype)
+
+
+def _halves(rows: Tensor) -> tuple[Tensor, Tensor]:
+    """The left and the right pixels of all pairs in rows of an even length."""
+    return rows[:, ::2], rows[:, 1::2]
+
+
+def _weighed(left: Tensor, weight: Tensor) -> tuple[Tensor, Tensor]:
+    """``weight * left`` and ``weight``, with zeros behind the rows that make their length a
+    power of two."""
+    n = left.shape[1]
+    more = (0, 2 ** math.ceil(math.log2(n)) - n)
+    return F.pad(weight * left, more), F.pad(weight, more)
+
+
+def _levels(left: Tensor, weight: Tensor) -> list[float]:
+    """The variances of the levels of blocks of 2, 4, 8 ... pixels, up to the whole row.
+
+    Two values share the levels of all blocks that hold both. So the mean product over the
+    two halves of a block is the sum of the variances from this size up, and cannot grow
+    with the size. A size has a level of its own only if its product is higher than that of
+    the next one, or than zero, by ``_SURE`` errors of white noise. What a half shares with
+    the other half in the rows close by is light that the sky lacks, and is taken off."""
+
+    def beside(m: Tensor) -> Tensor:
+        total = F.pad(m, (0, 0, _WIDE // 2 + 1, _WIDE // 2)).cumsum(0)
+        return total[_WIDE:] - total[:-_WIDE] - m
+
+    s, w = _weighed(left, weight)
+    least = _tiny(w)
+    pools: list[
+        tuple[float, float, int]
+    ] = []  # sum of products, weight, number of sizes
+
+    def add(total: float, size: float, count: int) -> None:
+        while pools:
+            before, many, n = pools[-1]
+            error = math.sqrt(1 / many + 1 / size)
+            if before / many - total / size > _SURE * error:
+                break
+            total, size, count = total + before, size + many, count + n
+            pools.pop()
+        pools.append((total, size, count))
+
+    while s.shape[1] > 1:
+        (a, b), (p, q) = _halves(s), _halves(w)
+        size = float((p * q).sum())
+        light = (a * beside(b)).sum() / (p * beside(q)).sum().clamp(min=least)
+        if size > 0:
+            add(float((a * b).sum() - light * size), size, 1)
+        else:
+            add(0.0, math.inf, 1)
+        s, w = a + b, p + q
+    add(0.0, math.inf, 0)
+    sums = [total / size for total, size, count in pools for _ in range(count)]
+    return [c - d for c, d in zip(sums, [*sums[1:], 0.0], strict=True)]
+
+
+def _by_the_rest(
+    left: Tensor, weight: Tensor, spread: Sequence[float], first: int
+) -> Tensor:
+    """The mean of the levels of all blocks wider than ``2**first`` pixels, given the values
+    of the row outside of a pixel's own block of that size. ``spread`` holds their variances.
+
+    The blocks are a tree and the levels normal, so one way up and one down give it exactly."""
+    s, w = _weighed(left, weight)
+    size, up = s.shape[1], []
+    for level in (0.0, *spread):
+        if up:
+            s, w = (a + b for a, b in map(_halves, (s, w)))
+        less = 1 / (1 + w * level)
+        s, w = s * less, w * less
+        up.append((s, w))  # what the values of a block tell of the levels around it
+    mean, variance = torch.zeros_like(s), torch.zeros_like(s)
+    for level, (s, w) in reversed(list(zip(spread, up[:-1], strict=True))[first:]):
+        mean = mean.repeat_interleave(2, 1)
+        variance = (variance + level).repeat_interleave(2, 1)
+        # Each half of a block learns from the other one.
+        s, w = (torch.stack(_halves(m)[::-1], -1).flatten(1) for m in (s, w))
+        less = 1 / (1 + w * variance)
+        mean, variance = (mean + s * variance) * less, variance * less
+    return mean.repeat_interleave(size // mean.shape[1], 1)[:, : left.shape[1]]
 
 
 class _Block(NamedTuple):
@@ -3949,7 +4879,7 @@ def _apart(exposures: Sequence[Exposure], target: Target) -> Iterator[_Block]:
         device = _work_device(e.data)
         v, u = torch.meshgrid(
             *(
-                torch.arange(0, n + step - 1, step, dtype=torch.float64, device=device)
+                torch.arange(0, n + step, step, dtype=torch.float64, device=device)
                 for n in (height, width)
             ),
             indexing="ij",

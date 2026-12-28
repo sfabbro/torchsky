@@ -276,6 +276,25 @@ For undersampled, dithered data, plan a finer grid and drizzle:
 `coadd(..., kernel="drizzle_square", pixfrac=0.8)`. Inspect `result.weight`: a
 strongly varying weight map means too few dithers for that `pixfrac`.
 
+### Coadd the files of a telescope
+
+[`open_exposures`](../models/records.md#open-real-exposures) reads the calibrated files of
+JWST, Hubble, Euclid, ZTF and other cameras, with their units, flags, backgrounds and noise.
+The functions of this page take what it gives, and weight each pixel by its inverse variance:
+
+```python
+# fragment: `files` are calibrated exposures, "blurs" the folder of the blur tables
+from torchsky.experimental.telescopes import open_exposures
+from torchsky.map import OutlierConfig, coadd, plan
+
+exposures = open_exposures(files, "blurs")
+target = plan(exposures, pixel_scale_arcsec=0.032)
+mosaic = coadd(exposures, target, kernel="drizzle_square", pixfrac=0.8, outliers=OutlierConfig())
+```
+
+A coadd leaves the blur of each exposure as it is. The same exposures also make a
+[record](../models/records.md), which knows their blurs.
+
 ### Uncertainty
 
 With inverse-variance weights, `result.inverse_variance` is the diagonal

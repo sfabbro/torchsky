@@ -46,13 +46,15 @@ went into them.
 3. **One exact solve.** The result is compared with the data through the blur of every
    exposure, with the photon noise of the light found. It may move by the error that the
    first network states, and a source as a whole by about a third of its light.
-4. **The error.** The second network says how much of this last step to take in every
-   cell, and how wrong the solve is. The error of the result goes from the one that the
-   first network states to that one, just as the sky does.
-5. **The errors that cells share.** The third network says how wrong the mean light of
-   squares of 2, 4, 8 and more cells is. It hears three numbers of a square: its width in
-   blurs, how much the exposures tell of it, and how bright it is. The errors of all sizes
-   together give the error of [any other sum](#measure-an-aperture-or-a-shape).
+   The second network says how much of this step to take in every cell.
+4. **The error.** The third network says how wrong every cell is, and the mean light of
+   squares of 2, 4, 8 and more cells. It hears how much the exposures tell of a square, how
+   bright it is, and how far the last solve went there. The errors of all sizes together
+   give the error of [any other sum](#measure-an-aperture-or-a-shape).
+
+The error had two teachers. One is the sky itself: what noise leaves in a sum of its light
+is how much this sum grows if the data get a little more of it. The other is exposures that
+the sky has not seen. They show what a wrong blur and shared noise add.
 
 Bands are told apart by a short description of the instrument alone: wavelength, width of
 the filter, blur and noise. So the networks also take filters and telescopes that they
@@ -156,7 +158,7 @@ rays. The second one is made about the first, because the galaxies here are brig
 ```python
 # fragment: `given` holds the exposures that `open_exposures` opened
 sky = infer(gather(given, target), Learned())
-given, moved = calibrate(given, sky, gain_error=0.01, reject=8.0)
+given, moved = calibrate(given, sky, reject=8.0)
 sky = infer(gather(given, target, sky=sky), Learned())
 ```
 
@@ -168,31 +170,31 @@ have whole arrays instead of cutouts,
 sky.
 
 A fourth exposure of each filter, which no step has read, tells how good the sky is. The
-mean square of what the sky leaves in it is 1.16 to 1.40 times that of the noise, where the
+mean square of what the sky leaves in it is 1.14 to 1.37 times that of the noise, where the
 light is more than five times the noise. The best of three images that know only that
-nothing is negative leaves 1.48 to 2.03 times.
+nothing is negative leaves 1.43 to 1.98 times.
 
 ## How Well It Does
 
 The table compares it with classical skies on 45 public fields that no training has read:
 blank sky, galaxies, clusters, nebulae and stars, from 0.27 to 22 micron. The network that
-finds the light has never read an exposure of Euclid. The two that state its errors have,
-at 68 other places. An entry is the squared error of the sky over that of the best classical
+finds the light has never read an exposure of Euclid. The two that weigh the last step and
+state the errors have, at 68 other places. An entry is the squared error of the sky over that of the best classical
 one, in the median of the filters of all fields, by the signal-to-noise ratio that the given
 exposures show over one blur. Below 1 the learned prior is better.
 
 | Telescope | Fields | Exposures | Below 1 | 1 to 3 | 3 to 10 | 10 to 50 | 50 to 200 | Above 200 |
 |---|---|---|---|---|---|---|---|---|
-| JWST | 18 | 1 | 0.49 | 0.37 | 0.50 | 0.53 | 0.65 | 0.77 |
-| JWST | 18 | 3 | 0.57 | 0.56 | 0.51 | 0.54 | 0.73 | 0.54 |
-| Hubble, beside JWST | 6 | 1 | 0.88 | 0.75 | 0.63 | 0.74 | 0.84 | 1.01 |
-| Hubble, beside JWST | 2 | 3 | 1.44 | 1.23 | 0.98 | 0.80 | 1.01 | 2.10 |
-| CFHT MegaCam | 6 | 1 | 0.14 | 0.68 | 0.62 | 0.78 | 0.66 | 0.88 |
+| JWST | 18 | 1 | 0.49 | 0.37 | 0.50 | 0.53 | 0.63 | 0.89 |
+| JWST | 18 | 3 | 0.57 | 0.56 | 0.51 | 0.54 | 0.73 | 0.48 |
+| Hubble, beside JWST | 6 | 1 | 0.88 | 0.75 | 0.63 | 0.74 | 0.89 | 1.10 |
+| Hubble, beside JWST | 2 | 3 | 1.44 | 1.23 | 0.98 | 0.80 | 1.01 | 2.08 |
+| CFHT MegaCam | 6 | 1 | 0.14 | 0.68 | 0.62 | 0.78 | 0.66 | 0.84 |
 | CFHT MegaCam | 4 | 3 |  |  |  | 0.67 | 0.63 | 0.81 |
-| WISE | 10 | 1 | 0.59 | 0.42 | 0.59 | 1.03 | 1.28 | 1.03 |
-| WISE | 10 | 3 | 0.75 | 0.60 | 0.63 | 0.94 | 1.08 | 0.98 |
+| WISE | 10 | 1 | 0.59 | 0.42 | 0.59 | 1.03 | 1.27 | 1.03 |
+| WISE | 10 | 3 | 0.75 | 0.60 | 0.63 | 0.94 | 1.07 | 0.98 |
 | Euclid | 11 | 1 | 0.35 | 0.29 | 0.41 | 0.68 | 0.66 |  |
-| Euclid | 11 | 2 or 3 | 0.42 | 0.36 | 0.43 | 0.72 | 0.88 |  |
+| Euclid | 11 | 2 or 3 | 0.42 | 0.36 | 0.43 | 0.72 | 0.92 |  |
 
 - **How the error is measured.** Two halves of the other exposures check each sky. The
   product of what it leaves in the one and in the other holds no noise on average.
@@ -203,16 +205,16 @@ exposures show over one blur. Below 1 the learned prior is better.
   the same settings.
 - **Where a classical fit does as well.** Bright stars in WISE's images gain nothing, and
   neither do Hubble's filters from three exposures, though only three filters tell. In the
-  Galactic centre, where the stars crowd, the median ratio of all entries is 1.07. In F090W
+  Galactic centre, where the stars crowd, the median ratio of all entries is 1.04. In F090W
   the pixels of JWST are wide for the blur. There, from one exposure of a star field,
   `Positive` with 1,280 steps on cells half as wide had 0.6 to 0.7 times the squared error of
   the learned prior above a signal-to-noise ratio of 10.
-- **Its stated error.** Up to a signal-to-noise ratio of 50, the stated variance is in the
-  median 0.8 to 1.2 times the squared error of a filter at one brightness for JWST and
-  Hubble, 0.6 to 1.2 times for MegaCam, 0.8 to 1.4 times for WISE and 0.7 to 1.6 times for
+- **Its stated error.** From a signal-to-noise ratio of 1 to 50, the stated variance is in the
+  median 0.9 to 1.2 times the squared error of a filter at one brightness for JWST and
+  Hubble, 0.9 to 1.3 times for MegaCam, 0.7 to 0.9 times for WISE and 0.8 to 1.6 times for
   Euclid. Brighter cells err more than stated, because a few places are much worse than the
-  usual one: for JWST, Hubble and WISE the ratio falls to 0.4 to 0.7 at 50 to 200, and to
-  0.2 to 0.5 above. In 71% of all cases it is within a factor of two.
+  usual one: the ratio is 0.3 to 0.9 at 50 to 200 for all but MegaCam, and 0.4 to 0.7 above.
+  In 70% of all cases it is within a factor of two.
 - **Its cost.** A target of 1,068 by 1,068 cells in five filters takes 32 seconds on four
   CPU cores, after its record is gathered. One core needs 14 seconds for a million cells of
   one filter.
@@ -258,6 +260,24 @@ A difference, such as an aperture less the ring around it, is one sum with one w
 its error knows what both parts have in common. The error of a function of several sums is
 that of one more sum, whose weight is the derivative of the function.
 
+How good are these errors? On eleven fields that no training read, exposures left out told
+how wrong such sums are. For JWST, Hubble and MegaCam the stated variance was right within a
+factor of two. It was half of the real one in W1 and W2 of WISE. In a field crowded with
+stars, it was a third of it for shapes, and for apertures less their ring, in Hubble's
+infrared filters.
+
+The prior takes a part of faint light for noise, and the mean of many faint sources shows it.
+In a map from Euclid, sources at a signal-to-noise ratio of 3 to 5 had 17 to 23% less light in
+J and H than a much deeper survey gives them. Add what the exposures show beyond the sky, and
+the loss is gone:
+
+```python
+# fragment: `record` is the one that `sky` came from; `share` is how much of the light of a
+# point the aperture holds
+beyond = record.residual(sky).measure("F277W", ra, dec, background="own")
+flux, error = flux + share * beyond.flux, torch.hypot(error, share * beyond.error)
+```
+
 For anything that is not a sum, look at other skies that are as likely.
 [`Sky.draw`](../reference/experimental-record.md#torchsky.experimental.record.Sky.draw) gives
 a new one with every call, and the scatter of your number over them is its error.
@@ -293,14 +313,15 @@ The stated variance was 1.2 to 3.1 times the real squared error in the median.
 
 ### A Filter That It Does Not Know
 
-`FILTERS` holds the filters of the telescopes in the campaign. For any other one, tell the
-pivot wavelength and the width, in micron.
+The prior reads the pivot wavelength and the width of a filter, in micron, from the
+exposures. `open_exposures` writes them there. For exposures of your own, say them yourself,
+unless `FILTERS` holds the band by its name.
 
 ```python
-# fragment: as above
-from torchsky.experimental.learned import FILTERS, Learned
+# fragment: `data`, `variance`, `header` and `blur` are those of an exposure
+from torchsky.experimental.record import Exposure
 
-sky = infer(record, Learned({**FILTERS, "HSC-G": (0.477, 0.139)}))
+exposure = Exposure(data, variance, header, blur, "HSC-G", passband=(0.477, 0.139))
 ```
 
 ### A Large Sky
@@ -337,9 +358,14 @@ exposures differ.
 ## What It Needs
 
 - **One unit for all filters.** Values are in MJy/sr, because the prior compares filters.
+- **Wavelengths from 0.3 to 22 micron.** The networks were taught on these. The prior takes
+  a band beyond them for the nearest one that it knows, so hold its sky against an exposure
+  that it has not seen before you trust its errors.
 - **A background of about zero.** Take it out before you gather.
 - **The photon noise.** Set `photon`, the variance that a unit of light adds, and give the
   variance without the light of the sources.
+- **Cells of about 0.3 times the sharpest blur.** That is the full width at half maximum of
+  the blur of the sharpest filter. All networks were taught on such cells.
 
 ## Pitfalls
 
@@ -350,15 +376,16 @@ exposures differ.
   faint to see. The error of each counts that, but it does not average out over many of
   them. Take their fluxes with
   [`Record.measure`](../reference/experimental-record.md#torchsky.experimental.record.Record.measure),
-  which knows no prior.
+  which knows no prior, or add to an aperture
+  [what the exposures show beyond the sky](#measure-an-aperture-or-a-shape).
 - **Noise is taken as white.** The level of a near-infrared detector drifts while it is
   read. In F115W exposures of one JWST field, the mean over 64 by 64 pixels had 29 times the
   variance that white noise would give it. The stated error knows nothing of this, so check
   faint light that is wide against other exposures.
 - **A far wider blur needs a target of its own.** Filters whose blurs differ by up to about
   five times share a target well. The blur of CFHT's MegaCam is often more than ten times as
-  wide as that of JWST. On cells made for JWST, the learned rule stated variances about nine
-  times too large for its filters, and the final sky was no better than a classical one.
+  wide as that of JWST. On cells made for JWST, the variances stated for its filters were
+  about five times too large, and the final sky was no better than a classical one.
 - **A guess is not a measurement.** Where the exposures say little, the sky is what usually
   is there. A faint source of a rare kind comes out too low or too smooth until the data
   outweigh the prior. Look at `Record.residual` before you claim something new, and at
