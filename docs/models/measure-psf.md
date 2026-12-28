@@ -290,7 +290,8 @@ CPU, or more in a crowded field. The numbers are in
 - **Wings and background look alike.** From a round start, fluxes come out a few percent low
   where the wings are faint. Compare them with apertures, or start from the
   [optics](#few-stars-from-space).
-- **Colour is not modelled.** The blur is that of the measured stars' mean colour.
+- **Without `wavelength` there is no colour.** The blur is then that of the measured stars'
+  mean colour.
 - **The corners need stars.** Polynomials are weakly held beyond the outermost stars.
 
 ## See Also
