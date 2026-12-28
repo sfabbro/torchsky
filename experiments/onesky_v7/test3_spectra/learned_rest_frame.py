@@ -160,6 +160,7 @@ class LearnedRestFrameSpectra(RestFrameSpectralModel):
         )
         self.n_cont = n_cont
         self.spacing_ln = step
+        self.rough_ref: torch.Tensor | None = None  # `centre_roughness`
         self.component_names = (
             [f"cont{j}" for j in range(n_cont)] + line_names + pah_names
         )
@@ -217,9 +218,19 @@ class LearnedRestFrameSpectra(RestFrameSpectralModel):
         g = torch.exp(-0.5 * (d / w) ** 2) / (w * math.sqrt(2.0 * math.pi))
         return s @ g
 
+    def centre_roughness(self) -> None:
+        """Centre the smoothness prior on the templates as they stand: from here on it measures the change from
+        them. For a start that has real structure (a 4000 A break, CO bands), which the prior would erase."""
+        with torch.no_grad():
+            lg = F.log_softmax(self.all_logits(), dim=-1)[:, : self.n_cont]
+        self.rough_ref = lg.detach().clone()
+
     def roughness(self) -> torch.Tensor:
-        """Mean squared second difference of the continuum log-weights (a log-GP smoothness prior)."""
+        """Mean squared second difference of the continuum log-weights (a log-GP smoothness prior), taken from
+        the reference of `centre_roughness` if one is set."""
         lg = F.log_softmax(self.all_logits(), dim=-1)[:, : self.n_cont]
+        if self.rough_ref is not None:
+            lg = lg - self.rough_ref
         d2 = lg[:, 2:] - 2.0 * lg[:, 1:-1] + lg[:, :-2]
         return (d2 * d2).mean()
 

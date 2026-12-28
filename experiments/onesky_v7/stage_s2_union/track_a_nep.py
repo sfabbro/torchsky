@@ -761,10 +761,17 @@ def run_calibrate(a: argparse.Namespace) -> None:
     log(f"wrote {out / a.cal_name}")
 
 
-def parse_arm(arm: str) -> tuple[str, int]:
-    """ "learned@2" -> ("learned", 2): the arm repeated from another start; without @, start 0 (the run's own)."""
+def parse_arm(arm: str) -> tuple[str, bool, int]:
+    """(arm, published spectra?, start): "learned+pub@2" -> ("learned", True, 2). "+pub": the templates start
+    from (or are held at) shapes learned from published spectra (`published_templates`) instead of the
+    hand-typed ones; "@K": the arm repeated from another start (without it 0, the run's own)."""
     base, _, k = arm.partition("@")
-    return base, int(k) if k else 0
+    base, plus, kind = base.partition("+")
+    if plus and kind != "pub":
+        raise SystemExit(
+            f"unknown arm {arm}: templates are the hand-typed ones or +pub"
+        )
+    return base, bool(plus), int(k) if k else 0
 
 
 def jitter_templates(model, amp: float, seed: int, corr_ln: float = 0.3) -> None:
@@ -840,6 +847,34 @@ def specz_by_ab(per_atom: list[dict[str, Any]], ab: np.ndarray) -> dict[str, Any
     return out
 
 
+def offset_removed_scores(per_atom: list[dict[str, Any]], ab: np.ndarray, *, splits: int = 200) -> dict[str, Any]:  # fmt: skip
+    """Spec-z scores with one common redshift offset taken out. A blind fit takes its redshift zero point from
+    its starting templates, so a shared offset in ln(1 + z) is one number, not a failure of single redshifts, but
+    it can push every galaxy past |dz| > 0.15. The offset is the median over one half of the spec-z and is scored
+    on the other half, both ways, averaged over `splits` fixed random halves. For all matched galaxies (z > 0.05)
+    and for those brighter than AB 19."""
+
+    def score(p: list[dict[str, Any]]) -> dict[str, Any]:
+        if len(p) < 4:
+            return {"n": len(p)}
+        x = np.array([math.log((1 + q["z_hat"]) / (1 + q["z_spec"])) for q in p])
+        rng, h = np.random.default_rng(0), x.size // 2
+        off, nmad, out = [], [], []
+        for _ in range(splits):
+            i = rng.permutation(x.size)
+            for fit, test in ((i[:h], i[h:]), (i[h:], i[:h])):
+                o = np.median(x[fit])
+                e = np.expm1(x[test] - o)
+                off.append(o)
+                nmad.append(1.4826 * np.median(np.abs(e - np.median(e))))
+                out.append(np.mean(np.abs(e) > 0.15))
+        return {"n": int(x.size), "offset": float(np.expm1(np.mean(off))), "nmad": float(np.mean(nmad)),
+                "outliers": float(np.mean(out))}  # fmt: skip
+
+    p = [q for q in per_atom if q["z_spec"] > 0.05 and q["z_hat"] > -1]
+    return {"all": score(p), "ab_below_19": score([q for q in p if ab[q["atom"]] < 19])}
+
+
 def _source_lines(arm: str, s: dict[str, Any], zb: dict[str, Any]) -> list[str]:
     lines = [
         f"[sources] {arm}: top 1% of sources hold {s['share_of_top_1pct_sources']:.0%} of the held-out chi2"
@@ -860,6 +895,7 @@ def _source_lines(arm: str, s: dict[str, Any], zb: dict[str, Any]) -> list[str]:
 def run_fit(a: argparse.Namespace) -> None:
     import spectral_fit as sf
     from learned_rest_frame import LearnedRestFrameSpectra, PopulationFitConfig
+    from published_templates import published_start
     from smacs_templates import make_smacs_four_latent_spectral_model
     from specz_xmatch import match_atoms_to_specz, redshift_scores
     from pair_system import pair_responses
@@ -919,6 +955,11 @@ def run_fit(a: argparse.Namespace) -> None:
         f"spec-z: {len(truth['objects'])} objects, {len(matches)} matched to atoms ({len(known)} at z > 0.05)"
     )
 
+    # a Gaia astrometric star is in the Galaxy: its redshift is known without a spectrum
+    stars_z0 = {int(i): 0.0 for i in np.flatnonzero(star)} if a.star_z0 else {}
+    known = {i: z for i, z in known.items() if i not in stars_z0}
+    if stars_z0:
+        log(f"{len(stars_z0)} Gaia stars held at redshift 0 in every arm")
     common = dict(rounds=a.rounds, polish_steps=a.steps, roughness=a.roughness, tau_max=a.tau_max,
                   start="deblended", verbose=True)  # fmt: skip
 
@@ -960,26 +1001,30 @@ def run_fit(a: argparse.Namespace) -> None:
                               "var_scale_prior": list(prior_sc), "var_scales": scale_info, "calibration": cal, "n_specz_matched": len(matches), "arms": {}}  # fmt: skip
     densities: dict[str, np.ndarray] = {"u": u_grid.cpu().numpy()}
     per_source: dict[str, np.ndarray] = {}
-    frozen_chi2 = None
+    frozen_chi2: dict[
+        bool, np.ndarray
+    ] = {}  # by template kind: each arm against its own frozen one
     for arm in a.arms:
         t_arm = time.perf_counter()
-        base, start_k = parse_arm(arm)
+        base, pub, start_k = parse_arm(arm)
+        make = (lambda: published_start(device=dev, attenuation_of=hand())) if pub else learned_model  # fmt: skip
         if start_k and base != "learned":
             raise SystemExit(f"{arm}: only the learned arm repeats from another start")
         log(f"=== arm {arm} ===")
         per_source.clear()
         if base == "frozen":
-            model = hand()
+            model = make() if pub else hand()
             fit = sf.fit_population(model, sne, cfg=PopulationFitConfig(learn_templates=False, **common),
-                                    start_sne=start, log=log, **kw)  # fmt: skip
+                                    start_sne=start, anchors=stars_z0, log=log, **kw)  # fmt: skip
             z_score, score = fit["z"], heldout_score(model, fit)
         elif base == "learned":
-            model = learned_model()
+            model = make()
             if start_k:
                 jitter_templates(model, a.start_jitter, start_k)
+            # no warmup on the stars alone: every source shapes the templates from the first round
             fit = sf.fit_population(model, sne, cfg=PopulationFitConfig(learn_templates=True, gauge=a.gauge,
-                                    seed=start_k, **common), start_sne=start, gauge_ref=learned_model(), log=log,
-                                    **kw)  # fmt: skip
+                                    seed=start_k, anchor_warmup=0, **common), start_sne=start, gauge_ref=make(),
+                                    anchors=stars_z0, log=log, **kw)  # fmt: skip
             z_score, score = fit["z"], heldout_score(model, fit)
         elif base == "learned_anchored":
             if len(known) < 2 * a.folds:
@@ -987,15 +1032,16 @@ def run_fit(a: argparse.Namespace) -> None:
                     f"skip {arm}: {len(known)} spec-z matches is too few for {a.folds} folds"
                 )
                 continue
-            cf = sf.cross_fit_anchored(learned_model, sne, known, cfg=PopulationFitConfig(
-                learn_templates=True, gauge=0.0, **common), n_folds=a.folds, start_sne=start, log=log, **kw)  # fmt: skip
+            cf = sf.cross_fit_anchored(make, sne, known, cfg=PopulationFitConfig(
+                learn_templates=True, gauge=0.0, **common), n_folds=a.folds, start_sne=start, fixed_z=stars_z0,
+                log=log, **kw)  # fmt: skip
             z_score = cf["z"]
             # held-out scores from refits without anchors on each fold's templates (no spec-z used)
             rows, folds_ps = [], []
             for fi, ft in enumerate(cf["fits"]):
                 m = ft["model"]
                 refit = sf.fit_population(m, sne, cfg=PopulationFitConfig(learn_templates=False, **common),
-                                          start_sne=start, log=log, **kw)  # fmt: skip
+                                          start_sne=start, anchors=stars_z0, log=log, **kw)  # fmt: skip
                 rows.append(heldout_score(m, refit))
                 folds_ps.append({k: v.copy() for k, v in per_source.items()})
                 densities[f"{arm}_fold{fi}"] = (
@@ -1025,7 +1071,7 @@ def run_fit(a: argparse.Namespace) -> None:
         if (
             base == "frozen"
         ):  # the hand templates as the learned arms start from them (same grid, same norm)
-            densities[arm] = learned_model().rest_density(u_grid).detach().cpu().numpy()
+            densities[arm] = make().rest_density(u_grid).detach().cpu().numpy()
         elif base == "learned":
             densities[arm] = model.rest_density(u_grid).detach().cpu().numpy()
             np.savez(
@@ -1034,9 +1080,9 @@ def run_fit(a: argparse.Namespace) -> None:
             )
         if per_source:
             if base == "frozen":
-                frozen_chi2 = per_source["chi2"].copy()
+                frozen_chi2[pub] = per_source["chi2"].copy()
             rec["by_source"] = source_summary(**per_source, ab=ab, star=star,
-                                              ref=None if base == "frozen" else frozen_chi2)  # fmt: skip
+                                              ref=None if base == "frozen" else frozen_chi2.get(pub))  # fmt: skip
             rec["specz_by_ab"] = specz_by_ab(rec["specz_per_atom"], ab)
             for line in _source_lines(arm, rec["by_source"], rec["specz_by_ab"]):
                 log(line)
@@ -1044,17 +1090,20 @@ def run_fit(a: argparse.Namespace) -> None:
                  w=fit["w"].detach().cpu().numpy(), ab=ab, is_star=star,
                  **{f"heldout_{k}": v for k, v in per_source.items()})  # fmt: skip
         record["arms"][arm] = rec
+        rec["specz_offset_removed"] = offset_removed_scores(rec["specz_per_atom"], ab)
         g = rec["specz"].get("galaxies", {})
         board[arm] = {"heldout_chi2_per_row": score.get("chi2_per_row"), "heldout_null_per_row": score.get("null_per_row"),
                       "specz_n": g.get("n"), "specz_nmad": g.get("nmad"), "specz_outliers": g.get("outlier_frac_0p15"),
-                      "specz_bias": g.get("median_dz")}  # fmt: skip
+                      "specz_bias": g.get("median_dz"), "specz_offset_removed": rec["specz_offset_removed"]}  # fmt: skip
         log(f"{arm}: {json.dumps(board[arm])} ({rec['wall_s']:.0f} s)")
         record["scoreboard"] = board
         (res / "scoreboard.json").write_text(json.dumps(record, indent=1, default=str))
         np.savez(res / "templates.npz", **densities)
     for arm, r in board.items():
         log(f"[scoreboard] {arm}: held-out chi2/row {r['heldout_chi2_per_row']} (null {r['heldout_null_per_row']}); "
-            f"spec-z n {r['specz_n']} nmad {r['specz_nmad']} outliers {r['specz_outliers']} bias {r['specz_bias']}")  # fmt: skip
+            f"spec-z n {r['specz_n']} nmad {r['specz_nmad']} outliers {r['specz_outliers']} bias {r['specz_bias']}"
+            + "".join(f"; {k}, offset {v['offset']:+.3f} removed: n {v['n']} nmad {v['nmad']:.3f} outliers {v['outliers']:.1%}"
+                      for k, v in r["specz_offset_removed"].items() if "offset" in v))  # fmt: skip
 
 
 # ====================================================================================== command line
@@ -1087,7 +1136,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--shard-frames", type=int, default=256)
     ap.add_argument("--arms", nargs="+", default=["frozen", "learned", "learned_anchored"],
-                    help="learned@K repeats the learned arm from another start (jittered templates, seed K)")  # fmt: skip
+                    help="ARM+pub: templates from published spectra; learned@K: another start (jittered, seed K)")  # fmt: skip
+    ap.add_argument("--star-z0", action="store_true",
+                    help="fit: hold Gaia's astrometric stars at redshift 0 in every arm")  # fmt: skip
     ap.add_argument("--start-jitter", type=float, default=0.2,
                     help="learned@K: standard deviation of the start's smooth ln-density perturbation")  # fmt: skip
     ap.add_argument("--results-dir", default="",

@@ -20,7 +20,7 @@ import audit_headers_s2  # noqa: E402
 import diag_unexplained_light as D  # noqa: E402
 import torchfits  # noqa: E402
 import track_a_nep as T  # noqa: E402
-from test_track_a_nep import DEC0, PIX, RA0, H, W, _frames, _name, _scene, _truth  # noqa: E402
+from test_track_a_nep import PIX, H, W, _frames, _name, _scene, _truth  # noqa: E402
 
 
 def test_consensus_finds_the_cell_seen_once():
@@ -44,6 +44,22 @@ def test_consensus_finds_the_cell_seen_once():
     some = np.arange(20)
     s = D.consensus(ref, {k: v[some] for k, v in ref.items()}, rows=some)
     assert s["pull"][5] > 50 and np.nanmax(np.abs(np.delete(s["pull"], 5))) < 8
+
+
+def test_repeatability_is_the_scatter_beyond_pixel_noise():
+    rng = np.random.default_rng(1)
+    n = 4000
+    ref = {
+        "atom": np.repeat([0.0, 1.0], n // 2),
+        "lam": rng.uniform(1.0, 1.05, n),
+        "f": 100.0 * (1 + 0.04 * rng.normal(size=n)),
+        "sig": np.full(n, 0.5),
+        "scale": np.ones(n),
+    }
+    ref["f"][n // 2 :] *= 0.1  # atom 1 is too faint for the comparison
+    r = D.repeatability(ref, D.consensus(ref, ref, rows=np.arange(n)), ref["atom"].astype(int))  # fmt: skip
+    assert set(r) == {"0"} and abs(r["0"]["scatter"] - 0.04) < 0.005
+    assert abs(r["0"]["noise"] - 0.005) < 0.001
 
 
 def test_hit_pixel_is_traced_to_its_frame(tmp_path, monkeypatch):
@@ -94,4 +110,3 @@ def test_hit_pixel_is_traced_to_its_frame(tmp_path, monkeypatch):
         assert clean[arm] < 0.05 * all_[arm]
     assert clean["cells"] >= 0.95 * all_["cells"]
     assert abs(sum(v["share"] for v in r["by_dof"].values()) - 1.0) < 1e-9
-    assert RA0 and DEC0

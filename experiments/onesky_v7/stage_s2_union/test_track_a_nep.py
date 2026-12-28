@@ -16,6 +16,7 @@ for _d in ("", "../protocol_v2", "../test1_f6", "../test2_solver", "../test3_spe
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import specz_xmatch  # noqa: E402
 import spherex_units as su  # noqa: E402
 import track_a_nep as T  # noqa: E402
 from catalog_scene import Scene  # noqa: E402
@@ -383,7 +384,77 @@ def test_jittered_start_is_smooth_and_seeded():
     assert (
         np.abs(np.diff(d1[:, : m.n_cont], axis=1)).max() < 0.1
     )  # smooth over neighbouring kernels
-    assert T.parse_arm("learned@3") == ("learned", 3) and T.parse_arm("frozen") == (
-        "frozen",
-        0,
+    assert T.parse_arm("learned@3") == ("learned", False, 3)
+    assert T.parse_arm("frozen") == ("frozen", False, 0)
+    assert T.parse_arm("learned+pub@1") == ("learned", True, 1)
+    with pytest.raises(SystemExit, match="unknown arm"):
+        T.parse_arm("learned+eazy")
+
+
+def test_a_shared_redshift_offset_is_scored_apart_from_failures():
+    rng = np.random.default_rng(3)
+    n = 300
+    zs = rng.uniform(0.1, 1.2, n)
+    zh = (1 + zs) * 1.2 * (1 + 0.02 * rng.normal(size=n)) - 1  # everyone 20% high ...
+    zh[:30] = rng.uniform(3.0, 5.0, 30)  # ... and a tenth truly wrong
+    ab = np.r_[np.full(150, 18.0), np.full(150, 20.0)]
+    p = [{"atom": i, "z_hat": zh[i], "z_spec": zs[i]} for i in range(n)]
+    r = T.offset_removed_scores(p, ab)
+    assert (
+        abs(r["all"]["offset"] - 0.2) < 0.02 and abs(r["all"]["outliers"] - 0.1) < 0.02
     )
+    assert abs(r["all"]["nmad"] - 0.02) < 0.01
+    assert (
+        r["ab_below_19"]["n"] == 150 and abs(r["ab_below_19"]["outliers"] - 0.2) < 0.03
+    )
+    assert T.offset_removed_scores(p[:2], ab)["all"] == {"n": 2}
+
+
+def test_published_start_and_stars_at_redshift_zero(tmp_path, monkeypatch):
+    """The arms on published spectra, with the scene's stars held at z = 0: the stars stay there while the other
+    sources move, the learned arm leaves its start, and the scoreboard carries the offset-removed scores."""
+    flux = _truth()
+    scene, z, w = _scene(flux)
+    scene.is_star[:] = np.arange(scene.n) % 3 == 0
+    scene_path = tmp_path / "scene.npz"
+    scene.save(str(scene_path))
+    fdir = tmp_path / "frames"
+    fdir.mkdir()
+    names = [_name(k) for k in range(16)]
+    for nm in names:
+        (fdir / nm).touch()
+    frames = _frames(names, scene, flux, z, w)
+    monkeypatch.setattr(T, "load_frame", lambda p, ra0, dec0: frames[Path(p).name])
+    out = tmp_path / "out"
+    base = ["--scene", str(scene_path), "--out", str(out), "--device", "cpu"]
+    T.main(["select", *base, "--frames-dir", str(fdir), "--heldout-frac", "0.25", "--region-deg", "0.04",
+            "--n-eff", "1", "--snr-min", "5", "--promote-frames", "3"])  # fmt: skip
+    T.main(["units", *base, "--worker", "0/1", "--threads", "1"])
+
+    def match(
+        xy, truth, *, ra0_deg, dec0_deg, radius_arcsec
+    ):  # xmatcher is not a test dependency
+        t = np.stack([scene.xy_arcsec[o["row"]] for o in truth["objects"]])
+        d = np.hypot(*(np.asarray(xy)[:, None] - t[None]).transpose(2, 0, 1))
+        return {i: {"z_spec": truth["objects"][j]["z"], "sep_arcsec": float(d[i, j]), "obj": int(j)}
+                for i, j in enumerate(d.argmin(1)) if d[i, j] < radius_arcsec}  # fmt: skip
+
+    monkeypatch.setattr(specz_xmatch, "match_atoms_to_specz", match)
+    truth = tmp_path / "specz.json"
+    truth.write_text(json.dumps({"objects": [
+        {"ra": float(scene.ra[i]), "dec": float(scene.dec[i]), "z": float(z[i]), "row": i} for i in range(scene.n)]}))  # fmt: skip
+    T.main(["fit", *base, "--arms", "frozen+pub", "learned+pub", "--star-z0", "--rounds", "1", "--steps", "3",
+            "--specz-json", str(truth)])  # fmt: skip
+    rec = json.loads((out / "scoreboard.json").read_text())
+    kept = T._selection(out)["kept"]
+    star = scene.is_star[kept]
+    assert star.any() and not star.all()
+    for arm in ("frozen+pub", "learned+pub"):
+        zf = np.load(out / f"fit_{arm}.npz")["z"]
+        assert not zf[star].any() and (zf[~star] > 0.05).mean() > 0.5
+        o = rec["scoreboard"][arm]["specz_offset_removed"]["all"]
+        assert o["n"] >= 4 and np.isfinite(o["outliers"])
+    t = np.load(out / "templates.npz")
+    assert t["frozen+pub"].shape == t["learned+pub"].shape
+    assert not np.allclose(t["frozen+pub"], t["learned+pub"], rtol=1e-3)
+    assert "better_than_ref" in rec["arms"]["learned+pub"]["by_source"]["all"]

@@ -9,7 +9,9 @@ frame) of the frames a run already made cells for, and asks three things.
 2. Does the light repeat? Each cell's owner flux (free fit) against the same source at the same wavelength in
    other frames (`consensus`), a comparison that uses no template and no redshift. A cell far off it is seen in
    one frame only (a cosmic ray, persistence, a moving object, a bad cell); agreement puts the light in the sky.
-   Removing the inconsistent cells and scoring the arms again says how much of the error they carry.
+   Removing the inconsistent cells and scoring the arms again says how much of the error they carry. For bright
+   sources the same comparison gives the flux error that is not pixel noise (`repeatability`): the floor below
+   which no template can be expected to fit.
 3. What do the pixels show? For the worst cells, the Level-2 flags around the source by name (the masked and the
    kept ones) against control cells of the same frames, and how compact and how centred the light is.
 
@@ -161,6 +163,21 @@ def arm_cell_chi2(files, scales, n_atoms: int, fit_dir: Path, arms: list[str]) -
     return out
 
 
+def repeatability(q: dict[str, np.ndarray], con: dict[str, np.ndarray], group: np.ndarray, *, snr_min: float = 50.0) -> dict[str, Any]:  # fmt: skip
+    """Per group, the robust fractional scatter of bright cells about their consensus, 1.4826 MAD((f - med) / med),
+    over cells whose consensus flux is above `snr_min` pixel-noise errors, and the median noise share of it. It
+    holds calibration, ePSF and blending errors and the spectrum's own slope within the wavelength tolerance."""
+    noise = np.sqrt(q["scale"]) * q["sig"]
+    ok = np.isfinite(con["med"]) & (con["n"] >= 10) & (con["med"] > snr_min * noise)
+    out = {}
+    for g in np.unique(group[ok]):
+        s = ok & (group == g)
+        r = (q["f"][s] - con["med"][s]) / con["med"][s]
+        out[str(g)] = {"n": int(s.sum()), "scatter": float(1.4826 * np.median(np.abs(r - np.median(r)))),
+                       "noise": float(np.median(noise[s] / con["med"][s]))}  # fmt: skip
+    return out
+
+
 def share_by(c: np.ndarray, value: np.ndarray, edges: tuple[float, ...]) -> dict[str, Any]:  # fmt: skip
     """The number of cells and share of the chi2 `c` in each bin of `value` ([a, b), the last one open)."""
     out = {}
@@ -285,8 +302,18 @@ def main(argv: list[str] | None = None) -> int:
     log(f"consensus for {rep['consensus_cells']:.1%} of the held-out cells; beyond " + ", ".join(
         f"{k}: {rep['heldout_share_beyond'][k]:.3%} held out, {rep['training_share_beyond'][k]:.3%} training" for k in rep["training_share_beyond"]))  # fmt: skip
 
-    # 3. the worst cells and their pixels
     ab = T.ab_mag(T.make_prior(T._sel_prior(sel), scene, out, delta=float(sel["delta"]), device="cpu")(kept, np.full(kept.size, 1.6))[0])  # fmt: skip
+    atom = q["atom"].astype(np.int64)
+    edges = np.array([0, 12, 14, 16, 18, 99])
+    ab_bin = np.array([f"{lo}-{hi}" for lo, hi in zip(edges, edges[1:])])[np.clip(np.digitize(ab, edges) - 1, 0, 4)]  # fmt: skip
+    kind = np.where(scene.is_star[kept], "star ", "galaxy ")
+    det = np.array([T.detector(p.name) or "?" for p in ho])
+    rep["repeatability"] = {"by_detector": repeatability(q, con, det[q["file"]]),
+                            "by_source": repeatability(q, con, np.char.add(kind, ab_bin)[atom])}  # fmt: skip
+    for k, v in rep["repeatability"].items():
+        log(f"repeatability {k}: " + "; ".join(f"{g}: {r['scatter']:.1%} (noise {r['noise']:.1%}, n {r['n']})" for g, r in v.items()))  # fmt: skip
+
+    # 3. the worst cells and their pixels
     worst = top[: a.worst]
     look: dict[int, dict[str, Any]] = {}
     ctl: dict[str, list[float]] = {}

@@ -589,11 +589,12 @@ def cross_fit_anchored(
     n_folds: int = 2,
     seed: int = 0,
     start_sne: SpectralNormalEq | None = None,
+    fixed_z: dict[int, float] | None = None,
     log=print,
 ) -> dict[str, Any]:
     """`learned_rest_frame.cross_fit_anchored`: fold f learns the templates with the spec-z of the other
     folds as anchors and reports the redshifts of fold f, which it never saw; atoms without a spec-z take the
-    median over the fits."""
+    median over the fits. `fixed_z`: atoms held at a redshift in every fold and never scored (stars at 0)."""
     import itertools
 
     cfg = cfg or PopulationFitConfig()
@@ -610,6 +611,7 @@ def cross_fit_anchored(
         anchors = {
             int(i): float(known_z[int(i)]) for i in idx.tolist() if fold_of[int(i)] != f
         }
+        anchors |= {int(i): float(v) for i, v in (fixed_z or {}).items()}
         model = make_model()
         log(
             f"[cross-fit] fold {f}: {len(anchors)} anchors, {sum(v == f for v in fold_of.values())} scored"
