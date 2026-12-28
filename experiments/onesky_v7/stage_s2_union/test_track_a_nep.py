@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 _HERE = Path(__file__).resolve().parent
 for _d in ("", "../protocol_v2", "../test1_f6", "../test2_solver", "../test3_spectra"):
@@ -210,6 +211,19 @@ def test_select_units_fit_end_to_end(tmp_path, monkeypatch):
         )  # the fits carry the held-out frames' light
         fit = np.load(out / f"fit_{arm}.npz")
         assert fit["z"].shape == (sel["kept"].size,)
+        # the held-out error source by source adds up to the arm's
+        assert np.isclose(fit["heldout_chi2"].sum(), s["chi2_total"], rtol=1e-9)
+        assert int(fit["heldout_rows"].sum()) == s["rows"]
+        by = rec["arms"][arm]["by_source"]
+        assert (
+            np.isclose(by["all"]["chi2_per_row"], s["chi2_per_row"])
+            and by["star"]["all"]["n"] == 0
+        )
+        assert np.isclose(
+            sum(v["share"] for k, v in by["galaxy"].items() if k != "all" and v["n"]),
+            1.0,
+        )
+        assert ("better_than_ref" in by["all"]) == (arm == "learned")
     cal = rec["calibration"]["all"]
     assert (
         cal["n"] > 50 and abs(cal["median_ratio"] - 1.0) < 0.05
@@ -228,7 +242,148 @@ def test_select_units_fit_end_to_end(tmp_path, monkeypatch):
         and cj["by_class_ab"]["star"]["0-15"]["n"] == 0
     )
     assert sum(v["n"] for v in cj["by_class_ab"]["galaxy"].values()) == cj["all"]["n"]
+    ab = cj["at_band"]  # SPHEREx against each band's own flux, near its wavelength
+    assert len(ab) >= 3 and all(v["star"]["n"] == 0 for v in ab.values())
+    # a broadband flux and one SPHEREx channel 4% away differ where a template line falls; the median holds
+    assert 0.85 < np.median([v["galaxy"]["median_ratio"] for v in ab.values()]) < 1.15
+    sub = cj["by_detector_sub"]["D1"]
+    assert len(sub) == 5 and sum(v["n"] for v in sub.values()) == cj["all"]["n"]
+    sc = cj[
+        "scene_colours"
+    ]  # the catalogue's own colours against the band nearest 2.15 um
+    assert sc["ref"] == "b2.2" and sc["bands"]["b2.2"]["galaxy"]["median_ratio"] == 1.0
     t = np.load(out / "templates.npz")
     assert (
         t["frozen"].shape == t["learned"].shape and t["frozen"].shape[-1] == t["u"].size
+    )
+    # template priors (the hand templates and the learned densities fitted to each source's photometry)
+    # checked on the same cells beside the interpolation prior; a fitted prior is kept for later stages
+    T.main(["calibrate", *base, "--cal-snr", "20", "--cal-name", "cal_priors.json",
+            "--priors", "interp", "frozen", "learned"])  # fmt: skip
+    cp = json.loads((out / "cal_priors.json").read_text())
+    assert set(cp["by_prior"]) == {"interp", "frozen", "learned"}
+    assert cp["all"] == cj["all"]  # the first prior's summary is the top level
+    for kind in ("frozen", "learned"):
+        c = cp["by_prior"][kind]
+        assert c["all"]["n"] > 50 and abs(c["all"]["median_ratio"] - 1.0) < 0.1
+        assert "galaxy" in c["template_delta"] and (out / f"prior_{kind}.npz").exists()
+    # another scene of the same sources (here: only the bands up to 1.6 um, like the NEP scene past Euclid H):
+    # cells of the calibration frames redone with a template prior on it, into their own folder, and every
+    # prior compared on one common selection; a scene of other sources is refused
+    keep = scene.lam_um <= 1.6
+    short = Scene(**{**scene.__dict__, "flux_ujy": scene.flux_ujy[:, keep], "sigma_ujy": scene.sigma_ujy[:, keep],
+                     "bands": [b for b, k in zip(scene.bands, keep) if k], "lam_um": scene.lam_um[keep],
+                     "band_source": [b for b, k in zip(scene.band_source, keep) if k]})  # fmt: skip
+    short_path = tmp_path / "scene_short.npz"
+    short.save(str(short_path))
+    other = Scene(**{**scene.__dict__, "ra": scene.ra[::-1].copy()})
+    other_path = tmp_path / "scene_other.npz"
+    other.save(str(other_path))
+    sbase = ["--scene", str(short_path), "--out", str(out), "--device", "cpu", "--prior-tag", "short",
+             "--same-sources-as", str(scene_path)]  # fmt: skip
+    with pytest.raises(SystemExit, match="same order"):
+        T.main(
+            [
+                "units",
+                "--scene",
+                str(other_path),
+                "--out",
+                str(out),
+                "--same-sources-as",
+                str(scene_path),
+            ]
+        )
+    T.main(
+        [
+            "units",
+            *sbase,
+            "--prior",
+            "learned",
+            "--units-dir",
+            "units_short",
+            "--units-cal-frames",
+            "6",
+        ]
+    )
+    redone = sorted((out / "units_short").glob("*.npz"))
+    train = sorted(T.frame_stem(n) for n, h in zip(names, held) if not h)
+    assert len(redone) == 6 and {f.stem for f in redone} <= set(train)
+    assert json.loads((out / "units_short_worker0of1.json").read_text())["done"] == 6
+    assert (out / "prior_learned_short.npz").exists() and not (
+        out / "units_worker0of6.json"
+    ).exists()
+    T.main(["calibrate", *sbase, "--units-dir", "units_short", "--cal-frames", "6", "--cal-snr", "20",
+            "--cal-name", "cal_short.json", "--priors", "interp", "frozen", "learned", "--cal-common"])  # fmt: skip
+    cs = json.loads((out / "cal_short.json").read_text())
+    assert cs["units_dir"] == "units_short" and cs["selection"].startswith("common")
+    ns = {k: v["all"]["n"] for k, v in cs["by_prior"].items()}
+    assert (
+        ns["interp"] > 20 and abs(ns["learned"] - ns["interp"]) <= 0.05 * ns["interp"]
+    )
+    assert set(cs["at_band"]) <= {b for b, k in zip(scene.bands, keep) if k}
+    # past the last band both are extrapolations: the interpolation is flat, and a latent that is faint at the
+    # seen bands is set at its bound by the template fit, so even the templates that made these sources miss
+    # 3-5 um here (template_prior's docstring); inside the bands they agree with SPHEREx
+    for k in ("interp", "frozen"):
+        inner = [
+            v
+            for b, v in cs["by_prior"][k]["by_lam_um"].items()
+            if float(b.split("-")[1]) < 1.7 and v["n"]
+        ]
+        assert inner and all(abs(v["median_ratio"] - 1) < 0.15 for v in inner)
+    assert (
+        cs["scene_colours"]["ref"] == "b1.6"
+    )  # no band near 2.15 um: colours against H instead
+
+    # the learned arm repeated from another start, into its own folder: the run's own results stay as they were
+    before = {f.name: f.stat().st_mtime_ns for f in out.iterdir() if f.is_file()}
+    rep = tmp_path / "repeat"
+    T.main(["fit", *base, "--arms", "learned@1", "learned@2", "--rounds", "1", "--steps", "2",
+            "--results-dir", str(rep)])  # fmt: skip
+    assert {
+        f.name: f.stat().st_mtime_ns for f in out.iterdir() if f.is_file()
+    } == before
+    rr = json.loads((rep / "scoreboard.json").read_text())
+    assert set(rr["scoreboard"]) == {"learned@1", "learned@2"}
+    ta, tb = (np.load(rep / f"model_learned@{k}.npz")["latent_logits"] for k in (1, 2))
+    assert ta.shape == tb.shape and not np.allclose(ta, tb)
+
+
+def test_source_summary_gives_every_source_one_vote():
+    """One bright star with a poor fit sets the summed chi2 per row; the medians and the paired score do not see it."""
+    n = 200
+    rows = np.full(n, 10)
+    chi2, null = np.full(n, 10.0), np.full(n, 1000.0)
+    ab, star = np.full(n, 19.5), np.zeros(n, bool)
+    ab[0], star[0], chi2[0], null[0] = 11.0, True, 1e6, 1e8
+    s = T.source_summary(chi2, null, rows, ab, star, ref=1.25 * chi2)
+    assert s["all"]["chi2_per_row"] > 100 and s["all"]["median_chi2_per_row"] == 1.0
+    assert s["share_of_top_1pct_sources"] > 0.99 and s["star"]["0-14"]["share"] > 0.99
+    assert np.isclose(s["galaxy"]["19-20"]["median_resid_frac"], 0.1)
+    assert s["all"]["better_than_ref"] == 1.0 and np.isclose(
+        s["all"]["median_chi2_ratio"], 0.8
+    )
+
+
+def test_jittered_start_is_smooth_and_seeded():
+    from learned_rest_frame import LearnedRestFrameSpectra
+    from smacs_templates import make_smacs_four_latent_spectral_model
+
+    def logits(seed):
+        m = LearnedRestFrameSpectra.from_templates(
+            make_smacs_four_latent_spectral_model()
+        )
+        a = m.latent_logits.detach().clone()
+        T.jitter_templates(m, 0.2, seed)
+        return (m.latent_logits.detach() - a).numpy(), m
+
+    d1, m = logits(1)
+    assert np.array_equal(d1, logits(1)[0]) and not np.allclose(d1, logits(2)[0])
+    assert 0.12 < d1[:, : m.n_cont].std() < 0.28 and not d1[:, m.n_cont :].any()
+    assert (
+        np.abs(np.diff(d1[:, : m.n_cont], axis=1)).max() < 0.1
+    )  # smooth over neighbouring kernels
+    assert T.parse_arm("learned@3") == ("learned", 3) and T.parse_arm("frozen") == (
+        "frozen",
+        0,
     )

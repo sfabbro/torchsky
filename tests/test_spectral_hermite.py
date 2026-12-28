@@ -160,6 +160,32 @@ def test_the_c_rows_are_the_torch_rows(monkeypatch, mode):
             assert float((a - b).abs().max() / b.abs().max()) < limit, (wing, k)
 
 
+def test_the_c_rows_take_every_knot_vector(monkeypatch):
+    """Uneven knots, some repeated (where derivatives below the highest jump
+    too), with narrow and wide pixels: a row's knots lie up to some 100 widths
+    from its box, where the profile's tails underflow."""
+    gen = torch.Generator().manual_seed(5)
+    gaps = 1.4 * STEP * (0.3 + torch.rand(160, dtype=F64, generator=gen))
+    inner = U0 + torch.cumsum(gaps, 0)
+    inner = torch.cat([inner, inner[60:61], inner[80:81].expand(2)]).sort().values
+    knots = torch.cat([inner[:1].expand(3), inner, inner[-1:].expand(3)])
+    zeta = torch.tensor([0.0], dtype=F64)
+    edges, sigma, hermite, wing = _pixels(1, 40, wing=(0.0, 1.0), start=0.012)
+    sigma[:, ::3] *= 0.05
+    sigma[:, 1::3] *= 3.0
+    args = (knots, edges, sigma, hermite, wing, zeta)
+    kw = {"return_derivative": True, "response_derivatives": True}
+    ref, mod_ref = _built(monkeypatch, False, *args, **kw)
+    got, mod = _built(monkeypatch, True, *args, **kw)
+    assert bool(mod.any()) and torch.equal(mod, mod_ref)
+    pairs = [(got.values, ref.values)]
+    pairs += list(zip(got.response_values, ref.response_values, strict=True))
+    for x, y in pairs:
+        a, b = _dense(got, x), _dense(ref, y)
+        scale = b.abs().amax(-1, keepdim=True).clamp_min(1e-300)
+        assert float(((a - b).abs() / scale).max()) < 1e-9
+
+
 def test_the_c_response_planes_share_the_kernel_buffer(monkeypatch):
     """The values, ``∂W/∂ζ`` and response planes are views of one buffer, so a
     build with response derivatives holds ten planes, not nineteen."""

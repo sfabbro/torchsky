@@ -14,7 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   single exposure, on any device. It never changes the image. It gives quality bits, the
   log odds of every pixel, and the light that trails and faint columns add with its
   variance, so that a fit can leave pixels out, let them count less, or model what lies on
-  them. `find_defects_many` does the same for all detectors of an exposure, and on a GPU it
+  them. What differs from camera to camera is read from the image: the value at which wells
+  are full, how often the noise throws a high value, and how many pixels are hit.
+  `find_defects_many` does the same for all detectors of an exposure, and on a GPU it
   searches several of them for trails side by side.
   `link_trails` follows trails across the detectors of a camera, and `trail_light` draws
   one with gradients. `measure_crosstalk` finds the amplifiers of a camera that show copies
@@ -93,6 +95,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   error of a point's light is right. One call takes detectors of different shapes. Guide:
   [Noise That Rows, Columns and Neighbours
   Share](../models/records.md#noise-that-rows-columns-and-neighbours-share).
+- torchfits 1.4.1 or newer is required, for Python and in the Pixi environments. In 1.3.3
+  the first reads of a process could hang when several threads made them.
 - `calibrate` (experimental) gives an exposure the pointing and gain that most patches of its
   sky agree on, so a star that moved or changed does not set them, however bright it is. It
   ends where the values cost least, and keeps the mean gain of the exposures of a band at
@@ -659,6 +663,14 @@ The aliases that 0.6 deprecated are gone; see [Removed](#removed).
   diagonal. Its result has a new field, `modelled_pixels`.
 - The default sky mesh of a 4096 x 4096 image takes 1.1 s instead of 1.7 s, and 1.1 s
   instead of 3.0 s with a mask. A polynomial of degree 3 on 2048 x 2048 takes half the time.
+- The run-time C kernels (`TORCHSKY_NATIVE=1`) use the CPU's vector
+  instructions. The Gauss–Hermite rows evaluate a row's knots together, with
+  their own exponential and normal tail (3e-16 relative), and take 2.5 to 3.4
+  times less time; values agree with the earlier kernel to 2e-12 of the
+  operator's largest entry. The band product interleaves the copies'
+  coefficients and takes 1.5 to 2.6 times less time, with the same values to the
+  last bit. One cached library holds the AVX-512, AVX2 and SSE2 builds, and the
+  loader picks the CPU's.
 - `native_operator` keeps a knot vector's breakpoints, the span starting at
   each and every span's power basis while the knot tensor lives and is not
   modified in place, instead of forming them at every build: an operator

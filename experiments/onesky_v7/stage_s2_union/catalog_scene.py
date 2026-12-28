@@ -505,6 +505,7 @@ def match_one_to_one(
     `n_left_within` (per pair: left rows within the radius of that right row; >1 marks a blend in the
     lower-resolution catalogue)."""
     import polars as pl
+    from specz_xmatch import sky_match_options
     from xmatcher import CrossMatch
 
     empty = {k: np.zeros(0, np.int64) for k in ("left", "right", "n_left_within")}
@@ -517,17 +518,8 @@ def match_one_to_one(
     b = pl.DataFrame(
         {"ri": np.arange(right_ra.size), "ra_r": right_ra, "dec_r": right_dec}
     )
-    kw = dict(
-        radius_arcsec=radius_arcsec,
-        match_method="angular-separation",
-        keep_rows="matched",
-        engine="fast",
-        ra_column_1="ra_l",
-        dec_column_1="dec_l",
-        ra_column_2="ra_r",
-        dec_column_2="dec_r",
-    )
-    m = CrossMatch().crossmatch(a, b, matches="all", **kw)
+    m = CrossMatch().crossmatch(a, b, radius_arcsec=radius_arcsec, **sky_match_options("all"),
+                                ra_column_1="ra_l", dec_column_1="dec_l", ra_column_2="ra_r", dec_column_2="dec_r")  # fmt: skip
     if m is None or m.height == 0:
         return empty
     counts = m.group_by("ri").len()
@@ -906,6 +898,9 @@ class FluxPrior:
         from spherex_sources import _filter_table
 
         self.x, self.F, self.S, self.seen = _filter_table(free)
+        self.names = sorted(
+            free, key=lambda g: free[g]["ln_lam"]
+        )  # the columns' bands, as in _filter_table
         self.delta = float(delta)
 
     def __call__(

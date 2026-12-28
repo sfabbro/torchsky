@@ -19,7 +19,14 @@
  */
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+
+#if defined(__x86_64__) && defined(__linux__) && defined(__GNUC__) && !defined(__clang__)
+#define VECTOR_CLONES __attribute__((target_clones("avx512f", "avx2", "default")))
+#else
+#define VECTOR_CLONES
+#endif
 
 #define P_MAX 7
 #define N_OUT 10
@@ -346,42 +353,89 @@ void band_fill(int64_t r0, int64_t r1, int64_t n_rows, const double *a,
 }
 
 #define M_BLOCK 8
+#define N_BLOCK 4
+/* One slot's coefficients of M_BLOCK copies. */
+typedef double Block __attribute__((vector_size(8 * M_BLOCK), aligned(8), may_alias));
 
 /*
  * out = W c on rows r0 .. r1 − 1 of a band [n_rows, w] whose rows belong to
  * groups of n_pix. The coefficients of copy m and group g start at
  * coeffs + m · stride_m + g · stride_g (a stride of 0 shares them), and out
  * is [n_m, n_rows]. Each output sums values[r, j] · c[start[r] + j] over the
- * row's w slots in order, skipping the slots past n_c (zero coefficients);
- * eight copies run at once, so their sums are independent chains.
+ * row's w slots in order, skipping the slots past n_c (zero coefficients).
+ * The copies run in blocks of eight, a block's coefficients interleaved in a
+ * buffer over the columns the group's rows reach, so a slot is one vector
+ * step, and four blocks at once, so their sums are independent chains.
+ * Returns 0, or 1 without the working memory.
  */
-void band_apply(int64_t r0, int64_t r1, int64_t n_rows, int64_t n_pix,
-                const double *values, int64_t w, const int32_t *start,
-                const double *coeffs, int64_t n_c, int64_t n_m, int64_t stride_m,
-                int64_t stride_g, double *out) {
-    for (int64_t r = r0; r < r1; ++r) {
-        int64_t g = r / n_pix;
-        const double *v = values + r * w;
-        int64_t s = start[r];
-        int64_t n_j = n_c - s < w ? n_c - s : w;
-        const double *row = coeffs + g * stride_g + s;
-        for (int64_t mb = 0; mb < n_m; mb += M_BLOCK) {
-            int64_t mn = n_m - mb < M_BLOCK ? n_m - mb : M_BLOCK;
-            double acc[M_BLOCK] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-            const double *c[M_BLOCK];
-            for (int64_t i = 0; i < mn; ++i) c[i] = row + (mb + i) * stride_m;
-            if (mn == M_BLOCK) {
-                for (int64_t j = 0; j < n_j; ++j) {
-                    double vj = v[j];
-                    for (int i = 0; i < M_BLOCK; ++i) acc[i] += vj * c[i][j];
-                }
-            } else {
-                for (int64_t j = 0; j < n_j; ++j) {
-                    double vj = v[j];
-                    for (int64_t i = 0; i < mn; ++i) acc[i] += vj * c[i][j];
-                }
+VECTOR_CLONES
+int band_apply(int64_t r0, int64_t r1, int64_t n_rows, int64_t n_pix,
+               const double *values, int64_t w, const int32_t *start,
+               const double *coeffs, int64_t n_c, int64_t n_m, int64_t stride_m,
+               int64_t stride_g, double *out) {
+    double *packed = NULL;
+    int64_t room = 0;
+    for (int64_t first = r0, last; first < r1; first = last) {
+        /* The group's rows here (every row where the groups share). */
+        int64_t g = first / n_pix;
+        last = stride_g == 0 || (g + 1) * n_pix > r1 ? r1 : (g + 1) * n_pix;
+        int64_t lo = n_c, hi = 0;
+        for (int64_t r = first; r < last; ++r) {
+            int64_t s = start[r], e = s + w < n_c ? s + w : n_c;
+            if (s < lo) lo = s;
+            if (e > hi) hi = e;
+        }
+        int64_t n = hi > lo ? hi - lo : 0;
+        if (n > room) {
+            free(packed);
+            packed = malloc(sizeof(double) * M_BLOCK * N_BLOCK * (size_t)n);
+            if (!packed) return 1;
+            room = n;
+        }
+        for (int64_t m0 = 0; m0 < n_m; m0 += M_BLOCK * N_BLOCK) {
+            int64_t left = n_m - m0;
+            int64_t n_copy = left < M_BLOCK * N_BLOCK ? left : M_BLOCK * N_BLOCK;
+            int64_t n_block = (n_copy + M_BLOCK - 1) / M_BLOCK;
+            for (int64_t i = 0; i < n_block * M_BLOCK; ++i) {
+                double *to = packed + i / M_BLOCK * M_BLOCK * n + i % M_BLOCK;
+                const double *c = coeffs + g * stride_g + lo + (m0 + i) * stride_m;
+                if (i < n_copy)
+                    for (int64_t j = 0; j < n; ++j) to[j * M_BLOCK] = c[j];
+                else
+                    for (int64_t j = 0; j < n; ++j) to[j * M_BLOCK] = 0.0;
             }
-            for (int64_t i = 0; i < mn; ++i) out[(mb + i) * n_rows + r] = acc[i];
+            for (int64_t r = first; r < last; ++r) {
+                const double *v = values + r * w;
+                const Block *c0 = (const Block *)packed + (start[r] - lo);
+                int64_t n_j = n_c - start[r] < w ? n_c - start[r] : w;
+                Block acc[N_BLOCK];
+                memset(acc, 0, sizeof acc);
+                if (n_block == N_BLOCK) {
+                    const Block *c1 = c0 + n, *c2 = c1 + n, *c3 = c2 + n;
+                    Block a0 = acc[0], a1 = a0, a2 = a0, a3 = a0;
+                    for (int64_t j = 0; j < n_j; ++j) {
+                        a0 += v[j] * c0[j];
+                        a1 += v[j] * c1[j];
+                        a2 += v[j] * c2[j];
+                        a3 += v[j] * c3[j];
+                    }
+                    acc[0] = a0;
+                    acc[1] = a1;
+                    acc[2] = a2;
+                    acc[3] = a3;
+                } else {
+                    for (int64_t k = 0; k < n_block; ++k) {
+                        const Block *c = c0 + k * n;
+                        Block a = acc[k];
+                        for (int64_t j = 0; j < n_j; ++j) a += v[j] * c[j];
+                        acc[k] = a;
+                    }
+                }
+                for (int64_t i = 0; i < n_copy; ++i)
+                    out[(m0 + i) * n_rows + r] = acc[i / M_BLOCK][i % M_BLOCK];
+            }
         }
     }
+    free(packed);
+    return 0;
 }

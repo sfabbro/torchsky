@@ -401,13 +401,15 @@ def _native_rows(
     ptr, i64 = ctypes.c_void_p, ctypes.c_int64
 
     def fill(r0: int, r1: int) -> None:
-        lib.hermite_fill(
+        failed = lib.hermite_fill(
             i64(r0), i64(r1), i64(n_rows), ptr(a.data_ptr()), ptr(b.data_ptr()),
             ptr(sigma.data_ptr()), ptr(hermite.data_ptr()), i64(hermite.shape[-1]),
             ptr(wing.data_ptr()), ptr(zeta.data_ptr()), ptr(first.data_ptr()),
             ptr(count.data_ptr()), ptr(knots.data_ptr()), ptr(jumps.data_ptr()),
             i64(degree), i64(mode), i64(w), ptr(values.data_ptr()),
         )  # fmt: skip
+        if failed:
+            raise MemoryError("hermite_fill")
 
     # A row evaluates the profile at w + degree + 1 knots and sums
     # (degree + 1)(degree + 2) jumps per column and output.

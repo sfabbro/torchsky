@@ -2,7 +2,7 @@
 preview = ["pixi-build"]
 channels = ["conda-forge"]
 platforms = [
-    # torchfits 1.3.3 ships macosx_14_0 arm64 wheels.
+    # torchfits ships macosx_14_0 arm64 wheels.
     { name = "osx-arm64-14", platform = "osx-arm64", macos = "14.0" },
     "linux-64",
     { name = "linux-64-cuda", platform = "linux-64", cuda = "13.0" },
@@ -108,7 +108,7 @@ platforms = ["osx-arm64-14", "linux-64"]
 [feature.prod.dependencies]
 
 [feature.prod.pypi-dependencies]
-torchfits = ">=1.3.3"
+torchfits = ">=1.4.1"
 
 [feature.py312.dependencies]
 python = "3.12.*"
@@ -127,7 +127,7 @@ httpx = ">=0.27"
 pillow = ">=10.0"
 matplotlib = ">=3.8"
 polars = ">=1.0"
-pyarrow = ">=25.0"  # torchfits requires pyarrow>=25
+pyarrow = ">=26.0"  # torchfits requires pyarrow>=26
 pyright = ">=1.1.350"
 pytest-xdist = ">=3.0"
 
@@ -155,7 +155,7 @@ nanobind = ">=2.10.2"
 mpmath = ">=1.1,<1.4"
 
 [feature.cuda.pypi-dependencies]
-torchfits = ">=1.3.3"
+torchfits = ">=1.4.1"
 torch = ">=2.13"
 
 # Oldest supported PyTorch (the runtime floor): `pixi run -e test-torch-min ...`.
