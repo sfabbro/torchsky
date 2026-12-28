@@ -25,10 +25,6 @@ from ..map.sky import CrossExposureSkyCorrector, MeshSkyEstimator, PolynomialSky
 from ..spectrophotometry import Passband
 
 
-# Offline fallback when FITS headers lack spectral metadata (Angstrom).
-_FIELD_BAND_TABLE: dict[str, tuple[float, float, float, float]] = {}
-
-
 _WORKFLOW_DEFAULTS: dict[str, tuple[str, str, str]] = {
     "native": ("bilinear", "weighted_mean", "none"),
     "drizzle": ("drizzle_square", "weighted_mean", "none"),

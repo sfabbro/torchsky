@@ -290,47 +290,11 @@ a list of point, Gaussian, or Sérsic sources (`SourceCatalogScene`).
 [`scene.predict`](../reference/scene.md#torchsky.scene.predict) dispatch on the
 representation.
 
-### Fit One Sky to Many Exposures (Experimental)
+### Fit One Sky to Many Exposures
 
-`torchsky.experimental.scene_fit` fits one population of sky atoms (exact points and elliptical
-Gaussians, each with a proper motion and a flux per band) to exposures that differ in scale,
-rotation, PSF, band and epoch. Each exposure brings its own projection from tangent-plane offsets
-in arcseconds to its pixels, its own [renderer](psf-conventions.md#render-items-through-a-tabulated-psf-experimental)
-and its own noise law. `fit_scene` starts from a catalogue or from an empty sky. In each round it
-adds atoms where one more atom raises the likelihood by more than `k_sigma ** 2`. It then fits all
-fluxes as non-negative and slides positions and shapes. Last, it removes atoms whose removal, with
-their neighbours refitted, costs less than the same threshold. The pieces (`fit_fluxes`,
-`flux_fisher`, `refine_geometry`, `fit_kernel`, `detect`, `prune`) can also be called alone. The
-module is experimental: its names may change without notice.
-
-<!-- docs: run -->
-```python
-import torch
-from torchsky.experimental import scene_fit as sf
-from torchsky.experimental.render import PSFModes, Renderer
-
-f64 = torch.float64
-truth = sf.SkyAtoms.from_points(
-    torch.tensor([[0.0, 0.0], [0.4, 0.1]], dtype=f64), torch.tensor([1500.0, 300.0], dtype=f64)
-)
-exposures = []
-for i, (rotation, scale, sigma) in enumerate([(0.0, 0.06, 1.3), (0.5, 0.05, 1.6)]):
-    shape = (40, 40)
-    projection = sf.AffineProjection.from_scale(scale, (19.7, 20.2), rotation=rotation)
-    renderer = Renderer(PSFModes.gaussian(sigma, oversample=4, half_width=8), shape)
-    e = sf.Exposure(torch.zeros(shape, dtype=f64), torch.ones(shape, dtype=f64), renderer, projection)
-    noise = torch.randn(shape, dtype=f64, generator=torch.Generator().manual_seed(i))
-    e.data = sf.predict(truth, e, 10.0).detach() + noise
-    exposures.append(e)
-
-result = sf.fit_scene(exposures)  # no input catalogue
-assert result.converged and result.atoms.n_atoms == 2
-assert float(torch.cdist(result.atoms.position, truth.position).min(0).values.max()) < 0.01
-```
-
-`flux_fisher` returns the exact sparse Fisher matrix of one band's fluxes. It renders together the
-atoms whose supports share no neighbour, so it costs one render and one adjoint per colour, not one
-per atom. `fit_kernel` learns the PSF kernel of a renderer from all the exposures that share it.
+A [record](records.md) keeps everything that exposures of any scale, rotation, blur, filter and
+depth say about one sky as a few maps. The fit of a sky, the search for sources and their fluxes
+then read the record and no longer open the exposures. None of it starts from a catalogue.
 
 ### Weak-Lensing Magnification (Opt-In)
 

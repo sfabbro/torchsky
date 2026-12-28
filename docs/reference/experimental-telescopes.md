@@ -7,7 +7,7 @@
     objects may change between minor releases; pin a version if you depend
     on them in production.
 
-The calibrated exposures of JWST NIRCam, Hubble ACS and WFC3, Euclid and WISE, opened by one function: the same unit, noise, frame and flags whatever the archive, with the public tables of each telescope's blur.
+The calibrated exposures of any telescope, opened by one function that follows a table with one entry for each instrument: the same unit, noise, frame and flags whatever the archive. It has JWST NIRCam, Hubble ACS and WFC3, Euclid, WISE, GALEX, XMM-Newton and ZTF, with the public tables of their blur, and takes entries of your own.
 
 **Guides:** [records](../models/records.md), [learned-prior](../models/learned-prior.md)
 

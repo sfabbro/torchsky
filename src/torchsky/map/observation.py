@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Mapping
+from typing import Any, Literal, Mapping, Protocol, runtime_checkable
 
 import torch
 from torch import Tensor
@@ -104,6 +105,23 @@ class ImageObservation:
 
 
 Observation = ImageObservation
+
+
+@runtime_checkable
+class ObservationLike(Protocol):
+    """What can say what it is as an observation, such as an exposure of a record."""
+
+    def as_observation(self) -> ImageObservation: ...
+
+
+def _as_observations(
+    items: Iterable[ImageObservation | ObservationLike],
+) -> list[ImageObservation]:
+    """The observations that the functions of this package read."""
+    return [
+        item.as_observation() if isinstance(item, ObservationLike) else item
+        for item in items
+    ]
 
 
 @dataclass(frozen=True)

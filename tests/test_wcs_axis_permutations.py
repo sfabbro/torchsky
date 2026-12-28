@@ -71,6 +71,9 @@ def test_permuted_reversed_4d_pc_cd_matches_wcslib(use_pc: bool) -> None:
     torch.testing.assert_close(
         actual.world_to_pixel(world), torch.from_numpy(pixels), atol=2e-8, rtol=0
     )
+    for read in (actual.pixel_to_world, actual.world_to_pixel):
+        with pytest.raises(ValueError, match="dimension 4, not 2 .*celestial"):
+            read(torch.from_numpy(pixels[:, :2]))
     np.testing.assert_array_equal(
         actual.axis_correlation_matrix, expected.axis_correlation_matrix
     )
@@ -270,6 +273,26 @@ def test_tpv_pc_cd_matches_wcslib_and_serializes(use_pc: bool) -> None:
     np.testing.assert_allclose(
         restored.pixel_to_world(torch.from_numpy(pixels)).numpy(), expected, atol=3e-8
     )
+    # the sky axes of a cube keep the distortion, and an affine correction
+    cube = {"NAXIS": 3, "NAXIS3": 9, "CTYPE3": "FREQ", "CRPIX3": 1.0, "CRVAL3": 1.4e9}
+    cube["CDELT3" if use_pc else "CD3_3"] = 1.0e6
+    affine = (
+        torch.tensor([[1.03, 0.04], [-0.02, 0.97]], dtype=torch.float64),
+        torch.tensor([0.8, -1.1], dtype=torch.float64),
+    )
+    for sky, want in (
+        (WCS(header | cube).celestial, actual),
+        (
+            WCS(header | cube).with_affine(*affine).celestial,
+            actual.with_affine(*affine),
+        ),
+    ):
+        torch.testing.assert_close(
+            sky.pixel_to_world(torch.from_numpy(pixels)),
+            want.pixel_to_world(torch.from_numpy(pixels)),
+            atol=1e-11,
+            rtol=0,
+        )
 
 
 def test_reversed_sip_and_lookup_distortion_match_astropy() -> None:

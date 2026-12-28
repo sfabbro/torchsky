@@ -36,12 +36,11 @@ from ..map.operators.execution import (
     sigma_clipped_scratch_bytes,
 )
 
+from .._instruments import passbands
 from ..filter_profiles import field_observation_spectral_kwargs, resolve_field_bandpass
 from ..filter_profiles.field_bandpass import FieldSpectralSource
-from ..instrument import NIRCAM_UPDEC_BANDS, nircam_imaging_band
 
 from ._map_command_inputs import (  # noqa: F401
-    _FIELD_BAND_TABLE,
     _WORKFLOW_DEFAULTS,
     _background_strategy,
     _compute_spatial_tile_hw,
@@ -81,17 +80,19 @@ from ._map_command_dispatch import (  # noqa: F401
     _validate_map_option_matrix,
 )
 
-for _band_name in NIRCAM_UPDEC_BANDS:
-    _band_metadata = nircam_imaging_band(_band_name)
-    _fwhm = (
-        _band_metadata.half_power_max_angstrom - _band_metadata.half_power_min_angstrom
-    )
-    _FIELD_BAND_TABLE[_band_name] = (
-        _band_metadata.half_power_min_angstrom,
-        _band_metadata.half_power_max_angstrom,
-        _band_metadata.pivot_wavelength_angstrom,
-        _fwhm / (2.0 * math.sqrt(2.0 * math.log(2.0))),
-    )
+
+def _known_bands() -> dict[str, tuple[float, float, float, float]]:
+    """Ends, pivot and sigma in Angstrom of the bands in torchsky's table of instruments."""
+    sigma = 1.0 / math.sqrt(8.0 * math.log(2.0))
+    return {
+        name.upper(): (
+            1e4 * (pivot - width / 2),
+            1e4 * (pivot + width / 2),
+            1e4 * pivot,
+            1e4 * width * sigma,
+        )
+        for name, (pivot, width) in passbands().items()
+    }
 
 
 def _expand_inputs(patterns: Sequence[str]) -> list[str]:
@@ -112,13 +113,20 @@ def _expand_inputs(patterns: Sequence[str]) -> list[str]:
 
 def _field_spectral_kwargs(args: argparse.Namespace, band: str) -> dict:
     """Spectral keyword args for :class:`FieldObservation`."""
+    source = str(args.field_spectral_source)
+    camera = args.svo_facility, args.svo_instrument
+    if source == "svo" and args.svo_filter_id is None and None in camera:
+        raise SystemExit(
+            "torchsky map field: the SVO lists filters by camera. Give --svo-facility and "
+            "--svo-instrument, such as Subaru and HSC, or one --svo-filter-id"
+        )
     try:
         raw = resolve_field_bandpass(
-            source=cast(FieldSpectralSource, str(args.field_spectral_source)),
+            source=cast(FieldSpectralSource, source),
             band_name=str(band).strip().upper(),
-            builtin_table=_FIELD_BAND_TABLE,
-            svo_facility=str(args.svo_facility),
-            svo_instrument=str(args.svo_instrument),
+            builtin_table=_known_bands() if source == "builtin" else {},
+            svo_facility=str(args.svo_facility or ""),
+            svo_instrument=str(args.svo_instrument or ""),
             svo_filter_id=args.svo_filter_id,
             svo_prefer=cast(Literal["classic", "2025", "any"], str(args.svo_prefer)),
             svo_cache_dir=getattr(args, "svo_cache_dir", None),
@@ -138,11 +146,7 @@ def _field_spectral_kwargs(args: argparse.Namespace, band: str) -> dict:
     except ValueError as exc:
         raise SystemExit(f"torchsky map field: {exc}") from exc
     fid = raw.get("svo_filter_id")
-    if (
-        str(args.field_spectral_source) == "svo"
-        and fid
-        and not getattr(args, "field_quiet_svo", False)
-    ):
+    if source == "svo" and fid and not getattr(args, "field_quiet_svo", False):
         print(
             f"torchsky map field: SVO bandpass {str(band).upper()} -> {fid}",
             file=sys.stderr,
@@ -1303,20 +1307,20 @@ def register_map_parser(subparsers: argparse._SubParsersAction) -> None:
         help=(
             "How to set FieldObservation spectral metadata: "
             "svo=astroquery SVO FPS (default; needs pip install astroquery), "
-            "builtin=small JWST table in torchsky, "
+            "builtin=torchsky's table of instruments, by its names of the bands, "
             "file=two-column wavelength transmission table, "
             "gaussian=effective wavelength + min/max (Gaussian sigma from width or --field-gaussian-sigma)"
         ),
     )
     p.add_argument(
         "--svo-facility",
-        default="JWST",
-        help="SVO get_filter_list facility (--field-spectral-source=svo)",
+        default=None,
+        help="SVO get_filter_list facility, e.g. JWST (--field-spectral-source=svo)",
     )
     p.add_argument(
         "--svo-instrument",
-        default="NIRCAM",
-        help="SVO get_filter_list instrument (--field-spectral-source=svo)",
+        default=None,
+        help="SVO get_filter_list instrument, e.g. NIRCam (--field-spectral-source=svo)",
     )
     p.add_argument(
         "--svo-filter-id",
