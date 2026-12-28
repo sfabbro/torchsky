@@ -270,7 +270,7 @@ class _Detector:
         if "electrons" in entry:
             light = 1 / self.number("electrons")
         else:
-            light = _photons(_some(stated, sure), _some(data, sure), level)
+            light = _photons(_some(stated, sure), _some(data, sure), level, blank)
         if "variance" not in entry:
             variance = blank * torch.ones_like(data)
             mask &= torch.isfinite(variance) & (variance > 0)
@@ -429,13 +429,20 @@ def _some(image: Tensor, sure: Tensor) -> Tensor:
     return good[:: max(1, len(good) // _SOME)]
 
 
-def _photons(stated: Tensor, data: Tensor, level: float) -> float:
+def _photons(
+    stated: Tensor, data: Tensor, level: float, blank: float | Tensor
+) -> float:
     """The variance that a unit of light adds, by the variances that an archive states.
 
     The highest hundredth of the values tells, held against the lowest: noisy pixels are
-    among both."""
+    among both. In a crowded field all values above ten times the noise ``blank`` tell, or
+    the highest hundredth would be stars that saturate early. Their light comes from fewer
+    reads, with up to 20 times the variance for the same light in JWST's infrared cameras."""
     low, high = torch.quantile(data, torch.tensor([0.01, 0.99]))
     light = data.clamp(min=0) - level
+    clear = level + 10 * float(torch.as_tensor(blank).median()) ** 0.5
+    if clear < high:  # never for a NaN
+        high = torch.tensor(clear)
     more, brighter = (
         x[data >= high].median() - x[data <= low].median() for x in (stated, light)
     )

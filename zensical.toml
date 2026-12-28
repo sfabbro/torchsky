@@ -120,6 +120,7 @@ nav = [
       "reference/experimental-defects.md",
       "reference/experimental-learned.md",
       "reference/experimental-matched.md",
+      "reference/experimental-optics.md",
       "reference/experimental-orbits.md",
       "reference/experimental-psf.md",
       "reference/experimental-record.md",

@@ -32,7 +32,8 @@ The tables are splines on cells smaller than a pixel. Each star samples them at 
 place within a pixel, so many stars, or a few stars on several dithered exposures, show
 detail that one star cannot.
 
-The fit starts from a round Moffat profile, or from a table of yours. It then goes back
+The fit starts from a round Moffat profile, from the optics of a telescope in space, or
+from a table of yours. It then goes back
 and forth: the places, fluxes and levels of the stars given the tables, and the tables
 given the stars. Stars unlike the others, such as close pairs, drop out on the way.
 
@@ -139,6 +140,42 @@ fields = [
 psf = measure_psf(fields, radius=16)
 ```
 
+### Few Stars, From Space
+
+In space the mirror makes most of the blur. Say what the mirror looks like, and the stars
+only have to tell its small errors, the jitter, and what the optics do not explain:
+
+```python
+# fragment: `field` is an exposure of Euclid's infrared camera in H, and its stars
+from torchsky.experimental.optics import Optics
+from torchsky.experimental.psf import measure_psf
+
+euclid = Optics.round(
+    1.2,  # diameter, metres
+    0.3,  # pixel, arcsec
+    (1.765, 0.456),  # middle and width of the filter, micron
+    hole=0.36,
+    struts=(60, 180, 300),
+)
+psf = measure_psf(field, radius=10, start=euclid)
+```
+
+A mirror of another shape is an image: `Optics(pupil, diameter, pixel, passband)`.
+
+Diffraction also says how much light lies in the faint wings. A round profile leaves that to
+the stars, and the level under each star takes a part of it. On eight detectors of an exposure
+of Euclid in H, against the light in apertures with the sky of a far ring:
+
+| Start | Stars | What it leaves of a star's core, mean | Flux of stars |
+|---|---|---|---|
+| Round profile | 10 | 3.0% | 1.7 to 3.3% low |
+| Optics | 10 | 2.0% | within 0.7% |
+| Round profile | 60 | 1.1% | 1.2 to 2.6% low |
+| Optics | 60 | 0.9% | within 0.5% |
+
+The aperture fluxes are known to about 0.5% on each detector. The fit takes about twice
+as long. The model has no air in it, so it is not for telescopes on the ground.
+
 ### Start From an Observatory's Table
 
 ```python
@@ -183,6 +220,9 @@ CPU, or more in a crowded field. The numbers are in
 - **Positions follow a convention.** Under a round Gaussian window of the width of the
   blur, its centroid is at zero everywhere. Other software may place an asymmetric star
   elsewhere, by the same amount for every star at that place.
+- **Wings and background look alike.** From a round start, fluxes come out a few percent low
+  where the wings are faint. Compare them with apertures, or start from the
+  [optics](#few-stars-from-space).
 - **Colour is not modelled.** The blur is that of the measured stars' mean colour.
 - **The corners need stars.** Polynomials are weakly held beyond the outermost stars.
 
@@ -190,4 +230,5 @@ CPU, or more in a crowded field. The numbers are in
 
 - [Records](records.md): what the measured blur is for.
 - [PSF conventions](psf-conventions.md): how tables are oriented and normalised.
-- Reference: [`torchsky.experimental.psf`](../reference/experimental-psf.md).
+- Reference: [`torchsky.experimental.psf`](../reference/experimental-psf.md) and
+  [`torchsky.experimental.optics`](../reference/experimental-optics.md).

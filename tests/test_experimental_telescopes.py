@@ -668,3 +668,12 @@ def test_the_blur_of_wise_follows_its_81_places(tmp_path):
     )
     for table, k in zip(found.double(), (0, 4, 8), strict=True):
         torch.testing.assert_close(table, tables[k], atol=2e-5, rtol=0)
+
+
+def test_stars_that_saturate_early_do_not_set_the_photons():
+    """In a crowded field more than a hundredth of the values are such stars, whose light
+    comes from fewer reads and has more variance."""
+    r = torch.Generator().manual_seed(9)
+    light = 10 ** (4 * torch.rand(20000, generator=r) - 2)  # 0.01 to 100
+    stated = 1e-3 * light * torch.where(light > 30, 20.0, 1.0) + 1e-4
+    assert tel._photons(stated, light, 0.0, 1e-4) == pytest.approx(1e-3, rel=0.05)

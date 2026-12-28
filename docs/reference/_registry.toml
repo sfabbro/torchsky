@@ -427,6 +427,13 @@ related = ["models/records.md"]
 intro = "The flux of a point source at any place of a detector, and its error, from sums over the native pixels with masks and a blur that varies over the detector. Other exposures are read at the same places of the sky, without resampling."
 
 [[module]]
+name = "torchsky.experimental.optics"
+slug = "experimental-optics"
+tier = "experimental"
+related = ["models/measure-psf.md"]
+intro = "The blur that the mirror of a telescope in space makes, fitted to a few stars: the start of a measured blur, which also tells how much light lies in its faint wings."
+
+[[module]]
 name = "torchsky.experimental.orbits"
 slug = "experimental-orbits"
 tier = "experimental"

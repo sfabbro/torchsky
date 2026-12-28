@@ -96,6 +96,7 @@ reference pages carry the contracts.
 | `torchsky.experimental.defects` | experimental | [reference](experimental-defects.md) |
 | `torchsky.experimental.learned` | experimental | [reference](experimental-learned.md) |
 | `torchsky.experimental.matched` | experimental | [reference](experimental-matched.md) |
+| `torchsky.experimental.optics` | experimental | [reference](experimental-optics.md) |
 | `torchsky.experimental.orbits` | experimental | [reference](experimental-orbits.md) |
 | `torchsky.experimental.psf` | experimental | [reference](experimental-psf.md) |
 | `torchsky.experimental.record` | experimental | [reference](experimental-record.md) |
