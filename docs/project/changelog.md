@@ -35,6 +35,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each exposure from its stars, which `StarField.of` finds on it. Guides: [Open Real
   Exposures](../models/records.md#open-real-exposures), [Add an
   Instrument](../models/records.md#add-an-instrument).
+- `torchsky.experimental.optics` (experimental): `Optics` describes the mirror of a telescope
+  in space, and `measure_psf(start=)` takes it. The stars then only tell the errors of the
+  optics and what these do not explain, so ten stars are enough, and fluxes count the light
+  in faint wings. `start` also takes a table that changes over the detector. Guide: [Few
+  Stars, From Space](../models/measure-psf.md#few-stars-from-space).
+- `StarField(wavelength=)` takes the mean wavelength of the light of each star, and
+  `MeasuredPSF.response_of(wavelength)` gives the blur for a source of another colour, such
+  as a galaxy whose shape is measured. Guide: [Measure a PSF](../models/measure-psf.md).
+- `torchsky.experimental.sequence` (experimental): `fit_sequence` fits planets beside a star
+  whose blur changes from frame to frame, both at once, so that no light of a planet is lost
+  to the star. Guide: [A Planet Beside a Star](../models/measure-psf.md#a-planet-beside-a-star).
 - `Exposure(passband=, pointing_error=, gain_error=)` (experimental): the wavelength of a
   band, for `Learned`, and how far off pointing and scale may be, for `calibrate`. So neither
   needs numbers of its own for a telescope.
@@ -140,6 +151,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `open_exposures` (experimental) keeps the bright stars of crowded JWST fields. Where more
+  than a hundredth of the values saturate early, it took photons to add far too much noise,
+  and left out every value well above the sky.
 - Maps, records and scenes take headers with more than two axes, such as those of radio
   images with a frequency and a Stokes parameter, and use their sky axes. `WCS` refuses a
   wrong number of coordinates; two for a header of four axes gave wrong positions in silence.

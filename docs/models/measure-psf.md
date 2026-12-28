@@ -32,7 +32,8 @@ The tables are splines on cells smaller than a pixel. Each star samples them at 
 place within a pixel, so many stars, or a few stars on several dithered exposures, show
 detail that one star cannot.
 
-The fit starts from a round Moffat profile, or from a table of yours. It then goes back
+The fit starts from a round Moffat profile, from the optics of a telescope in space, or
+from a table of yours. It then goes back
 and forth: the places, fluxes and levels of the stars given the tables, and the tables
 given the stars. Stars unlike the others, such as close pairs, drop out on the way.
 
@@ -139,6 +140,109 @@ fields = [
 psf = measure_psf(fields, radius=16)
 ```
 
+### Few Stars, From Space
+
+In space the mirror makes most of the blur. Say what the mirror looks like, and the stars
+only have to tell its small errors, the jitter, and what the optics do not explain:
+
+```python
+# fragment: `field` is an exposure of Euclid's infrared camera in H, and its stars
+from torchsky.experimental.optics import Optics
+from torchsky.experimental.psf import measure_psf
+
+euclid = Optics.round(
+    1.2,  # diameter, metres
+    0.3,  # pixel, arcsec
+    (1.765, 0.456),  # middle and width of the filter, micron
+    hole=0.36,
+    struts=(60, 180, 300),
+)
+psf = measure_psf(field, radius=10, start=euclid)
+```
+
+A mirror of another shape is an image: `Optics(pupil, diameter, pixel, passband)`.
+
+Diffraction also says how much light lies in the faint wings. A round profile leaves that to
+the stars, and the level under each star takes a part of it. On eight detectors of an exposure
+of Euclid in H, against the light in apertures with the sky of a far ring:
+
+| Start | Stars | What it leaves of a star's core, mean | Flux of stars |
+|---|---|---|---|
+| Round profile | 10 | 3.0% | 1.7 to 3.3% low |
+| Optics | 10 | 2.0% | within 0.7% |
+| Round profile | 60 | 1.1% | 1.2 to 2.6% low |
+| Optics | 60 | 0.9% | within 0.5% |
+
+The aperture fluxes are known to about 0.5% on each detector. The fit takes about twice
+as long. The model has no air in it, so it is not for telescopes on the ground.
+
+### Stars and Galaxies of Different Colour
+
+A mirror blurs red light more than blue light, and air does the opposite. The stars that
+measure a PSF are not of the colour of the galaxies whose shapes it has to correct. Give the
+mean wavelength of the light of each star, from its colour, and ask for the PSF at the
+wavelength of a galaxy:
+
+```python
+# fragment: `wavelengths` has one value per source, micron, and NaN where it is not known
+field = StarField(data, variance, x, y, photon=1 / gain, wavelength=wavelengths)
+psf = measure_psf(field, radius=10, start=optics)
+
+red = psf.response_of(0.78)  # `psf.response` is that of the mean star, `psf.wavelength`
+```
+
+It is the mean over the spectrum times the passband, counted in photons. The change with
+wavelength is one more table, the same over the whole detector. With `Optics` it starts from
+what diffraction says, and few stars are enough. With another start the stars alone tell it,
+which takes many of them, of different colours.
+
+In a simulated wide filter the size of the PSF for a source of a mean wavelength about 12% below the
+middle, at the middle and 12% above it is wrong by
+
+| Exposure | Stars | Without wavelengths | With them |
+|---|---|---|---|
+| From space, start from the optics | 20 | 13%, 2%, −6% | 1.2%, 0.2%, −0.2% |
+| From the ground, round start | 80 | −4.5%, −1.3%, 1.6% | −0.3%, −0.2%, −0.2% |
+
+On 260 images of stars in the visible camera of Euclid that the fits did not use, with
+wavelengths from Gaia's colours and about 15 stars per fit, a PSF without colour was too
+wide for blue stars and too narrow for red ones. With wavelengths and the optics that trend
+went away. With wavelengths and a round start it stayed: 15 faint stars are too few to tell it.
+
+### Behind Adaptive Optics
+
+The PSF changes from one exposure to the next, and it grows longer with the distance from
+the guide star, about with the square of it. So measure it on each exposure, with `order=2`
+or with the default, which tries it. On single 48 s exposures of the globular cluster M92
+with NIRC2 at Keck, with 10 to 15 stars in a field of 10 arcseconds, the PSF leaves 4 to 6%
+of a star that it did not see. The start from `Optics` has no air in it and does not fit here.
+
+### A Planet Beside a Star
+
+There the star is the PSF, and it changes from frame to frame. The usual way learns these
+changes from the frames themselves and takes them off, and a part of the planet with them.
+[`fit_sequence`](../reference/experimental-sequence.md) fits both at once:
+
+```python
+# fragment: `frames` (K, H, W) hold the star at one place; the field turns around it
+from torchsky.experimental.sequence import fit_sequence
+
+# planet[k] is the PSF at the place of the planet on frame k, for a unit of light
+fit = fit_sequence(frames, planet[None], rank=20, weight=weight)
+fit.flux, fit.error
+```
+
+`rank` is the number of images whose mixtures make the star. Take the one for which the
+fluxes at places without a planet scatter least. That scatter is also the error to believe:
+close to the star it is several times `fit.error`, because speckles are no independent noise.
+Keep the known planets in the fit while you do so.
+
+On 173 frames of HR 8799 with NIRC2 at Keck in L′, planted planets kept their light to 4% in
+the mean at 0.38 to 1.7 arcseconds, with no correction. Principal components of the same
+frames kept 4 to 61% of it, which then has to be calibrated with planted planets. After that
+both ways find the planets b, c and d with nearly the same signal-to-noise ratio, 19 to 39
+and 20 to 32. Neither finds e, at 0.38 arcseconds, in this sequence.
+
 ### Start From an Observatory's Table
 
 ```python
@@ -183,11 +287,16 @@ CPU, or more in a crowded field. The numbers are in
 - **Positions follow a convention.** Under a round Gaussian window of the width of the
   blur, its centroid is at zero everywhere. Other software may place an asymmetric star
   elsewhere, by the same amount for every star at that place.
-- **Colour is not modelled.** The blur is that of the measured stars' mean colour.
+- **Wings and background look alike.** From a round start, fluxes come out a few percent low
+  where the wings are faint. Compare them with apertures, or start from the
+  [optics](#few-stars-from-space).
+- **Without `wavelength` there is no colour.** The blur is then that of the measured stars'
+  mean colour.
 - **The corners need stars.** Polynomials are weakly held beyond the outermost stars.
 
 ## See Also
 
 - [Records](records.md): what the measured blur is for.
 - [PSF conventions](psf-conventions.md): how tables are oriented and normalised.
-- Reference: [`torchsky.experimental.psf`](../reference/experimental-psf.md).
+- Reference: [`torchsky.experimental.psf`](../reference/experimental-psf.md) and
+  [`torchsky.experimental.optics`](../reference/experimental-optics.md).

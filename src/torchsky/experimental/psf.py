@@ -16,6 +16,12 @@ detector and the others change its shape with position, along the Legendre polyn
 different parts of a pixel, on one exposure or on many dithered ones, show detail that no
 single star has.
 
+**Colour.** Mirrors and air blur red light and blue light differently. Where the mean
+wavelength ``l_i`` of the light of the stars is known, one more table joins the sum, with
+the factor ``b(l_i) = l_i / l_0 - 1`` about that of the mean star. To first order in the
+slope of a spectrum over the passband this is exact, so the blur of a galaxy follows from
+its colour: :meth:`MeasuredPSF.response_of`.
+
 **Prior.** Each table is a smooth Gaussian random field about a round start (a Moffat
 profile fitted to the stars, or a table of the caller), with a standard deviation in
 proportion to that start. Places that no star shows keep the start.
@@ -54,6 +60,7 @@ from .record import (
     _spline_response,
     _splines,
 )
+from .optics import Optics, _fit_optics
 from .render import PSFModes
 
 __all__ = ["MeasuredPSF", "StarField", "Stars", "measure_psf"]
@@ -66,6 +73,9 @@ _SMOOTH = 0.25
 # Standard deviations of the tables, in units of the start, that are tried.
 _MEAN_SCALES = (0.1, 0.3, 1.0, 3.0)
 _CHANGE_SCALES = (0.03, 0.1, 0.3)
+# That of the table of colour. Diffraction changes the blur by about its own size when the
+# wavelength doubles, which is in the start of `Optics`, and air by a fifth of that.
+_COLOUR_SCALE = 0.3
 # A pixel farther than this from the model, in standard deviations, is not used. The model
 # may at that point have this scatter, or a blur that is too wide would
 # throw out the very pixels that show it.
@@ -97,6 +107,9 @@ class StarField:
             has it already.
         star: ``(S,)`` Boolean, ``False`` for sources that may not shape the blur, for
             example galaxies.
+        wavelength: ``(S,)`` mean wavelength of the light that the detector counts of each
+            source, micron: that of its spectrum times the passband. From the colours of the
+            stars, to about a tenth of their spread. ``NaN`` where it is not known.
     """
 
     data: Tensor
@@ -106,6 +119,7 @@ class StarField:
     mask: Tensor | None = None
     photon: float | Tensor = 0.0
     star: Tensor | None = None
+    wavelength: Tensor | None = None
 
     @classmethod
     def of(
@@ -114,6 +128,7 @@ class StarField:
         ra_deg: Tensor,
         dec_deg: Tensor,
         star: Tensor | None = None,
+        wavelength: Tensor | None = None,
     ) -> StarField:
         """The exposure of a record, and the places of the sources on the sky.
 
@@ -132,6 +147,7 @@ class StarField:
             exposure.keep,
             exposure.photon,
             None if star is None else star[seen],
+            None if wavelength is None else wavelength[seen],
         )
 
     def __post_init__(self) -> None:
@@ -146,6 +162,11 @@ class StarField:
             raise ValueError("x and y must be finite")
         if self.star is not None and self.star.shape != self.x.shape:
             raise ValueError("star must have the shape of x")
+        if self.wavelength is not None:
+            if self.wavelength.shape != self.x.shape:
+                raise ValueError("wavelength must have the shape of x")
+            if bool((self.wavelength <= 0).any()):
+                raise ValueError("wavelength must be positive")
         for name, value in (("mask", self.mask), ("star", self.star)):
             if value is not None and value.dtype != torch.bool:
                 raise TypeError(f"{name} must be Boolean")
@@ -216,7 +237,8 @@ class MeasuredPSF:
         response: the blur for :class:`~torchsky.experimental.record.Exposure`. It holds
             for every exposure that has the same optics and seeing as the measured ones, and
             says how far ``error`` may put a flux off.
-        order: of the polynomials with which the shape changes over the detector.
+        order: of the polynomials with which the shape changes over the detector, beyond
+            what the start says.
         fwhm: full width at half maximum, in pixels, of the round profile it starts from.
         scatter: how much more than their noise the used stars differ from the model: root
             mean square of a pixel, as a fraction of the light in the brightest one. Where a
@@ -225,6 +247,10 @@ class MeasuredPSF:
             a place without a star. Zero means that the noise of the stars hides it. If it
             is no larger than ``scatter``, more stars of the same kind would not help.
         stars: every star that was considered.
+        wavelength: of the mean star, micron, for which ``response`` holds. ``None`` if the
+            wavelengths of the stars were not given.
+        colour: ``(K, K)`` change of the blur as the wavelength grows, per share of
+            ``wavelength``, on the cells of :meth:`at`.
     """
 
     response: Response
@@ -233,6 +259,8 @@ class MeasuredPSF:
     scatter: float
     error: float
     stars: Stars
+    wavelength: float | None = None
+    colour: Tensor | None = None
 
     @property
     def oversample(self) -> int:
@@ -241,11 +269,23 @@ class MeasuredPSF:
         assert isinstance(psf, PSFModes)
         return psf.oversample
 
-    def at(self, x: float, y: float) -> Tensor:
+    def response_of(self, wavelength: float) -> Response:
+        """The blur of sources whose light has this mean wavelength, micron."""
+        if self.wavelength is None or self.colour is None:
+            raise ValueError("the wavelengths of the stars were not given")
+        psf = self.response.psf
+        assert isinstance(psf, PSFModes)
+        modes = psf.modes.clone()
+        modes[0] += (wavelength / self.wavelength - 1) * self.colour
+        return replace(self.response, psf=replace(psf, modes=modes))
+
+    def at(self, x: float, y: float, wavelength: float | None = None) -> Tensor:
         """The blur ``(K, K)`` at a detector pixel, on :attr:`oversample` cells per pixel.
 
         Every ``oversample``-th cell is what the pixels around a star record of a unit of
-        its light."""
+        its light. Without ``wavelength`` it is that of the mean star."""
+        if wavelength is not None:
+            return replace(self, response=self.response_of(wavelength)).at(x, y)
         psf = self.response.psf
         assert isinstance(psf, PSFModes)
         where = (
@@ -372,6 +412,9 @@ class _Stamps:
     flux: Tensor  # (P,)
     level: Tensor  # (N,)
     free_level: bool = True
+    tint: Tensor | None = (
+        None  # (N,) the wavelength over that of the mean star, less one
+    )
 
     @property
     def side(self) -> int:
@@ -388,6 +431,7 @@ class _Stamps:
         return _Stamps(
             stamp=number[self.stamp[pair]],
             free_level=self.free_level,
+            tint=None if self.tint is None else self.tint[some],
             **{k: getattr(self, k)[some] for k in by_stamp},
             **{k: getattr(self, k)[pair] for k in by_pair},
         )
@@ -493,6 +537,23 @@ def _cut(
     )
 
 
+def _tint(s: _Stamps, fields: Sequence[StarField]) -> float | None:
+    """Give the stamps their colour. Returns the wavelength of the mean star."""
+    known = [f.wavelength for f in fields if f.wavelength is not None]
+    if not known:
+        return None
+    if len(known) < len(fields):
+        raise ValueError("give the wavelengths for all exposures or for none")
+    first = torch.tensor([0] + [len(w) for w in known[:-1]]).cumsum(0)
+    every = torch.cat([_to(w.detach(), s.data.device, torch.float64) for w in known])
+    wavelength = every[first.to(s.field.device)[s.field] + s.source]
+    mean = float(wavelength.nanmean())
+    if not math.isfinite(mean):
+        raise ValueError("no star has a wavelength")
+    s.tint = (wavelength / mean - 1).nan_to_num(0.0)
+    return mean
+
+
 class _Reads:
     """Tables to stamps, for the sources ``pairs`` at their places, and the transpose."""
 
@@ -502,7 +563,10 @@ class _Reads:
         place = s.place[pairs]
         self.stamp, self.count = s.stamp[pairs], len(s.data)
         self.x, self.y = (grid.reads(v, s.side) for v in place.unbind(1))
-        self.c = basis(*s.basis_at.unbind(1))  # (N, M)
+        c = basis(*s.basis_at.unbind(1))  # (N, M)
+        if s.tint is not None:  # the table of colour is the second
+            c = torch.cat([c[:, :1], s.tint[:, None], c[:, 1:]], 1)
+        self.c = c
 
     def _tables(self, knots: Tensor) -> Tensor:
         """The table ``(N, G, G)`` of every stamp."""
@@ -696,8 +760,8 @@ class _Prior:
     """Smooth random tables about ``start``, as white numbers of unit variance."""
 
     def __init__(self, start: Tensor, grid: _Grid, fwhm: float) -> None:
-        self.start = start  # (G, G) coefficients
-        self.envelope = grid.values(start).abs()
+        self.start = start  # (S, G, G) coefficients, of the first S tables
+        self.envelope = grid.values(start[0]).abs()
         length = _SMOOTH * fwhm * grid.fine
         f = torch.fft.fftfreq(grid.size, dtype=torch.float64, device=grid.device)
         g = torch.exp(-2 * (math.pi * length * f) ** 2)
@@ -736,8 +800,8 @@ def _solve_tables(
     beside = _Reads(s, grid, basis, slice(count, None))
     reads, flux = _Reads(s, grid, basis, slice(count)), s.flux[:count]
     weight = torch.where(use, 1 / _noise(s, light, scatter), 0.0)
-    base = torch.zeros(len(scales), *prior.start.shape).to(prior.start)
-    base[0] = prior.start
+    base = torch.zeros(len(scales), *prior.start.shape[1:]).to(prior.start)
+    base[: len(prior.start)] = prior.start
     left = s.data - s.level[:, None, None] - beside.image(tables, s.flux[count:])
     left = left - reads.image(base, flux)
 
@@ -853,28 +917,96 @@ def _start(
     fwhm = best[1]
     beta = min((score(fwhm, b, False), b) for b in powers)[1]
     grid = cells(fwhm)
-    return grid.knots(_moffat(grid, fwhm, beta)), fwhm, grid
+    return grid.knots(_moffat(grid, fwhm, beta))[None], fwhm, grid
+
+
+def _diffracted(
+    s: _Stamps,
+    optics: Optics,
+    knots: Tensor,
+    grid: _Grid,
+    fwhm: float,
+    order: int,
+    shape: tuple[int, int],
+    position_error: float,
+    mean: float | None,
+) -> PSFModes:
+    """The blur of the optics that fit the stars, as a table for every polynomial.
+
+    With the wavelength ``mean`` of the mean star, the table of colour follows the first.
+    The round profile ``knots`` with a free correction takes off the sources beside them."""
+    tint, s = s.tint, replace(s.take(s.level == s.level), tint=None)
+    flat, one = _Legendre(0, shape), torch.ones(1)
+    basis, prior = _Legendre(order, shape), _Prior(knots, grid, fwhm)
+    one = one.to(prior.start)
+    light, use = _fit_stars(s, knots, grid, flat, _TRUST, position_error)
+    white = torch.zeros_like(knots)
+    knots, _ = _solve_tables(
+        s, light, use, prior, one, grid, flat, _TRUST, knots, white, *_CHOOSING[1:]
+    )
+    knots = _settle(knots, grid, fwhm)
+    light, use = _fit_stars(s, knots, grid, flat, _TRUST, position_error)
+    count = len(s.data)
+    beside = _Reads(s, grid, flat, slice(count, None)).image(knots, s.flux[count:])
+    law, numbers = _fit_optics(
+        optics,
+        s.data - beside,
+        s.variance,
+        s.valid,
+        s.per_light,
+        basis(*s.basis_at.unbind(1)),
+        s.place[:count] - grid.radius,
+        None if tint is None or mean is None else mean * (1 + tint),
+        position_error,
+        s.free_level,
+    )
+    # the blur is no polynomial of the place, even where the numbers are: take the closest
+    at = torch.linspace(0, 1, order + 3, dtype=torch.float64, device=grid.device)
+    where = torch.cartesian_prod(at * (shape[1] - 1), at * (shape[0] - 1))
+    terms = basis(*where.unbind(1))
+    cells = torch.arange(-grid.half, grid.half + 1, device=grid.device) / grid.fine
+    middle = torch.zeros(len(terms), 2, dtype=torch.float64, device=grid.device)
+    shares = law.shares(middle[:, 0] + (law.middle if mean is None else mean))
+    images = law.images(terms @ numbers, middle, shares, cells.double())
+    tables = (torch.linalg.pinv(terms) @ images.flatten(1)).unflatten(
+        1, images.shape[1:]
+    )
+    if mean is not None:
+        per_share = mean * (law.shares(middle[:1, 0] + 1) - law.shares(middle[:1, 0]))
+        colour = law.images(numbers[:1], middle[:1], per_share, cells.double())
+        tables = torch.cat([tables[:1], colour, tables[1:]])
+    return PSFModes(tables, grid.fine, pixel_integrated=True)
+
+
+def _order(count: int) -> int:
+    """The order of the polynomials of which there are ``count``."""
+    order = (math.isqrt(8 * count + 1) - 3) // 2
+    if (order + 1) * (order + 2) != 2 * count:
+        raise ValueError("start must have a mode for every polynomial up to an order")
+    return order
 
 
 def _given(
-    start: PSFModes, radius: int, device: torch.device
+    start: PSFModes, radius: int, device: torch.device, fwhm: float | None = None
 ) -> tuple[Tensor, float, _Grid]:
     """The caller's table on the cells of the fit, and its width."""
     if not start.pixel_integrated:
         raise ValueError("start must be an effective PSF, with the pixel included")
-    table = _to(start.modes[0].detach(), device, torch.float64)
-    table = table / table.sum()
-    # the width of the round Gaussian with the same noise-equivalent area
-    area = float(1 / (table**2).sum()) / start.oversample**2
-    fwhm = math.sqrt(area / (4 * math.pi) * 8 * math.log(2))
+    tables = _to(start.modes.detach(), device, torch.float64)
+    tables = tables / tables[0].sum()
+    table = tables[0]
+    if fwhm is None:  # that of the round Gaussian with the same noise-equivalent area
+        area = float(1 / (table**2).sum()) / start.oversample**2
+        fwhm = math.sqrt(area / (4 * math.pi) * 8 * math.log(2))
     fine = max(_FINEST, math.ceil(_ACROSS / fwhm))
     grid = _Grid(radius, fine, device)
     old = _Grid(math.ceil(len(table) / 2 / start.oversample), start.oversample, device)
     room = (old.size - len(table)) // 2
-    knots = old.knots(torch.nn.functional.pad(table, [room] * 4))
+    knots = old.knots(torch.nn.functional.pad(tables, [room] * 4))
     read = old.reads(-grid.axis(), 1).matrix()[:, 0]
-    new = (read @ knots @ read.T).clamp(min=0)
-    new = new * (fine**2 / new.sum())
+    new = read @ knots @ read.T
+    new[0] = new[0].clamp(min=0)
+    new = new * (fine**2 / new[0].sum())
     return grid.knots(new), fwhm, grid
 
 
@@ -901,7 +1033,7 @@ def measure_psf(
     *,
     order: int | None = None,
     max_order: int = 2,
-    start: PSFModes | None = None,
+    start: PSFModes | Optics | None = None,
     min_snr: float = 30.0,
     max_stars: int = 400,
     position_error: float = 0.5,
@@ -921,8 +1053,12 @@ def measure_psf(
         order: of the polynomials with which the shape changes over the detector. ``None``
             takes the one, up to ``max_order``, that predicts left-out stars best.
         max_order: the highest order that is tried.
-        start: an effective PSF to start from, such as an observatory's table. ``None``
-            fits a round Moffat profile to the stars.
+        start: what the tables keep to where the stars say nothing. ``None`` fits a round
+            Moffat profile to the stars. For a telescope in space,
+            :class:`~torchsky.experimental.optics.Optics` fits the blur that its mirror
+            makes, which helps most with few stars and for the light in faint wings. Or an
+            effective PSF, such as an observatory's table. Its modes after the first are
+            how it changes along the polynomials of the place, up to a whole order.
         min_snr: signal-to-noise ratio of the faintest star that may shape the blur.
         max_stars: the brightest stars that are used.
         position_error: standard deviation of the listed positions, pixels.
@@ -956,11 +1092,23 @@ def measure_psf(
     s.free_level = background
     if len(s.data) < folds:
         raise ValueError(f"only {len(s.data)} stars are bright enough")
-    if start is None:
-        knots, fwhm, grid = _start(s, radius, position_error)
-    else:
+    if isinstance(start, PSFModes):
         knots, fwhm, grid = _given(start, radius, s.data.device)
+    else:
+        knots, fwhm, grid = _start(s, radius, position_error)
+    # from here on the stamps know their colour, and the second table is that of colour
+    middle = _tint(s, fields)
+    if middle is not None and not isinstance(start, Optics):
+        knots = torch.cat([knots[:1], torch.zeros_like(knots[:1]), knots[1:]])
+    if isinstance(start, Optics):
+        most = max_order if order is None else order
+        table = _diffracted(
+            s, start, knots, grid, fwhm, most, shape, position_error, middle
+        )
+        knots, fwhm, grid = _given(table, radius, s.data.device, fwhm)
     prior = _Prior(knots, grid, fwhm)
+    extra = [] if middle is None else [_COLOUR_SCALE]
+    given = _order(len(knots) - len(extra))  # of the polynomials that the start follows
 
     def fit(
         state: _State,
@@ -972,19 +1120,20 @@ def measure_psf(
     ) -> tuple[Tensor, Tensor]:
         """Tables and the stars in use, all from the stamps of ``state``, which remembers
         where it ended."""
-        on, basis = state.stamps, _Legendre(degree, shape)
+        on, basis = state.stamps, _Legendre(max(degree, given), shape)
         width = torch.tensor(
-            [scales[0]] + [scales[1]] * (len(basis.terms) - 1),
+            [scales[0], *extra]
+            + [scales[1] if i + j <= degree else 0.0 for i, j in basis.terms[1:]],
             dtype=torch.float64,
             device=grid.device,
         )
         white = torch.zeros(len(width), grid.size, grid.size).to(prior.start)
         if state.white is not None and state.scales is not None:
             m = min(len(white), len(state.white))
-            ratio = state.scales[:m] / width[:m]
+            ratio = torch.where(width[:m] > 0, state.scales[:m] / width[:m], 0.0)
             white[:m] = state.white[:m] * ratio[:, None, None]
         tables = prior(white, width)
-        tables[0] += prior.start
+        tables[: len(prior.start)] += prior.start
         light, use = _fit_stars(
             on, tables, grid, basis, state.scatter, position_error, state.steps
         )
@@ -1039,7 +1188,8 @@ def measure_psf(
         scales: Sequence[float], degree: int
     ) -> tuple[Tensor, tuple[_Stamps, Tensor, Tensor]]:
         """How badly the blur of the others predicts every star, and what it predicts."""
-        basis, trial = _Legendre(degree, shape), s.take(torch.ones_like(fold) > 0)
+        basis = _Legendre(max(degree, given), shape)
+        trial = s.take(torch.ones_like(fold) > 0)
         light, use = torch.zeros_like(s.data), s.valid.clone()
         for k, state in enumerate(states):
             tables, _ = fit(state, scales, degree, *_CHOOSING)
@@ -1088,7 +1238,7 @@ def measure_psf(
     tables, used = fit(state, scales, degree, *_FINAL)
     scatter = state.scatter
     error = _scatter(unseen.take(used), light[used], use[used])
-    basis = _Legendre(degree, shape)
+    basis = _Legendre(max(degree, given), shape)
     light, use = _fit_stars(s, tables, grid, basis, scatter, position_error)
     like = fields[0].data
     edge = (grid.size - (2 * grid.half + 1)) // 2
@@ -1113,9 +1263,13 @@ def measure_psf(
     # A wrong shape makes the flux of a star wrong by up to the root of the sum of its squares,
     # over that of the blur. A wrong width comes to that.
     table = cells[0]
+    colour = None
+    if middle is not None:
+        colour = modes.modes[1]
+        modes = replace(modes, modes=torch.cat([modes.modes[:1], modes.modes[2:]]))
     share = error * math.sqrt(float(table.amax() * table.sum() / table.square().sum()))
     return MeasuredPSF(
-        Response(modes, basis if degree else None, error=share),
+        Response(modes, basis if len(modes.modes) > 1 else None, error=share),
         degree,
         fwhm,
         scatter,
@@ -1123,4 +1277,6 @@ def measure_psf(
         Stars(
             *(_to(v, like.device) if like.device.type != "mps" else v for v in values)
         ),
+        middle,
+        colour,
     )
