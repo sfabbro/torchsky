@@ -413,6 +413,13 @@ related = ["models/find-defects.md", "models/records.md"]
 intro = "What is wrong with the pixels of a single exposure: cosmic rays, trails of satellites and aircraft, bad columns, dead pixels, full wells and crosstalk, as quality bits, log odds, and the light that trails and crosstalk add with its variance. The image is never changed."
 
 [[module]]
+name = "torchsky.experimental.galaxies"
+slug = "experimental-galaxies"
+tier = "experimental"
+related = ["models/records.md"]
+intro = "Galaxies fitted to a record of exposures: the place and the Sersic profile of each source and all its light in every band, solved together with its neighbours and the level of the sky, each with its error."
+
+[[module]]
 name = "torchsky.experimental.learned"
 slug = "experimental-learned"
 tier = "experimental"
@@ -467,6 +474,13 @@ slug = "experimental-sequence"
 tier = "experimental"
 related = ["models/measure-psf.md"]
 intro = "Planets beside a star whose blur changes from frame to frame: both fitted at once, so the star's changes take none of the planets' light."
+
+[[module]]
+name = "torchsky.experimental.shapes"
+slug = "experimental-shapes"
+tier = "experimental"
+related = ["models/records.md"]
+intro = "How the light of a source is spread on the sky, as a sum of Gaussians: a point, a Sersic profile of any index from 1/2 to 8, or several of them. A blur, a turn and a stretch act on such a sum exactly."
 
 [[module]]
 name = "torchsky.experimental.telescopes"

@@ -61,6 +61,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bright sources too. `open_exposures` states what real exposures show and how much the
   public tables change over the detector, and `measure_psf` what its stars show. Guide:
   [State the Error of a Blur](../models/records.md#state-the-error-of-a-blur).
+- `Record.measure(shape=...)` (experimental) measures all light of galaxies whose shapes are
+  known, with their neighbours. `Shapes.sersic` in `torchsky.experimental.shapes` makes
+  Sersic profiles as sums of Gaussians, which every blur acts on exactly. `fit_galaxies` in
+  `torchsky.experimental.galaxies` finds the places and shapes too, and one flux for every
+  band. Guide: [Fit Galaxies](../models/records.md#fit-galaxies).
 - `Record.motion` (experimental): how far a source lies from where a sky has it on one date,
   and how much brighter it is, with the errors of both. Guide:
   [Measure How Stars Move](../models/records.md#measure-how-stars-move).

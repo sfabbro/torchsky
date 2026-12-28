@@ -18,6 +18,7 @@ import torch.nn.functional as F
 
 from torchsky.experimental import _sums
 from torchsky.experimental import record as rec
+from torchsky.experimental.galaxies import fit_galaxies
 from torchsky.experimental.matched import MatchedExposure
 from torchsky.experimental.record import (
     Around,
@@ -32,6 +33,7 @@ from torchsky.experimental.record import (
     whiten,
 )
 from torchsky.experimental.render import PSFModes
+from torchsky.experimental.shapes import Shapes
 from torchsky.map import (
     Observation,
     OutlierConfig,
@@ -45,6 +47,7 @@ from torchsky.map import (
     plan,
     resample,
 )
+from torchsky.scene._profiles import sersic_b
 from torchsky.spectral_measure import GaussianBeam
 from torchsky.wcs import WCS
 
@@ -778,6 +781,67 @@ def test_a_galaxy_takes_no_light_from_stars_that_have_levels_of_their_own():
     assert float((light - 60).abs().max()) < 4 * 60 / float(found["snr"].min())
     with pytest.raises(ValueError, match="own"):
         record.measure(BAND, *at, background="each")
+
+
+def field_of_galaxies(kernel):
+    """Leaning Sersic profiles and stars, painted on fine points in each cell: their sky,
+    cells, fluxes, half-light radii, indexes, ratios of the axes and angles."""
+    y, x = (
+        v.reshape(-1).double() + 0.3
+        for v in torch.meshgrid(*[torch.arange(70.0, 270, 60)] * 2, indexing="ij")
+    )
+    n = torch.arange(len(x))
+    radius, ratio = 0.12 + 0.05 * (n % 5).double(), 1 - 0.1 * (n % 7).double()
+    index = torch.tensor([0.5, 1.0, 1.7, 2.5], dtype=torch.float64)[n % 4]
+    angle, flux = 25.0 * n.double(), 1000.0 + 50 * n
+    radius[::5] = 0  # these are stars
+    fine = (torch.arange(320 * 9) + 0.5) / 9 - 0.5
+    image = torch.zeros(320, 320, dtype=torch.float64)
+    for i in torch.nonzero(radius)[:, 0]:
+        east, north = (fine - x[i])[None] * PITCH, (fine - y[i])[:, None] * PITCH
+        sin, cos = (f(torch.deg2rad(angle[i])) for f in (torch.sin, torch.cos))
+        across = (east * cos - north * sin) / ratio[i]
+        r = torch.hypot(east * sin + north * cos, across) / radius[i]
+        light = torch.exp(-sersic_b(index[i : i + 1]) * r ** (1 / index[i]))
+        image += flux[i] * F.avg_pool2d((light / light.sum())[None], 9)[0] * 81
+    star = radius == 0
+    truth = blurred(kernel, x[star], y[star], flux[star].float())
+    light = [rec._Blur(k[None, None].double(), (N, N))(image[None]) for k in kernel]
+    level = 0.02 * kernel.sum((1, 2))[:, None, None]
+    truth = replace(truth, mean=truth.mean + torch.cat(light, 1).float() + level)
+    return truth, x, y, flux, radius, index, ratio, angle
+
+
+@pytest.mark.parametrize("kernel", [ROUND, VARYING], ids=["one mode", "three modes"])
+def test_a_galaxy_has_all_its_light_with_its_shape(kernel):
+    truth, x, y, flux, radius, *shape = field_of_galaxies(kernel)
+    record, at = gather(observe(truth, kernel), GRID), GRID.wcs.pixel_to_world(x, y)
+    shape = Shapes.sersic(radius, *shape)
+    for way in ({}, {"about": truth}):
+        found = record.measure(BAND, *at, shape=shape, **way)
+        assert float((found.flux / PITCH**2 / flux - 1).abs().max()) < 0.01
+    points = record.measure(BAND, *at).flux / PITCH**2 / flux
+    assert float(points[radius > 0].max()) < 0.8
+    with pytest.raises(ValueError, match="1 shapes for"):
+        record.measure(BAND, *at, shape=Shapes.sersic(radius[:1]))
+
+
+def test_galaxies_are_found_from_places_nearby():
+    truth, x, y, flux, radius, index, ratio, angle = field_of_galaxies(ROUND)
+    record, n = gather(observe(truth, ROUND), GRID), torch.arange(len(x))
+    near = GRID.wcs.pixel_to_world(x + 1.5 * torch.sin(n), y + 1.5 * torch.cos(n))
+    found = fit_galaxies(record, BAND, *near)
+    assert bool(found.settled.all())
+    at = torch.stack(GRID.wcs.world_to_pixel(found.ra_deg, found.dec_deg))
+    assert float((at - torch.stack([x, y])).abs().max()) < 0.02
+    assert float((found.flux[:, 0] / PITCH**2 / flux - 1).abs().max()) < 0.005
+    star, lean = radius == 0, ratio < 0.95
+    assert float(found.radius_arcsec[star].max()) < 0.03
+    assert float((found.radius_arcsec / radius - 1)[~star].abs().max()) < 0.01
+    assert float((found.index / index - 1)[~star].abs().max()) < 0.05
+    assert float((found.ratio / ratio - 1)[~star].abs().max()) < 0.02
+    away = (found.angle_deg - angle + 90) % 180 - 90
+    assert float(away[lean & ~star].abs().max()) < 2
 
 
 @pytest.mark.parametrize("kernel", [ROUND, VARYING], ids=["one mode", "three modes"])
