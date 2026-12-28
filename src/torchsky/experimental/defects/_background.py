@@ -52,6 +52,8 @@ class Background:
         measured: whether each amplifier shows a sky. If not, its level is given as zero and
             its noise as one.
         cell: side of a cell in pixels.
+        grain: the same for the grid of the noise. It is finer if a flat is known, so that the
+            noise follows the edge of the light.
         uneven: ``None``, or the pixels whose sky the grids do not tell, because the light
             falls off there, towards a border or into a shadow: their places in the flattened
             image, with the level and the noise at each.
@@ -64,17 +66,18 @@ class Background:
     measured: tuple[bool, ...]
     cell: int = CELL
     uneven: tuple[Tensor, Tensor, Tensor] | None = None
+    grain: int = CELL
 
     def level(self) -> Tensor:
         """The level at every pixel, ``(H, W)``."""
-        level = self._map(self.levels)
+        level = self._map(self.levels, self.cell)
         if self.uneven is not None:
             level.view(-1)[self.uneven[0]] = self.uneven[1]
         return level
 
     def noise(self) -> Tensor:
         """The standard deviation of the noise at every pixel, ``(H, W)``."""
-        noise = self._map(self.noises)
+        noise = self._map(self.noises, self.grain)
         if self.uneven is not None:
             noise.view(-1)[self.uneven[0]] = self.uneven[2]
         return noise
@@ -85,11 +88,11 @@ class Background:
         medians = torch.stack([grid.median() for grid in grids]).tolist()
         return sum(medians) / len(medians)
 
-    def _map(self, grids: tuple[Tensor, ...]) -> Tensor:
+    def _map(self, grids: tuple[Tensor, ...], cell: int) -> Tensor:
         """The grids at every pixel, on straight lines between the middles of the cells."""
         parts = []
         for (first, last), grid in zip(self.amplifiers, grids, strict=True):
-            size = (grid.shape[0] * self.cell, grid.shape[1] * self.cell)
+            size = (grid.shape[0] * cell, grid.shape[1] * cell)
             full = F.interpolate(
                 grid[None, None], size=size, mode="bilinear", align_corners=False
             )
@@ -114,6 +117,7 @@ def usable_pixels(
     amplifiers: Amplifiers,
     gain: float,
     full: float,
+    response: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """The values of an image that can be used, and those of them that are full wells.
 
@@ -123,6 +127,8 @@ def usable_pixels(
         amplifiers: columns of each amplifier.
         gain: electrons per unit of the data.
         full: value from which a well counts as full, if none is seen to be full below it.
+        response: ``(H, W)`` how much of the light each pixel records, by which the values were
+            divided. A well is full by what it records.
 
     Returns:
         Two ``(H, W)`` Boolean maps.
@@ -131,6 +137,8 @@ def usable_pixels(
     if mask is not None:
         good = good & mask
     varied = good & ~blank_pixels(data)
+    if response is not None:
+        data = data * response
     known = data.masked_fill(~varied, -math.inf)
     limits = torch.full((data.shape[1],), full, dtype=torch.float64)
     for first, last in amplifiers:

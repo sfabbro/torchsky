@@ -28,7 +28,7 @@ from ._background import (
 # times the noise. So many that hang together make a part, if a square with so many on a side
 # fits in, half of it past the border of the detector if need be, for a wide trail is no part.
 # And at its edge the light must change by more than so many times the noise.
-_TILE, _ALIKE, _MANY, _SIDE, _STEP = 16, 4.0, 48, 6, 10.0
+TILE, _ALIKE, _MANY, _SIDE, _STEP = 16, 4.0, 48, 6, 10.0
 # The brightest part with at least this share of an amplifier is the lit one. A part tells the
 # sky of a cell of which it fills at least this share.
 _LIT, _FEW = 0.1, 0.05
@@ -67,7 +67,7 @@ class _Sky:
         grids = torch.stack((self.noise, self.steep, self.level * (1 - self.steep)))
         noise, falls, level = _between(grids, y, x, CELL)
         level = level / (1 - falls).clamp_min(0.5)
-        tiles = _between(self.tiles[None], y, x, _TILE)[0]
+        tiles = _between(self.tiles[None], y, x, TILE)[0]
         return torch.lerp(level, tiles, (2 * falls).clamp_max(1)), noise
 
 
@@ -113,7 +113,7 @@ def _where_it_falls(background: Background, data: Tensor, good: Tensor) -> Backg
         some, use = data[:, first:last], good[:, first:last]
         # The grids are small, so what is done with them is done on the CPU.
         sky = _Sky(levels[number].cpu(), noises[number].cpu())
-        tiles = _medians(some, use)
+        tiles = medians_of_tiles(some, use)
         seen = _parts(some, use, tiles, sky)
         if seen is None:
             skies = [_followed(some, use, tiles, sky)]
@@ -130,7 +130,7 @@ def _where_it_falls(background: Background, data: Tensor, good: Tensor) -> Backg
                 grids = grids.view(2, *sky.level.shape)
                 sky_of = _Sky(filled(grids[0], 0.0), filled(grids[1], 1.0))
                 skies.append(
-                    _followed(some, own, _medians(some, own), sky_of, which > 0)
+                    _followed(some, own, medians_of_tiles(some, own), sky_of, which > 0)
                 )
             here = (part > 0) | near | _reach(skies[0], some.shape, data.device)
         skies = [_moved(sky, data.device) for sky in skies]
@@ -154,9 +154,9 @@ def _where_it_falls(background: Background, data: Tensor, good: Tensor) -> Backg
     )
 
 
-def _medians(data: Tensor, good: Tensor) -> Tensor:
+def medians_of_tiles(data: Tensor, good: Tensor) -> Tensor:
     """The median of some samples of every tile, NaN for one with less than half of them."""
-    ranked = cells_of(data, good, _TILE).sort(-1).values
+    ranked = cells_of(data, good, TILE).sort(-1).values
     count = torch.isfinite(ranked).sum(-1, keepdim=True)
     value = ranked.gather(-1, (count - 1).clamp_min(0) // 2)
     return torch.where(count * 2 >= ranked.shape[-1], value, torch.nan)[..., 0].cpu()
@@ -193,7 +193,7 @@ def _followed(
         shadow: whether this is a shadow. Some light falls into it over its edge, so there
             tiles above the sky count as well.
     """
-    ratio, unit = CELL // _TILE, float(sky.noise.median())
+    ratio, unit = CELL // TILE, float(sky.noise.median())
     size = [ratio * n for n in sky.level.shape]
     coarse = F.interpolate(sky.level[None, None], size=size, mode="bilinear")[0, 0]
     rows, columns = medians.shape
@@ -283,7 +283,7 @@ def _parts(
         The number of the part of every pixel, from 0 for the lit one, whether it is near the
         edge of another one, and how many parts there are. ``None`` if there is but one.
     """
-    size = [CELL // _TILE * n for n in sky.level.shape]
+    size = [CELL // TILE * n for n in sky.level.shape]
     level = F.interpolate(sky.level[None, None], size=size, mode="bilinear")[0, 0]
     level = level[: medians.shape[0], : medians.shape[1]]
     unit = float(sky.noise.median())
@@ -374,7 +374,7 @@ def _edges(
     some = label[None, None].to(torch.float32)
     touch = F.max_pool2d(some, 3, 1, 1) != -F.max_pool2d(-some, 3, 1, 1)
     maps = _to(torch.stack((label, touch[0, 0])), data.device, torch.uint8)
-    maps = maps.repeat_interleave(_TILE, 1).repeat_interleave(_TILE, 2)
+    maps = maps.repeat_interleave(TILE, 1).repeat_interleave(TILE, 2)
     part, edge = maps[:, :rows, :columns]
     part = part.clone()
     # There a pixel goes with the tile nearby that has the light of its surroundings. These
@@ -383,7 +383,7 @@ def _edges(
     middle = _square(data, good, y, x, 6, 3).nanmedian(0).values
     around = nine(F.pad(some, (1,) * 4, mode="replicate"))
     lights = nine(F.pad(light[None, None], (1,) * 4, mode="replicate"))
-    tile = y // _TILE, x // _TILE
+    tile = y // TILE, x // TILE
     away = (_to(lights, data.device)[tile] - middle[:, None]).abs()
     best = away.nan_to_num(math.inf).argmin(1, keepdim=True)
     chosen = _to(around, data.device, torch.uint8)[tile].gather(1, best)[:, 0]

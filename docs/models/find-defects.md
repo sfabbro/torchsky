@@ -175,6 +175,46 @@ exposure = Exposure(
 record = gather([exposure], target)
 ```
 
+### Give the Master Flat
+
+An image has to be divided by its flat field before it comes here. If you have the flat, give it
+as well. It is not applied again:
+
+```python
+# fragment: `raw` is without its bias, `flat` is the master flat it is divided by
+found = find_defects(raw / flat, detector, flat=flat)
+```
+
+The scale of the flat does not matter. It tells three things that the image shows less well:
+
+- **Bad pixels.** One that records less than half of the light that those around it do, or more
+  than twice as much, is bad. So is one where the flat has no value, or less than a twentieth
+  of what is typical.
+- **Noise.** Where the field is shaded, less light is recorded, and the division raises the noise.
+  `variance()` and `ivar()` count that in every pixel, and hits are judged by it.
+- **Full wells.** They fill with what was recorded, and not with the value after the division.
+
+You need not look for the file. The header of most calibrated exposures names it, and
+[`calibration_files`](../reference/experimental-defects.md#torchsky.experimental.defects.calibration_files)
+reads the name there, for CFHT, Hubble, JWST and Las Cumbres:
+
+<!-- docs: run -->
+```python
+from torchsky.experimental.defects import calibration_files
+
+header = {  # two cards of an exposure of MegaCam at CFHT
+    "IMRED_FF": "17Am02.flat.r3.40.01.fits[ccd18]",
+    "IMRED_MK": "test.mask.0.40.00.fits[ccd18]",
+}
+flat, mask = calibration_files(header)
+assert (flat.kind, flat.extension) == ("flat", "ccd18")
+assert flat.url.endswith("/cadc:CFHT/17Am02.flat.r3.40.01.fits.fz")  # needs no login
+```
+
+It opens nothing and fetches nothing. An image of Hubble was divided by the product of all the
+flats that its header names. The flats of CFHT are zero where its list of bad pixels has one, so
+with them you can leave the mask out.
+
 ### Keep the Pixels Under a Trail
 
 Under a faint trail a source is still measured, with a little more noise. The variance
@@ -394,7 +434,7 @@ show stands in for labels:
 | Camera | Hits | Sources that the other exposures show too |
 |---|---|---|
 | OmegaCAM, raw frames of a field exposed five times | 96% of the hits above 5 times the noise, and 94% of their pixels, are flagged; 98.7% of what is flagged is a hit, and most of the rest is one bright column | 4 of 559 000 pixels flagged |
-| Las Cumbres, telescopes of 0.4, 1 and 2 m, [labels of others](https://zenodo.org/records/5034763) | 96, 99.8 and 99% of their pixels are flagged; 97, 99 and 99% of what is flagged is a hit | 109 of 1.55 million pixels flagged |
+| Las Cumbres, telescopes of 0.4, 1 and 2 m, [labels of others](https://zenodo.org/records/5034763) | 96, 99.8 and 99% of their pixels are flagged; 97, 99 and 99% of what is flagged is a hit | 172 of 1.55 million pixels flagged |
 | Hubble ACS | 97 to 98% of the pixels of hits above 6 times the noise are flagged | 40 of 4 056 flagged |
 | ZTF, a crowded field with stars 1.7 pixels wide | 26 of 35 peaks that only one exposure shows are flagged | None of 107 000 flagged |
 
@@ -423,37 +463,50 @@ neighbours in the readout are asked for.
 
 ### Against Other Tools
 
-[torchsky-harness](https://github.com/astroai/torchsky-harness) compares this finder with
-thirteen public tools on 372 public frames with labels (`docs/defect-benchmarks.md`
-there). Every tool gets the same pixels and runs with its defaults on one CPU thread. In
-December 2026, for cosmic rays, the share of the flags that are right where 95% of the
-pixels of hits are found:
+[torchsky-harness](https://github.com/astroai/torchsky-harness) compares this finder with the
+public ones on 652 public frames with labels (`docs/defect-benchmarks.md` there). Every tool
+gets the same pixels and runs with its defaults on one CPU thread. In December 2026, for cosmic
+rays, the share of the flags that are right where 95% of the pixels of hits are found:
 
-| Tool | MegaCam | OmegaCAM | Las Cumbres 0.4 m | 1 m | 2 m |
-|---|---|---|---|---|---|
-| This finder | 99.7% | 83% | 97.4% | 99.9% | 99.6% |
-| [Cosmic-CoNN](https://github.com/cy-xu/cosmic-conn), made on Las Cumbres | 98.9% | 37% | 99.4% | 99.9% | 99.8% |
-| [deepCR](https://github.com/profjsb/deepCR), its model for Hubble ACS | 99.8% | 57% | 0.6% | 99.9% | 71% |
-| [MaxiMask](https://github.com/mpaillassa/MaxiMask) | 62% | 0.4% | 7% | 99.0% | 90% |
+| Tool | MegaCam | OmegaCAM | Las Cumbres 0.4 m | 1 m | 2 m | Hubble ACS | Hubble WFC3 |
+|---|---|---|---|---|---|---|---|
+| This finder | 99.8% | 80% | 97.3% | 99.8% | 99.7% | 95.2% | 98.9% |
+| [Cosmic-CoNN](https://github.com/cy-xu/cosmic-conn), made on Las Cumbres | 98.9% | 37% | 99.4% | 99.9% | 99.8% | 68% | 98.5% |
+| [deepCR](https://github.com/profjsb/deepCR), its model for Hubble ACS | 99.8% | 57% | 0.6% | 99.9% | 71% | 99.2% | 99.8% |
+| [MaxiMask](https://github.com/mpaillassa/MaxiMask) | 62% | 0.4% | 7% | 99.0% | 90% | 90.8% | 98.2% |
 
-[L.A.Cosmic](https://github.com/astropy/astroscrappy) has no such threshold. With its
-defaults it finds 81% of the pixels on MegaCam, and 69% of its flags are right.
+On Hubble, whose images the network never saw, the networks that deepCR made for its cameras are
+better. Hits of dark frames, laid on exposures of FORS2, VIMOS and WFI, are found to 96 to 99.7%
+here where 95% of the flags are right. Cosmic-CoNN finds 93 to 99.5% there, but has no such
+threshold on the thin detectors of FORS2, and deepCR finds 49 to 99%.
 
-For trails, of 180 labelled pieces on 215 detectors of MegaCam and OmegaCAM:
+[weightmask](https://github.com/astroai/weightmask) 0.4.1 and
+[L.A.Cosmic](https://github.com/astropy/astroscrappy) have no threshold to follow. On MegaCam
+weightmask finds 88% of the pixels and 99.9% of its flags are right. L.A.Cosmic finds 81%, and
+69% of its flags are right.
 
-| Tool | Pieces found | Lines without a label |
-|---|---|---|
-| This finder | 167 | 5 |
-| `findsat_mrt` of [acstools](https://github.com/spacetelescope/acstools) | 121 | 29 |
-| [weightmask](https://github.com/astroai/weightmask) | 115 | 10 |
-| [ASTA](https://github.com/FiorenSt/ASTA) | 101 | 98 |
-| [MaxiMask](https://github.com/mpaillassa/MaxiMask) | 68 | 0 |
+Trails: labelled pieces found, and after the plus sign the lines that match no label. The number
+of pieces is in the head of the column.
 
-On MeerLICHT, where others drew the labels by hand, this finder has 64 of 68 pieces. Seven
-spikes of very bright stars pass for trails there: those pictures have 8 bits and show no
-full well.
+| Tool | MegaCam and OmegaCAM (180) | MegaCam, from orbits (127) | MeerLICHT (68) | Hubble (75) |
+|---|---|---|---|---|
+| This finder | 169 + 8 | 123 + 4 | 64 + 8 | 75 + 10 |
+| [odle](https://github.com/elisabethrachith/odle) | 133 + 2 | 105 + 1 | 61 + 3 | 52 + 0 |
+| `findsat_mrt` of [acstools](https://github.com/spacetelescope/acstools) | 121 + 29 | 105 + 26 | 43 + 15 | 68 + 15 |
+| [ASTA](https://github.com/FiorenSt/ASTA), its network | 123 + 91 | 95 + 43 | 54 + 19 | 69 + 9 |
+| [weightmask](https://github.com/astroai/weightmask) 0.4.1 | 115 + 10 | 84 + 6 | 55 + 5 | 65 + 6 |
+| [MaxiMask](https://github.com/mpaillassa/MaxiMask) | 68 + 0 | 67 + 1 | 31 + 0 | 47 + 1 |
 
-For one detector of MegaCam, this finder takes three to four seconds on one core,
+[pyradon](https://github.com/guynir42/pyradon) finds as many of the 450 pieces as this finder,
+431, but at the threshold of its demonstration it draws 15 000 lines beside them.
+
+The labels of MeerLICHT and of a part of OmegaCAM were drawn by others. The pieces of the second
+column were found from the orbits of satellites, by no finder. On MeerLICHT, spikes of very bright
+stars pass for trails, because those pictures have 8 bits and show no full well. Four of the ten
+lines on Hubble are spikes as well. Four others are faint light that crosses the detectors
+straight, and that no other tool shows.
+
+For one detector of MegaCam, this finder takes five to seven seconds on one core,
 `findsat_mrt` two minutes, MaxiMask four, and L.A.Cosmic (astroscrappy), deepCR,
 Cosmic-CoNN and weightmask 15 to 25 seconds.
 
@@ -463,9 +516,9 @@ Cosmic-CoNN and weightmask 15 to 25 seconds.
   it. `found.background` is there to find defects, not to subtract a sky: light that is as
   smooth as its cells is in it.
 - **Mask what is known to be bad.** Give `mask` for the pixels that calibration has
-  condemned. Blocks of zeros are found without it, but many single columns of zeros spoil
-  the noise of their cell, and a dead amplifier that still has read noise passes for a dark
-  sky.
+  condemned, or [the master flat](#give-the-master-flat), which shows most of them. Blocks
+  of zeros are found without it, but many single columns of zeros spoil the noise of their
+  cell, and a dead amplifier that still has read noise passes for a dark sky.
 - **Flat-field the image first**, above all in the blue and in the infrared. In the blue a
   thinned detector has a pattern like bricks, whose joints cross it in straight lines, and
   infrared detectors may have fine parallel grooves. On a raw frame some of these lines pass
@@ -508,8 +561,8 @@ Cosmic-CoNN and weightmask 15 to 25 seconds.
   telescope makes a band. One wider than 66 pixels is kept as a `"band"`, because the sky
   itself has such ridges.
 - **Crowded fields hide faint trails.** 150 trails of 0.3 to 1.5 times the noise, 5 to 30
-  pixels wide, were added to the five most crowded of 20 detectors, and 134 were found. Of
-  those that were missed, all twelve above 0.4 of the noise lie on one detector, where
+  pixels wide, were added to the five most crowded of 20 detectors, and 133 were found. Of
+  those that were missed, all eleven above 0.4 of the noise lie on one detector, where
   sources cover 54% of the pixels. They cover 8% of an ordinary one.
 - **If the telescope moved** while the shutter was open, every star leaves a trail, and each
   of them is masked.

@@ -20,6 +20,7 @@ from torchsky.experimental.defects import (
     DefectNetwork,
     Detector,
     Line,
+    calibration_files,
     crosstalk_light,
     find_defects,
     find_defects_many,
@@ -2058,6 +2059,10 @@ def test_wrong_input_is_refused():
         find_defects(image, DETECTOR, mask=torch.ones(3, 3, dtype=torch.bool))
     with pytest.raises(TypeError, match="Boolean"):
         find_defects(image, DETECTOR, mask=torch.ones(ROWS, COLUMNS))
+    with pytest.raises(ValueError, match="flat must have the shape"):
+        find_defects(image, DETECTOR, flat=torch.ones(3, 3))
+    with pytest.raises(ValueError, match="same length"):
+        find_defects_many([image], [DETECTOR], flats=[None, None])
     with pytest.raises(ValueError, match="fwhm"):
         find_defects(image, DETECTOR, fwhm=0.0)
     with pytest.raises(ValueError, match="threshold"):
@@ -2077,6 +2082,115 @@ def test_cuda_gives_the_same_bits(scene):
         (line,) = there.trails
         for small in (line.brightness, line.error, line.places, line.path.wander):
             assert small.device.type == "cuda"
+
+
+# ------------------------------------------------------------------ flat fields
+@pytest.fixture(scope="module")
+def shaded():
+    """An exposure that is divided by its flat, with one corner in the shade, where a
+    quarter of the light is left. Some pixels record a third of what those beside them do."""
+    y, x = grid()
+    r = draw(90)
+    response = 0.25 + 0.75 * torch.sigmoid((COLUMNS - x + ROWS - y - 300) / 40)
+    response *= 1 + 0.02 * torch.randn(ROWS, COLUMNS, generator=r, dtype=torch.float64)
+    bad = torch.rand(ROWS, COLUMNS, generator=r) < 3e-4
+    bad[300:420, 500] = True
+    response[bad] *= 0.3
+    bad[100, 200:203] = True
+    response[100, 200:203] = 0
+    light, hits = stars(60, 92), rays(60, 91)
+    electrons = (
+        torch.poisson((light + SKY) * GAIN * response, generator=r) + hits * GAIN
+    )
+    electrons += READ * torch.randn(ROWS, COLUMNS, generator=r, dtype=torch.float64)
+    return {
+        "image": (electrons / GAIN / response).float(),
+        "flat": 30000
+        * response
+        * torch.where(x < 320, 1.0, 1.15),  # another gain there
+        "response": response,
+        "noise": (SKY / GAIN / response + (READ / GAIN / response) ** 2).sqrt(),
+        "bad": bad,
+        "light": light,
+        "hits": hits,
+    }
+
+
+def test_a_flat_tells_the_noise_and_the_bad_pixels(shaded):
+    found = find_defects(shaded["image"], DETECTOR, flat=shaded["flat"])
+    assert (found.bits[shaded["bad"]] & QualityBit.BAD_PIXEL > 0).all()
+    assert (found.ivar()[shaded["bad"]] == 0).all()
+    assert torch.isfinite(found.ivar(shaded["image"], soft=True)).all()
+    clear = ~shaded["bad"] & (shaded["light"] < 0.1 * NOISE) & (shaded["hits"] == 0)
+    assert (found.bits[clear] > 0).float().mean() < 2e-4
+    ratio = found.variance().sqrt() / shaded["noise"]
+    for low, high in ((0.2, 0.3), (0.3, 0.5), (0.5, 0.8), (0.8, 1.2)):
+        here = clear & (shaded["response"] > low) & (shaded["response"] < high)
+        assert abs(float(ratio[here].median()) - 1) < 0.05
+    clear_hits = (shaded["hits"] > 6 * shaded["noise"]) & ~shaded["bad"]
+    flagged = found.bits[clear_hits] & QualityBit.COSMIC_RAY > 0
+    assert flagged.float().mean() > 0.98
+
+
+def test_the_scale_of_a_flat_does_not_matter(shaded):
+    image, flat = shaded["image"], shaded["flat"]
+    one = find_defects(image, DETECTOR, flat=flat)
+    two, without = find_defects_many(
+        [image] * 2, [DETECTOR] * 2, flats=[flat / 7, None]
+    )
+    assert torch.equal(one.bits, two.bits)
+    # The response is kept in half precision, with steps of a thousandth.
+    assert torch.allclose(one.ivar(), two.ivar(), rtol=3e-3)
+    assert without.response is None
+    assert torch.equal(without.bits, find_defects(image, DETECTOR).bits)
+
+
+def test_a_header_names_the_flat():
+    def names(header):
+        return [(f.kind, f.name, f.extension, f.url) for f in calibration_files(header)]
+
+    cfht = "https://ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca/raven/files/cadc:CFHT/"
+    assert names(
+        {
+            "IMRED_FF": "19Bm01.flat.i3.40.01.fits[ccd18]",
+            "IMRED_MK": "test.mask.0.40.01.fits[ccd18]",
+        }
+    ) == [
+        (
+            "flat",
+            "19Bm01.flat.i3.40.01.fits",
+            "ccd18",
+            cfht + "19Bm01.flat.i3.40.01.fits.fz",
+        ),
+        ("mask", "test.mask.0.40.01.fits", "ccd18", cfht + "test.mask.0.40.01.fits.fz"),
+    ]
+    crds = "https://{0}-crds.stsci.edu/unchecked_get/references/{0}/"
+    assert names({"PFLTFILE": "jref$n6u12592j_pfl.fits", "DFLTFILE": "N/A"}) == [
+        ("flat", "n6u12592j_pfl.fits", None, crds.format("hst") + "n6u12592j_pfl.fits")
+    ]
+    assert names({"R_FLAT": "crds://jwst_nircam_flat_0573.fits"}) == [
+        (
+            "flat",
+            "jwst_nircam_flat_0573.fits",
+            None,
+            crds.format("jwst") + "jwst_nircam_flat_0573.fits",
+        )
+    ]
+    assert (
+        names({"L1IDFLAT": "coj0m403-kb24-20190513-skyflat-bin1x1-B.fits"})[0][3]
+        is None
+    )
+    assert names({"OBJECT": "M31", "IMRED_FF": None}) == []
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_reads_the_same_from_a_flat(shaded):
+    image, flat = shaded["image"], shaded["flat"]
+    here = find_defects(image, DETECTOR, flat=flat)
+    there = find_defects(image.cuda(), DETECTOR, flat=flat.float().cuda())
+    assert there.response.device.type == "cuda"
+    assert (there.bits.cpu() == here.bits).float().mean() > 0.9995
+    assert torch.allclose(there.ivar().cpu(), here.ivar(), rtol=1e-2)
 
 
 # ------------------------------------------------------------------ crosstalk

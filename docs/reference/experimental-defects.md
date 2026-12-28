@@ -75,6 +75,18 @@ This page is generated from the module source. Import these names from
       show_root_toc_entry: false
       filters: []
 
+## Files
+
+::: torchsky.experimental.defects
+    options:
+      members:
+        - CalibrationFile
+        - calibration_files
+      heading_level: 3
+      show_root_heading: false
+      show_root_toc_entry: false
+      filters: []
+
 ## Fit
 
 ::: torchsky.experimental.defects

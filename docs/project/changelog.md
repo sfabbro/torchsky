@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them. What differs from camera to camera is read from the image: the value at which wells
   are full, how often the noise throws a high value, and how many pixels are hit. The sky
   follows the light to a vignetted rim, into a shadow, and through the halo of a very bright
-  star.
+  star. The master flat may be given as `flat=`. It shows bad pixels, and how noisy each
+  pixel is where the field is shaded. `calibration_files` reads its name and its public
+  address in the header of an exposure of CFHT, Hubble or JWST.
   `find_defects_many` does the same for all detectors of an exposure, and on a GPU it
   searches several of them for trails side by side.
   `link_trails` follows trails across the detectors of a camera, and `trail_light` draws
