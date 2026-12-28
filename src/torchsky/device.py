@@ -195,6 +195,11 @@ def _to(
     return mover.to(device=device, dtype=dtype)
 
 
+def _work_device(tensor: torch.Tensor) -> torch.device:
+    """Where float64 work on ``tensor`` runs: its own device, or the CPU for MPS."""
+    return torch.device("cpu") if tensor.device.type == "mps" else tensor.device
+
+
 def _source_device(obj: object) -> torch.device | None:
     if isinstance(obj, torch.Tensor):
         return obj.device

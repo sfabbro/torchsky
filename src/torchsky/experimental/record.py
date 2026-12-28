@@ -41,8 +41,10 @@ record, :func:`infer` from record to sky with a prior (:class:`Positive`,
 exposures: :func:`calibrate` corrects their pointing, gain and background, and
 :func:`whiten` their noise. A record answers the everyday questions itself:
 :meth:`Record.coadd`, :meth:`Record.detect`, :meth:`Record.measure`,
-:meth:`Record.residual`, :meth:`Record.change` and :meth:`Record.motion`. Records on
-one target add and subtract.
+:meth:`Record.residual`, :meth:`Record.change` and :meth:`Record.motion`. For galaxies,
+``measure`` takes :class:`~torchsky.experimental.shapes.Shapes`, and
+:func:`~torchsky.experimental.galaxies.fit_galaxies` finds them. Records on one target add
+and subtract.
 
 **Conventions.** Pixel centres are 0-indexed, ``x`` along columns and ``y`` along
 rows. Exposures of one band share one unit of surface brightness (for example
@@ -81,7 +83,7 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch.autograd.function import once_differentiable
 
-from ..device import _to
+from ..device import _to, _work_device
 from ..map.image_plane_common import _convert_world_between_wcs
 from ..map.observation import ImageObservation, Target
 from ..map.operators.nested_kernel import _fast_len
@@ -89,6 +91,7 @@ from ..spectral_measure import GaussianBeam
 from ..wcs.core import WCS, _sky_wcs
 from . import _sums
 from .render import PSFModes
+from .shapes import Shapes
 
 __all__ = [
     "Around",
@@ -741,11 +744,6 @@ def _lines(n: int, places: Tensor, like: Tensor) -> Tensor:
 
 
 # ------------------------------------------------------------------ coordinates
-def _work_device(tensor: Tensor) -> torch.device:
-    """Where float64 work on ``tensor`` runs: its own device, or the CPU for MPS."""
-    return torch.device("cpu") if tensor.device.type == "mps" else tensor.device
-
-
 def _pitch(target: Target) -> float:
     """Side of a cell of the target, in arcsec."""
     return math.sqrt(target.wcs.pixel_area()) * 3600.0
@@ -1270,13 +1268,7 @@ class Sky:
             for p in (ra_deg, dec_deg)
         )
         x, y = wcs.world_to_pixel(ra, dec)
-        # arcsec to the east and north from one cell to the next, along both axes
-        half = _to(torch.tensor([[-0.5, 0.0], [0.5, 0.0]]), device, torch.float64)
-        ways = []
-        for dx, dy in (half.T, half.T.flip(0)):
-            lon, lat = wcs.pixel_to_world(x[:, None] + dx, y[:, None] + dy)
-            ways.append(_offsets(lon, lat, ra, dec))
-        turn = torch.stack([w[:, 1] - w[:, 0] for w in ways], 1)  # (N, axis, direction)
+        turn = _turns(wcs, ra, dec, x, y)
         area = (turn[:, 0, 0] * turn[:, 1, 1] - turn[:, 0, 1] * turn[:, 1, 0]).abs()
         reach = 1 + math.ceil(radius_arcsec * 2**0.5 / _pitch(self.target))
         line = torch.arange(-reach, reach + 1, device=device)
@@ -1340,9 +1332,27 @@ def _offsets(ra: Tensor, dec: Tensor, ra0: Tensor, dec0: Tensor) -> Tensor:
     return torch.rad2deg(torch.stack([east / ahead, north / ahead], -1)) * 3600
 
 
+def _turns(wcs: WCS, ra: Tensor, dec: Tensor, x: Tensor, y: Tensor) -> Tensor:
+    """How many arcsec to the east and to the north the next cell lies along ``x`` and along
+    ``y``, at positions ``(N,)``: ``(N, axis, direction)``."""
+    half, ways = x.new_tensor([[-0.5, 0.0], [0.5, 0.0]]), []
+    for dx, dy in (half.T, half.T.flip(0)):
+        lon, lat = wcs.pixel_to_world(x[:, None] + dx, y[:, None] + dy)
+        ways.append(_offsets(lon, lat, ra, dec))
+    return torch.stack([w[:, 1] - w[:, 0] for w in ways], 1)
+
+
+def _axes(wcs: WCS, ra: Tensor, dec: Tensor, x: Tensor, y: Tensor) -> Tensor:
+    """How many cells along ``x`` and along ``y`` an arcsec to the east and one to the north
+    are, at positions ``(N,)``: ``(N, direction, axis)``. Where the map has no such place,
+    one cell each."""
+    turn = _turns(wcs, ra, dec, x, y)
+    return torch.linalg.inv(turn.where(turn.isfinite(), torch.eye(2).to(turn)))
+
+
 @dataclass(frozen=True, eq=False)
 class Fluxes:
-    """Fluxes of point sources that were solved together.
+    """Fluxes of sources that were solved together.
 
     Args:
         flux: ``(N,)`` in the data's unit times arcsec^2.
@@ -1766,12 +1776,13 @@ class Record:
         ra_deg: Tensor,
         dec_deg: Tensor,
         *,
+        shape: Shapes | None = None,
         sky: Sky | None = None,
         about: Sky | None = None,
         background: bool | str = True,
         radius_arcsec: float | None = None,
     ) -> Fluxes:
-        """Fluxes of point sources at given positions, all blends solved together.
+        """Fluxes of sources at given positions, all blends solved together.
 
         The field is solved in tiles ten radii wide, each with every source within two
         radii of it, and a tile keeps the sources inside it. The errors count the photons of
@@ -1787,6 +1798,9 @@ class Record:
             band: the name of a band.
             ra_deg: ``(N,)`` positions in the frame of the target.
             dec_deg: ``(N,)`` positions.
+            shape: how the light of each source is spread, before the blur. The flux is
+                then all light of a source with this shape, also what lies further out than
+                ``radius_arcsec``. ``None`` takes them for points.
             sky: a model of everything that is not in the list. The fluxes are then
                 measured on what it leaves, and an error of the model is corrected by
                 the data to first order.
@@ -1801,7 +1815,8 @@ class Record:
                 own levels then, and not to a common one, which would make the others
                 fainter. In a crowd of stars, one level for all is known better.
             radius_arcsec: how far from its centre a source is fitted. ``None`` takes the
-                whole kernel. Less is faster, but the light beyond it goes to the
+                whole kernel, and with a ``shape`` as much more as holds 90% of the light of
+                the widest source. Less is faster, but the light beyond it goes to the
                 neighbours, which matters where bright sources are crowded.
         """
         ra_deg, dec_deg = (  # a list of numbers would come out in single precision
@@ -1813,9 +1828,10 @@ class Record:
                 "give a sky without the sources or one about them, not both"
             )
         whole = sky if about is None else about
-        fit = partial(
-            self._field, band, ra_deg, dec_deg, whole, background, radius_arcsec
-        )
+        if shape is not None and len(shape) != ra_deg.numel():
+            raise ValueError(f"{len(shape)} shapes for {ra_deg.numel()} positions")
+        way = (whole, background, radius_arcsec, shape)
+        fit = partial(self._field, band, ra_deg, dec_deg, *way)
         field = fit()
         flux, error, pairs, values = field.solved()
         said = self._noise_or_zeros()[_index(self.bands, band), 1:]
@@ -1856,6 +1872,7 @@ class Record:
         sky: Sky | None = None,
         background: bool | str = True,
         radius_arcsec: float | None = None,
+        shape: Shapes | None = None,
         listed: Tensor | None = None,
     ) -> _Field:
         """The sums of a band with some sources in them (see :meth:`measure`). The light of
@@ -1868,13 +1885,22 @@ class Record:
             _to(m[0], device, torch.float64) for m in (r.data, r.weight, r.kernel)
         )
         radius = kernel.shape[-1] // 2
+        ra, dec = (_to(p, device, torch.float64) for p in (ra_deg, dec_deg))
+        x, y = self.target.wcs.world_to_pixel(ra, dec)
+        spread = None
+        if shape is not None:
+            axes = _axes(self.target.wcs, ra, dec, x, y)[:, None]
+            share, wide = (
+                _to(p, device, torch.float64) for p in (shape.share, shape.spread)
+            )
+            spread = share, axes.mT @ wide @ axes  # in cells
+            if len(share):
+                radius += math.ceil(float(_holds(*spread, 0.9).max()))
         if radius_arcsec is not None:
             cells = math.ceil(radius_arcsec / _pitch(self.target))
             radius = max(1, min(radius, cells))
-        kernel = _grow(kernel, kernel.shape[-1] + _NODES)  # room to read its border
-        x, y = self.target.wcs.world_to_pixel(
-            *(_to(p, device, torch.float64) for p in (ra_deg, dec_deg))
-        )
+        side = max(kernel.shape[-1], 2 * radius + 1)
+        kernel = _grow(kernel, side + _NODES)  # room to read its border
         wrong = torch.zeros_like(x)
         if r.misplaced is not None:
             at = (  # a source beyond the edge has what the edge has
@@ -1888,7 +1914,7 @@ class Record:
         return _Field(
             *(data, weight, kernel, x, y, wrong),
             *(torch.zeros_like(x), torch.ones_like(x)),
-            *(radius, 10 * radius, background, rounding),
+            *(radius, 10 * radius, background, rounding, spread),
         )
 
     def motion(
@@ -2374,6 +2400,39 @@ def _stamps(
     return out
 
 
+def _spread(images: Tensor, share: Tensor, spread: Tensor) -> Tensor:
+    """Images ``(Q, N, S, S)`` with the light of each spread by a sum of Gaussians, with
+    shares ``(N, G)`` and covariances ``(N, G, 2, 2)`` in cells."""
+    side, out = images.shape[-1], torch.zeros_like(images)
+    size = _fast_len(2 * side)  # what comes in around the edge is from far out
+    kind = {"dtype": images.dtype, "device": images.device}
+    v = torch.fft.fftfreq(size, **kind)[:, None]
+    u = torch.fft.rfftfreq(size, **kind)
+    form = torch.stack([u * u + 0 * v, 2 * u * v, v * v + 0 * u]) * -2 * math.pi**2
+    some = _CHUNK // (share.shape[1] * form[0].numel()) + 1
+    for j in torch.arange(len(share), device=images.device).split(some):
+        wide = spread[j][..., [0, 0, 1], [0, 1, 1]]  # (n, G, 3)
+        gain = torch.einsum("ngk,kvu->ngvu", wide, form).exp()
+        gain = torch.einsum("ng,ngvu->nvu", share[j], gain)
+        seen = torch.fft.rfft2(images[:, j], s=(size, size)) * gain
+        out[:, j] = torch.fft.irfft2(seen, s=(size, size))[..., :side, :side]
+    return out
+
+
+def _holds(share: Tensor, spread: Tensor, part: Tensor | float) -> Tensor:
+    """The radii ``(N,)`` that hold this part of the light of some shapes, along the major
+    axis of the widest of their Gaussians."""
+    across = spread.diagonal(dim1=-2, dim2=-1).sum(-1)
+    size = across / 2 + ((across / 2) ** 2 - torch.linalg.det(spread)).clamp(0).sqrt()
+    low, high = size.new_zeros(len(size)), 40 * size.amax(1).sqrt()
+    for _ in range(40):
+        middle = (low + high) / 2
+        out = torch.exp(-(middle[:, None] ** 2) / (2 * size).clamp(min=_tiny(size)))
+        less = (share * out).sum(1) > 1 - part
+        low, high = torch.where(less, middle, low), torch.where(less, high, middle)
+    return high
+
+
 def _products(a: Tensor, b: Tensor, x: Tensor, y: Tensor) -> Tensor:
     """Sums ``(M, M)`` over a map of the products of every image of ``a`` with every one of
     ``b``. Both are ``(Q, M, S, S)``, and the first cell of image ``m`` lies at
@@ -2517,7 +2576,16 @@ class _Field(NamedTuple):
     background: bool | str
     # A combination of sources with less relative information than this has none.
     rounding: float
+    # Shares (N, G) and covariances (N, G, 2, 2) of the Gaussians that sources consist of.
+    spread: tuple[Tensor, Tensor] | None = None
     counts: _Counts | None = None  # the chance of photons, if they are the noise
+
+    def _images(self, knots: Tensor, j: Tensor) -> Tensor:
+        """The blurred images ``(Q, M, S, S)`` of some sources of unit flux."""
+        points = _stamps(knots, self.x[j], self.y[j], self.radius)
+        if self.spread is None:
+            return points
+        return _spread(points, *(p[j] for p in self.spread))
 
     def blends(self, gone: Tensor | None = None) -> Iterator[_Blend]:
         """The parts with sources in them, one after the other. With the places ``(2, G)`` of
@@ -2556,7 +2624,7 @@ class _Field(NamedTuple):
                 on = (gx >= 0) & (gx < w) & (gy >= 0) & (gy < h)
                 gx, gy = gx.clamp(0, w - 1), gy.clamp(0, h - 1)
                 cell = gy * w + gx
-                shape = _stamps(knots, x[j], y[j], radius).flatten(2) * on
+                shape = self._images(knots, j).flatten(2) * on
                 seen_by, held = torch.zeros_like(shape), torch.zeros_like(shape[0])
                 for q, iv in enumerate(weight):  # all modes at once take much memory
                     iv = iv[:, cell]
@@ -2614,7 +2682,7 @@ class _Field(NamedTuple):
             gx = x.round().long()[:, None, None] + span
             gy = y.round().long()[:, None, None] + span[:, None]
             on = (gx >= 0) & (gx < w) & (gy >= 0) & (gy < h)
-            image = _stamps(knots, x, y, self.radius)[0] * flux[j, None, None]
+            image = self._images(knots, j)[0] * flux[j, None, None]
             out.index_add_(0, (gy * w + gx)[on], image[on])
         return out.view(h, w)
 
