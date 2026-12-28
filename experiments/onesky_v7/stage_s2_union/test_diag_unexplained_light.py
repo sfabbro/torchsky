@@ -23,58 +23,19 @@ import track_a_nep as T  # noqa: E402
 from test_track_a_nep import PIX, H, W, _frames, _name, _scene, _truth  # noqa: E402
 
 
-def test_consensus_finds_the_cell_seen_once():
-    rng = np.random.default_rng(0)
-    n = 400
-    lam = rng.uniform(1.0, 2.0, n)
-    ref = {
-        "atom": np.repeat([0.0, 1.0], n // 2),
-        "lam": lam,
-        "f": 10.0 * lam + rng.normal(0, 0.1, n),
-        "sig": np.full(n, 0.1),
-        "scale": np.ones(n),
-    }
-    q = {k: v[:3].copy() for k, v in ref.items()}
-    q["f"][1] += 50.0
-    q["atom"][2] = 7.0  # an atom no other frame holds
-    c = D.consensus(ref, q)
-    assert abs(c["pull"][0]) < 5 and c["pull"][1] > 50 and np.isnan(c["pull"][2])
-    assert c["n"][0] >= 3 and c["n"][2] == 0
-    ref["f"][5] += 50.0  # a cell is not part of its own consensus
-    some = np.arange(20)
-    s = D.consensus(ref, {k: v[some] for k, v in ref.items()}, rows=some)
-    assert s["pull"][5] > 50 and np.nanmax(np.abs(np.delete(s["pull"], 5))) < 8
-
-
-def test_repeatability_is_the_scatter_beyond_pixel_noise():
-    rng = np.random.default_rng(1)
-    n = 4000
-    ref = {
-        "atom": np.repeat([0.0, 1.0], n // 2),
-        "lam": rng.uniform(1.0, 1.05, n),
-        "f": 100.0 * (1 + 0.04 * rng.normal(size=n)),
-        "sig": np.full(n, 0.5),
-        "scale": np.ones(n),
-    }
-    ref["f"][n // 2 :] *= 0.1  # atom 1 is too faint for the comparison
-    r = D.repeatability(ref, D.consensus(ref, ref, rows=np.arange(n)), ref["atom"].astype(int))  # fmt: skip
-    assert set(r) == {"0"} and abs(r["0"]["scatter"] - 0.04) < 0.005
-    assert abs(r["0"]["noise"] - 0.005) < 0.001
-
-
 def test_hit_pixel_is_traced_to_its_frame(tmp_path, monkeypatch):
     flux = _truth()
     scene, z, w = _scene(flux)
     scene_path = tmp_path / "scene.npz"
     scene.save(str(scene_path))
     (tmp_path / "frames").mkdir()
-    # five visits of eight wavelengths, so that every held-out cell has others at its wavelength
-    names = [_name(k) for k in range(40)]
+    # fourteen visits of four wavelengths, so that every held-out cell has others at its wavelength
+    names = [_name(k) for k in range(56)]
     for nm in names:
         (tmp_path / "frames" / nm).touch()
     frames = {}
-    for v in range(5):
-        frames.update(_frames(names[8 * v : 8 * v + 8], scene, flux, z, w, seed=10 + v))
+    for v in range(14):
+        frames.update(_frames(names[4 * v : 4 * v + 4], scene, flux, z, w, seed=10 + v))
     monkeypatch.setattr(T, "load_frame", lambda p, ra0, dec0: frames[Path(p).name])
     out = tmp_path / "out"
     base = ["--scene", str(scene_path), "--out", str(out), "--device", "cpu"]
@@ -100,7 +61,7 @@ def test_hit_pixel_is_traced_to_its_frame(tmp_path, monkeypatch):
     r = json.loads((tmp_path / "light.json").read_text())
     worst = r["worst"][0]
     assert worst["frame"] == T.frame_stem(hit) and worst["atom"] == target
-    assert worst["share"] > 0.3 and worst["seen_in"] >= 3
+    assert worst["share"] > 0.3 and worst["seen_in"] >= 8
     b = worst["pixels"]
     assert b["peak_flags"] == ["PERSIST"] and b["flags"]["PERSIST"] == 1
     assert b["peak_share"] > 0.9 and b["peak_dist_px"] < 2.0
@@ -108,5 +69,20 @@ def test_hit_pixel_is_traced_to_its_frame(tmp_path, monkeypatch):
     all_, clean = r["scores"]["all"], r["scores"]["|pull|<30"]
     for arm in ("frozen", "learned"):
         assert clean[arm] < 0.05 * all_[arm]
+        assert r["scores"]["repeat weights"][arm] < 1.5 * clean[arm]
     assert clean["cells"] >= 0.95 * all_["cells"]
     assert abs(sum(v["share"] for v in r["by_dof"].values()) - 1.0) < 1e-9
+
+    # the weights as the fit makes them: the hit cell loses its weight as a held-out cell and as a training one
+    tr = T._unit_files(out, [f for f in sel["frames"] if not T.is_heldout(f, 0.25)])
+    ho = T._unit_files(out, [f for f in sel["frames"] if T.is_heldout(f, 0.25)])
+    sc_tr, prior = T.unit_scales(T._unit_stats(tr))
+    sc_ho, _ = T.unit_scales(T._unit_stats(ho), prior)
+    w_tr, w_ho, info = T.repeat_weights(tr, sc_tr, ho, sc_ho, 1)
+    assert [a.size for a in w_tr + w_ho] == [a.size for a in sc_tr + sc_ho]
+    assert info["held-out"]["with_consensus"] > 0.5
+    k = [p.stem for p in ho].index(T.frame_stem(hit))
+    ratio = np.concatenate(w_ho) / np.concatenate(sc_ho)
+    assert (w_ho[k] / sc_ho[k]).max() == ratio.max() > 1e4 * np.median(ratio)
+    everything, none, _ = T.repeat_weights(tr + ho, sc_tr + sc_ho, [], [], 2)
+    assert none == [] and (everything[len(tr) + k] / sc_ho[k]).max() > 1e4

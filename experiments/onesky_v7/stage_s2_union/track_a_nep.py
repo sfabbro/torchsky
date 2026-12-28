@@ -408,6 +408,34 @@ def unit_scales(stats, prior=None) -> tuple[list[np.ndarray], tuple[float, float
     return np.split(sc, cut), pr
 
 
+def repeat_weights(tr_files, sc_tr, ho_files, sc_ho, workers: int):
+    """The cells' variance scales with their agreement between frames (`cell_consensus.repeat_scales`): training
+    cells against the other training cells, held-out cells against the training cells. Returns both, split by
+    frame, and a summary. No template enters, so every arm is fitted and scored on the same weights."""
+    import cell_consensus as cc
+
+    tr, tr_joint = cc.cells_of(tr_files, sc_tr, workers)
+    ho, ho_joint = cc.cells_of(ho_files, sc_ho, workers) if ho_files else (None, None)
+    info: dict[str, Any] = {}
+    out = []
+    for name, q, joint, files, rows in (("training", tr, tr_joint, tr_files, np.arange(tr["f"].size)),
+                                        ("held-out", ho, ho_joint, ho_files, None)):  # fmt: skip
+        if q is None:
+            out.append([])
+            continue
+        con = cc.consensus(tr, q, rows=rows)
+        s = cc.repeat_scales(q, con, (joint, cc.consensus(tr, joint)))
+        p = np.abs(con["pull"][np.isfinite(con["pull"])])
+        det = np.array([detector(f.name) or "?" for f in files])[q["file"]]
+        info[name] = {"cells": int(s.size), "with_consensus": float(np.isfinite(con["pull"]).mean()),
+                      "beyond": {f"{t:g}": float((p >= t).mean()) if p.size else None for t in (5, 10, 30, 100)},
+                      "scale_ratio_50_90_99": [round(float(v), 3) for v in np.quantile(s / q["scale"], (0.5, 0.9, 0.99))],
+                      "repeatability": cc.repeatability(q, con, det)}  # fmt: skip
+        log(f"repeat weights, {name} cells: {json.dumps(info[name])}")
+        out.append(np.split(s, np.cumsum(np.bincount(q["file"], minlength=len(files)))[:-1]))  # fmt: skip
+    return out[0], out[1], info
+
+
 def _shards(
     files: list[Path], scales: list[np.ndarray], n_atoms: int, size: int, device: str,
     owners: list[int] | None = None,
@@ -925,9 +953,12 @@ def run_fit(a: argparse.Namespace) -> None:
         f"{scale_info['quantiles_10_50_90_99']}; held-out median "
         f"{float(np.median(np.concatenate(sc_ho))) if sc_ho else float('nan'):.3f}")  # fmt: skip
     log(f"cell chi2/dof medians by detector: {scale_info['median_s2_by_detector']}")
+    pixel_scales = sc_tr, sc_ho
+    if a.repeat_weights:
+        sc_tr, sc_ho, scale_info["repeat_weights"] = repeat_weights(tr_files, sc_tr, ho_files, sc_ho, a.workers)  # fmt: skip
     fit_prior = make_prior(_sel_prior(sel), scene, out, delta=float(sel["delta"]),
                            templates=a.prior_templates, device="cpu")  # fmt: skip
-    cal = calibration_check(tr_files, sc_tr, fit_prior, is_star=scene.is_star, sample=a.cal_frames,
+    cal = calibration_check(tr_files, pixel_scales[0], fit_prior, is_star=scene.is_star, sample=a.cal_frames,
                             snr_min=a.cal_snr)  # fmt: skip
     for line in _cal_lines(cal):
         log(line)
@@ -982,6 +1013,9 @@ def run_fit(a: argparse.Namespace) -> None:
         y2 = float((ho.y * ho.y).sum())
         rows = torch.bincount(ho.row_exp, minlength=ho.n_exp).cpu().numpy()
         own = torch.as_tensor(ho_owner, device=r2.device)[ho.row_unit]
+        # the same residuals on the pixel-noise weights alone, as runs 1-3 were scored
+        by_unit = torch.bincount(ho.row_unit, r2, minlength=ho.n_units).cpu().numpy()
+        raw = float((by_unit * np.concatenate(sc_ho) / np.concatenate(pixel_scales[1])).sum())  # fmt: skip
         per_source.update(
             chi2=torch.bincount(own, r2, minlength=N).cpu().numpy(),
             null=torch.bincount(own, ho.y * ho.y, minlength=N).cpu().numpy(),
@@ -991,6 +1025,7 @@ def run_fit(a: argparse.Namespace) -> None:
             "chi2_per_row": float(e.sum() / max(rows.sum(), 1)),
             "null_per_row": y2 / max(rows.sum(), 1),
             "chi2_total": float(e.sum()),
+            "chi2_per_row_pixel_noise": raw / max(rows.sum(), 1),
             "median_exposure_chi2_per_row": float(np.median(e / np.maximum(rows, 1))),
             "rows": int(rows.sum()),
         }
@@ -1137,6 +1172,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--shard-frames", type=int, default=256)
     ap.add_argument("--arms", nargs="+", default=["frozen", "learned", "learned_anchored"],
                     help="ARM+pub: templates from published spectra; learned@K: another start (jittered, seed K)")  # fmt: skip
+    ap.add_argument("--repeat-weights", action="store_true",
+                    help="fit: weigh each cell by its agreement with the same source in other frames (cell_consensus)")  # fmt: skip
+    ap.add_argument("--workers", type=int, default=1, help="fit --repeat-weights: processes reading cells")  # fmt: skip
     ap.add_argument("--star-z0", action="store_true",
                     help="fit: hold Gaia's astrometric stars at redshift 0 in every arm")  # fmt: skip
     ap.add_argument("--start-jitter", type=float, default=0.2,

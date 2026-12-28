@@ -7,7 +7,7 @@ frame) of the frames a run already made cells for, and asks three things.
 1. Is it a few cells? The arms' residuals per held-out cell (`arm_cell_chi2`), their share of the chi2 by rank,
    by frame, by the cell's residual degrees of freedom and by its variance scale.
 2. Does the light repeat? Each cell's owner flux (free fit) against the same source at the same wavelength in
-   other frames (`consensus`), a comparison that uses no template and no redshift. A cell far off it is seen in
+   other frames (`cell_consensus`), a comparison that uses no template and no redshift. A cell far off it is seen in
    one frame only (a cosmic ray, persistence, a moving object, a bad cell); agreement puts the light in the sky.
    Removing the inconsistent cells and scoring the arms again says how much of the error they carry. For bright
    sources the same comparison gives the flux error that is not pixel noise (`repeatability`): the floor below
@@ -25,18 +25,15 @@ import argparse
 import json
 import math
 import time
-from concurrent.futures import ProcessPoolExecutor
-from multiprocessing import get_context
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-import spherex_units as su
 import torch
 import track_a_nep as T
 from catalog_scene import Scene
+from cell_consensus import cells_of, consensus, over_files, repeat_scales, repeatability
 
-LAM_TOL = 0.03  # consensus cells lie within this relative wavelength of each other (~1 SPHEREx channel)
 PULLS = (5.0, 10.0, 30.0, 100.0)
 
 
@@ -44,86 +41,8 @@ def log(msg: str) -> None:
     print(f"[light {time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-# ================================================================================ cells
-def cell_table(path: str) -> dict[str, np.ndarray]:
-    """One frame's cells: owner atom, wavelength, the owner's free flux and its error on the unscaled pixel
-    noise, and the cell's free-fit chi2, dof, rows, fitted atoms and marginalised neighbours."""
-    _, units, _ = su.load_units(path)
-    out = []
-    for u in units:
-        io = np.flatnonzero(u["atoms"] == u["cell"])
-        f = sig = lam = math.nan
-        if io.size == 1:
-            k, L = int(io[0]), u["L"]
-            lam = float(u["lam_um"][k])
-            if L.shape[1] == 1:
-                g = float((L * L).sum())
-                f, sig = float(L[:, 0] @ u["y"]) / g, 1.0 / math.sqrt(g)
-            else:  # the pseudo-inverse: a cell may hold fewer rows than fitted atoms
-                Gi = np.linalg.pinv(L.T @ L, rcond=1e-10, hermitian=True)
-                f, sig = float(Gi[k] @ (L.T @ u["y"])), math.sqrt(max(Gi[k, k], 0.0))
-        out.append((u["cell"], lam, f, sig, u["chi2"], u["dof"], len(u["y"]), len(u["atoms"]), u["n_nb"]))  # fmt: skip
-    a = np.array(out, np.float64).reshape(-1, 9)
-    keys = ("atom", "lam", "f", "sig", "chi2", "dof", "rows", "n_fit", "n_nb")
-    return {k: a[:, i] for i, k in enumerate(keys)}
-
-
 def _stats(path: str) -> tuple[np.ndarray, np.ndarray]:
     return T._unit_stats([Path(path)])[0]
-
-
-def over_files(fn: Any, files: list[Path], workers: int) -> list[Any]:
-    """[fn(path)] over the files, in order, on `workers` fresh processes (spawned: torch threads and fork do
-    not mix)."""
-    paths = [str(p) for p in files]
-    if workers <= 1:
-        return [fn(p) for p in paths]
-    with ProcessPoolExecutor(workers, mp_context=get_context("spawn")) as ex:
-        return list(ex.map(fn, paths, chunksize=8))
-
-
-def cells_of(
-    files: list[Path], scales: list[np.ndarray], workers: int
-) -> dict[str, np.ndarray]:
-    """`cell_table` of every file, concatenated in order, with `file` (index) and `scale`."""
-    tabs = over_files(cell_table, files, workers)
-    out = {k: np.concatenate([t[k] for t in tabs]) for k in tabs[0]}
-    out["file"] = np.repeat(np.arange(len(files)), [t["atom"].size for t in tabs])
-    out["scale"] = np.concatenate(scales)
-    return out
-
-
-def consensus(ref: dict[str, np.ndarray], q: dict[str, np.ndarray], *, lam_tol: float = LAM_TOL,
-              rows: np.ndarray | None = None) -> dict[str, np.ndarray]:  # fmt: skip
-    """For each cell of `q`, the same atom's cells in `ref` within `lam_tol` in relative wavelength: their number
-    `n`, median flux `med` and the robust scatter `mad` (1.4826 MAD), and the cell's `pull`
-    (f - med) / sqrt(scale sig^2 + mad^2 + 1.57 mad^2 / n) (the last term: the median's own error). `rows`: `q` holds
-    these rows of `ref`, and each is left out of its own consensus. NaN with fewer than 3 cells."""
-    n_q = q["atom"].size
-    n, med, mad = np.zeros(n_q, np.int64), np.full(n_q, np.nan), np.full(n_q, np.nan)
-    good = np.flatnonzero(np.isfinite(ref["f"]) & (ref["sig"] > 0))
-    order = good[np.lexsort((ref["lam"][good], ref["atom"][good]))]
-    atom, lam, f = ref["atom"][order], ref["lam"][order], ref["f"][order]
-    start = {int(a): i for a, i in zip(*np.unique(atom, return_index=True))}
-    stop = {int(a): i for a, i in zip(atom, np.arange(1, atom.size + 1))}
-    for i in np.flatnonzero(np.isfinite(q["lam"])):
-        a = int(q["atom"][i])
-        if a not in start:
-            continue
-        s, e = start[a], stop[a]
-        lo = s + np.searchsorted(lam[s:e], q["lam"][i] * (1 - lam_tol))
-        hi = s + np.searchsorted(lam[s:e], q["lam"][i] * (1 + lam_tol), side="right")
-        v = f[lo:hi]
-        if rows is not None:
-            v = v[order[lo:hi] != rows[i]]
-        n[i] = v.size
-        if v.size >= 3:
-            med[i] = np.median(v)
-            mad[i] = 1.4826 * np.median(np.abs(v - med[i]))
-    err2 = q["scale"] * q["sig"] ** 2 + mad**2 * (1 + 1.57 / np.maximum(n, 1))
-    with np.errstate(invalid="ignore", divide="ignore"):
-        pull = (q["f"] - med) / np.sqrt(err2)
-    return {"n": n, "med": med, "mad": mad, "pull": pull}
 
 
 # ================================================================================ the arms on single cells
@@ -160,21 +79,6 @@ def arm_cell_chi2(files, scales, n_atoms: int, fit_dir: Path, arms: list[str]) -
         out[arm] = torch.bincount(ho.row_unit, r2, minlength=ho.n_units).numpy()
         if total is not None and not math.isclose(out[arm].sum(), total, rel_tol=1e-6):
             raise SystemExit(f"{arm}: cells sum to {out[arm].sum():.6g}, the scoreboard to {total:.6g}")  # fmt: skip
-    return out
-
-
-def repeatability(q: dict[str, np.ndarray], con: dict[str, np.ndarray], group: np.ndarray, *, snr_min: float = 50.0) -> dict[str, Any]:  # fmt: skip
-    """Per group, the robust fractional scatter of bright cells about their consensus, 1.4826 MAD((f - med) / med),
-    over cells whose consensus flux is above `snr_min` pixel-noise errors, and the median noise share of it. It
-    holds calibration, ePSF and blending errors and the spectrum's own slope within the wavelength tolerance."""
-    noise = np.sqrt(q["scale"]) * q["sig"]
-    ok = np.isfinite(con["med"]) & (con["n"] >= 10) & (con["med"] > snr_min * noise)
-    out = {}
-    for g in np.unique(group[ok]):
-        s = ok & (group == g)
-        r = (q["f"][s] - con["med"][s]) / con["med"][s]
-        out[str(g)] = {"n": int(s.sum()), "scatter": float(1.4826 * np.median(np.abs(r - np.median(r)))),
-                       "noise": float(np.median(noise[s] / con["med"][s]))}  # fmt: skip
     return out
 
 
@@ -259,8 +163,8 @@ def main(argv: list[str] | None = None) -> int:
     if a.train_frames > 0:
         pick = T.even_pick(len(tr), a.train_frames)
         tr, sc_tr = [tr[i] for i in pick], [sc_tr[i] for i in pick]
-    q = cells_of(ho, sc_ho, a.workers)
-    ref = cells_of(tr, sc_tr, a.workers)
+    q, joint = cells_of(ho, sc_ho, a.workers)
+    ref, _ = cells_of(tr, sc_tr, a.workers)
     log(f"{q['atom'].size} held-out cells in {len(ho)} frames, {ref['atom'].size} training cells in {len(tr)}")  # fmt: skip
     chi = arm_cell_chi2(ho, sc_ho, kept.size, fit_dir, a.arms)
     if chi["null"].size != q["atom"].size:
@@ -296,6 +200,15 @@ def main(argv: list[str] | None = None) -> int:
         rec = {"cells": int(s.sum()), **{arm: float(chi[arm][s].sum() / rows[s].sum()) for arm in a.arms}}  # fmt: skip
         rep["scores"][name] = rec
         log(f"cells with {name}: {rec['cells']} ({s.mean():.3%}), chi2/row " + ", ".join(f"{arm} {rec[arm]:.3f}" for arm in a.arms))  # fmt: skip
+    con_joint = consensus(ref, joint)
+    w = q["scale"] / repeat_scales(q, con, (joint, con_joint))
+    spoilt = np.zeros(
+        c.size
+    )  # the largest departure among the other atoms fitted in the cell
+    np.maximum.at(spoilt, joint["cell"], np.nan_to_num(np.abs(con_joint["pull"])))
+    rep["scores"]["repeat weights"] = {arm: float((chi[arm] * w).sum() / rows.sum()) for arm in a.arms}  # fmt: skip
+    log("every cell weighed by its agreement with the other frames (`repeat_scales`): chi2/row " + ", ".join(
+        f"{arm} {v:.3f}" for arm, v in rep["scores"]["repeat weights"].items()))  # fmt: skip
     p_tr = np.abs(con_tr["pull"])
     rep["training_share_beyond"] = {f"{t:g}": float(np.nanmean(p_tr[np.isfinite(p_tr)] >= t)) for t in PULLS}  # fmt: skip
     rep["heldout_share_beyond"] = {f"{t:g}": float(np.mean(np.abs(con["pull"][has]) >= t)) for t in PULLS}  # fmt: skip
@@ -337,11 +250,11 @@ def main(argv: list[str] | None = None) -> int:
         r = {k: float(q[k][i]) for k in ("lam", "f", "sig", "chi2", "dof", "scale", "rows", "n_fit", "n_nb")}  # fmt: skip
         r.update(atom=int(q["atom"][i]), star=bool(scene.is_star[kept[int(q["atom"][i])]]), ab=float(ab[int(q["atom"][i])]),
                  frame=ho[q["file"][i]].stem, share=float(c[i] / c.sum()), seen_in=int(con["n"][i]), median=float(con["med"][i]),
-                 scatter=float(con["mad"][i]), pull=float(con["pull"][i]), pixels=look.get(int(i)))  # fmt: skip
+                 scatter=float(con["mad"][i]), pull=float(con["pull"][i]), pull_joint=float(spoilt[i]), pixels=look.get(int(i)))  # fmt: skip
         rep["worst"].append(r)
         b = r["pixels"] or {}
         log(f"{r['share']:.2%} atom {r['atom']} {'star' if r['star'] else 'galaxy'} AB {r['ab']:.1f} {T.detector(r['frame'])} {r['lam']:.2f} um: "
-            f"flux {r['f']:.3g} +- {r['sig']:.2g}, elsewhere {r['median']:.3g} +- {r['scatter']:.2g} ({r['seen_in']} frames), pull {r['pull']:.0f}; "
+            f"flux {r['f']:.3g} +- {r['sig']:.2g}, elsewhere {r['median']:.3g} +- {r['scatter']:.2g} ({r['seen_in']} frames), pull {r['pull']:.0f} (others in the cell {r['pull_joint']:.0f}); "
             f"dof {r['dof']:.0f}, scale {r['scale']:.3g}; peak {b.get('peak_sigma', math.nan):.0f} sigma at {b.get('peak_dist_px', math.nan):.1f} px "
             f"holding {b.get('peak_share', math.nan):.0%}, kept {b.get('n_kept')}/{b.get('n_pix')}, flags {b.get('flags')}")  # fmt: skip
     Path(a.report).write_text(json.dumps(rep, indent=1, default=str))

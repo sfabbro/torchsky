@@ -443,7 +443,7 @@ def test_published_start_and_stars_at_redshift_zero(tmp_path, monkeypatch):
     truth = tmp_path / "specz.json"
     truth.write_text(json.dumps({"objects": [
         {"ra": float(scene.ra[i]), "dec": float(scene.dec[i]), "z": float(z[i]), "row": i} for i in range(scene.n)]}))  # fmt: skip
-    T.main(["fit", *base, "--arms", "frozen+pub", "learned+pub", "--star-z0", "--rounds", "1", "--steps", "3",
+    T.main(["fit", *base, "--arms", "frozen+pub", "learned+pub", "--star-z0", "--repeat-weights", "--rounds", "1", "--steps", "3",
             "--specz-json", str(truth)])  # fmt: skip
     rec = json.loads((out / "scoreboard.json").read_text())
     kept = T._selection(out)["kept"]
@@ -454,6 +454,9 @@ def test_published_start_and_stars_at_redshift_zero(tmp_path, monkeypatch):
         assert not zf[star].any() and (zf[~star] > 0.05).mean() > 0.5
         o = rec["scoreboard"][arm]["specz_offset_removed"]["all"]
         assert o["n"] >= 4 and np.isfinite(o["outliers"])
+        h = rec["arms"][arm]["heldout"]
+        assert 0 < h["chi2_per_row"] <= h["chi2_per_row_pixel_noise"] * (1 + 1e-9)
+    assert rec["var_scales"]["repeat_weights"]["training"]["cells"] > 0
     t = np.load(out / "templates.npz")
     assert t["frozen+pub"].shape == t["learned+pub"].shape
     assert not np.allclose(t["frozen+pub"], t["learned+pub"], rtol=1e-3)

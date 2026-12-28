@@ -40,7 +40,7 @@ PY=/scratch/venvNepLight/bin/python
 "$PY" -c "import torch, torchfits, torchsky, numpy; print('versions:', torch.__version__, torchfits.__version__, torchsky.__version__, numpy.__version__)"
 
 "$PY" -u /scratch/job/diag_unexplained_light.py --scene "$RUN/scene.npz" --out "$RUN" --fit-dir "$FITS" \
-  --arms frozen learned --train-frames 2000 --worst 40 --workers "$WORKERS" --report "$OUT/light.json"
+  --arms frozen learned --worst 40 --workers "$WORKERS" --report "$OUT/light.json"
 rc=$?
 echo "rc=$rc end=$(date -u +%FT%TZ)"
 exit $rc
