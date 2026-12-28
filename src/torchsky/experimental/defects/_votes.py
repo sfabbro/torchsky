@@ -38,6 +38,8 @@ class Scale:
         binning: pixels per bin, a multiple of :data:`BIN`.
         tile: side of the squares that are searched, in bins; a power of two.
         first: the shortest strips have ``2**first`` rows of bins.
+        least: rows of bins that a line must cross on the detector, where it cuts off a
+            corner. A fit needs 128 rows of pixels.
         fwhm: width that a fit starts from, in pixels.
         core: bins of the ridge.
         side: bins of the level on either side of it.
@@ -48,6 +50,7 @@ class Scale:
     binning: int
     tile: int
     first: int
+    least: int
     fwhm: float
     core: int
     side: int
@@ -59,9 +62,9 @@ class Scale:
 BIN = 4
 #: Trails up to about 12 pixels wide, up to about 40, and wider ones.
 SCALES = (
-    Scale(BIN, 512, 7, 6.0, core=3, side=6, taper=0.45, reach=40),
-    Scale(16, 128, 5, 28.0, core=3, side=4, taper=1.0, reach=100),
-    Scale(16, 128, 5, 110.0, core=9, side=8, taper=1.0, reach=240),
+    Scale(BIN, 512, 7, 32, 6.0, core=3, side=6, taper=0.45, reach=40),
+    Scale(16, 128, 5, 20, 28.0, core=3, side=4, taper=1.0, reach=100),
+    Scale(16, 128, 5, 20, 110.0, core=9, side=8, taper=1.0, reach=240),
 )
 
 # Bins between the ridge and the level beside it.
@@ -94,6 +97,9 @@ MEDIAN = 1.2533
 _CHORDS, _NOISE = 300, 1.3
 # Votes that are read at once.
 _READ = 1 << 24
+# A source is a square of so many bins on a side whose sum stands so many times its noise above
+# the sky. The bins that touch it go with it.
+_SQUARE, _SOURCE = 2, 5.0
 
 
 @dataclass(frozen=True)
@@ -177,6 +183,31 @@ def binned(votes: Tensor, weight: Tensor, factor: int) -> tuple[Tensor, Tensor]:
     return total, count
 
 
+def sources(votes: Tensor, weight: Tensor) -> Tensor:
+    """The pixels with the light of a star or a galaxy, and those next to them.
+
+    Args:
+        votes: ``(H, W)`` bounded residual, zero where the weight is.
+        weight: ``(H, W)`` one for a value to use, zero otherwise.
+
+    Returns:
+        ``(H, W)`` Boolean.
+    """
+    more = _SQUARE - 1
+    light, number = (
+        F.avg_pool2d(F.pad(q, (more,) * 4), _SQUARE, 1) * _SQUARE**2
+        for q in binned(votes[None], weight[None], BIN)
+    )
+    bright = light > _SOURCE * number.clamp_min(1).sqrt()
+    # All bins of such squares, and those that touch them.
+    (bins,) = F.max_pool2d(bright.to(votes.dtype), _SQUARE + 2, 1, 1) > 0
+    rows, columns = (BIN * size for size in bins.shape)
+    found = torch.zeros_like(weight, dtype=torch.bool)
+    whole = bins[:, None, :, None].expand(-1, BIN, -1, BIN)
+    found[:rows, :columns] = whole.reshape(rows, columns)
+    return found
+
+
 class Ridges:
     """Votes for a bright ridge through every bin of ``I`` images, at several scales.
 
@@ -207,14 +238,32 @@ class Ridges:
             votes = torch.stack([_votes(value, used, scale) for scale in same], 1)
             self.maps.append((same, votes.flatten(1, 2)))
 
-    def propose(self) -> list[list[Candidate]]:
+    def propose(self, long: Sequence[bool] | None = None) -> list[list[Candidate]]:
         """The best lines of each image, each tested over its whole chord: at most eight per
         scale, the best first, one per infinite line. Rows and columns of the detector are
-        left out."""
+        left out.
+
+        Args:
+            long: for each image whether only the longest strips are asked for. That is
+                quicker, and enough for a line with light along the whole chord.
+        """
+        only = torch.tensor(long or [False] * self.images)
         found: list[list[Candidate]] = [[] for _ in range(self.images)]
         for scales, votes in self.maps:
-            size = scales[0].binning
-            layers, lines = _peaks(votes, scales[0])
+            size, side, first = scales[0].binning, scales[0].tile, scales[0].first
+            least = scales[0].least
+            # A line that crosses the image has 60% of its shorter side on such a strip.
+            across = min(side, int(1.5 * min(votes.shape[2:]))).bit_length() - 1
+            peaks = []
+            for longest in only.unique().tolist():
+                own = (only.repeat(len(scales)) == longest).nonzero()[:, 0]
+                some = votes if len(own) == votes.shape[1] else votes[:, own.tolist()]
+                if longest:
+                    layers, lines = _peaks(some, side, max(first, across))
+                else:
+                    layers, lines = _peaks(some, side, first, least)
+                peaks.append((own[layers], lines))
+            layers, lines = map(torch.cat, zip(*peaks, strict=True))
             verdict = _judged(votes, layers, lines)
             whole, strip, steady, move = verdict.T
             rank = torch.maximum(whole, 0.7 * strip)
@@ -343,18 +392,22 @@ def _ridge(scale: Scale, device: torch.device, dtype: torch.dtype) -> Tensor:
 
 
 # ------------------------------------------------------------------ proposals
-def _peaks(votes: Tensor, scale: Scale) -> tuple[Tensor, Tensor]:
+def _peaks(
+    votes: Tensor, side: int, first: int, least: int | None = None
+) -> tuple[Tensor, Tensor]:
     """The strips whose sums stand out.
 
     Args:
         votes: ``(2, L, H, W)`` maps, see :class:`Ridges`.
-        scale: tiles and strips.
+        side: rows and columns of the tiles.
+        first: the shortest strips have ``2**first`` rows.
+        least: rows that a line must cross on the detector, or ``None`` for 60% of the
+            shortest strip.
 
     Returns:
         ``(N,)`` the layer that each strip is on, and ``(N, 4)`` its ends ``(x, y, x, y)``
         in bins, on the CPU.
     """
-    side = scale.tile
     _, layers, rows, columns = votes.shape
 
     def starts(size: int) -> list[int]:
@@ -373,7 +426,8 @@ def _peaks(votes: Tensor, scale: Scale) -> tuple[Tensor, Tensor]:
     # Four views of each tile, one for each quarter of the directions.
     shallow = shallow.mT
     views = torch.stack((steep, steep.flip(3), shallow, shallow.flip(3)), 2)
-    view, ends = _best_strips(views.flatten(0, 2), scale.first)
+    least = math.ceil(0.6 * 2**first) if least is None else least
+    view, ends = _best_strips(views.flatten(0, 2), first, least)
     flipped, turned = view[:, None] % 2 > 0, view[:, None] % 4 > 1
     ends[:, ::2] = torch.where(flipped, side - 1 - ends[:, ::2], ends[:, ::2])
     ends = torch.where(turned, ends[:, [1, 0, 3, 2]], ends)
@@ -381,12 +435,12 @@ def _peaks(votes: Tensor, scale: Scale) -> tuple[Tensor, Tensor]:
     return view // (4 * count), ends
 
 
-def _best_strips(views: Tensor, first: int) -> tuple[Tensor, Tensor]:
+def _best_strips(views: Tensor, first: int, least: int) -> tuple[Tensor, Tensor]:
     """The lines with the largest sums through every strip of ``(B, N, N)`` views, on the
     CPU: ``(M,)`` the view of each, and ``(M, 4)`` its ends."""
     side, device = views.shape[2], views.device
     near = torch.arange(_BLOCK**2, device=device)
-    lengths = _inverse_root_lengths(side, first, device, views.dtype)
+    lengths = _inverse_root_lengths(side, first, least, device, views.dtype)
     tables: dict[int, list[Tensor]] = {}
     most = _SUMMED_CPU if device.type == "cpu" else _SUMMED
     for some in views.split(max(most // side**2, 1)):
@@ -422,14 +476,13 @@ def _best_strips(views: Tensor, first: int) -> tuple[Tensor, Tensor]:
 
 @lru_cache(maxsize=16)
 def _inverse_root_lengths(
-    side: int, first: int, device: torch.device, dtype: torch.dtype
+    side: int, first: int, least: int, device: torch.device, dtype: torch.dtype
 ) -> tuple[Tensor, ...]:
-    """One over the root of the number of bins that each line crosses. Zero where that is
-    less than 60% of the shortest strip."""
+    """One over the root of the number of bins that each line crosses. Zero where these are
+    less than ``least``."""
     ones = torch.ones(1, side, side, device=device, dtype=dtype)
     counts = [sums[0, :1] for _, sums in radon_levels(ones, first)]
-    short = 0.6 * 2**first
-    return tuple(torch.where(n >= short, n.clamp_min(1).rsqrt(), 0.0) for n in counts)
+    return tuple(torch.where(n >= least, n.clamp_min(1).rsqrt(), 0.0) for n in counts)
 
 
 def _different(

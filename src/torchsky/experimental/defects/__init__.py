@@ -21,11 +21,14 @@ guess is.
 **How it works.** What can be told by arithmetic is told by arithmetic: a full well and its
 bleed, a column or a row that stands off its neighbours, a straight line of light. A small
 network finds what needs a learned shape, cosmic rays and single bad pixels, and each of its
-hits must be sharper than the stars on the same image. A trail is found from the sums of
-bounded votes along all lines, by a fast Radon transform. It must carry light over at least
-half of the chord that it cuts from the detector, and all limits rise with the level that
-random chords reach on the same image. Crosstalk is found by votes as well: each place where
-one amplifier is bright has one, of bounded size, on whether another one shows it.
+hits must be sharper than the stars on the same image. What differs from camera to camera is
+read from the image: where the wells are full, how often the noise throws a high value, and
+which share of the pixels is hit. A trail is found from the sums of bounded votes along all
+lines, by a fast Radon transform, first with and then without the pixels of stars and
+galaxies. It must carry light over at least half of the chord that it cuts from the detector,
+and all limits rise with the level that random chords reach on the same image. Crosstalk is
+found by votes as well: each place where one amplifier is bright has one, of bounded size, on
+whether another one shows it.
 
 **Conventions.** Positions are 0-indexed pixel centres, ``x`` along columns and ``y`` along
 rows. A mask is ``True`` for values to use. Brightness of a line is in units of the noise of
@@ -35,9 +38,8 @@ sums and fits along a line are done on the CPU, in double precision.
 :meth:`DefectNetwork.forward`, :func:`trail_light` and :meth:`Defects.restored` keep
 gradients.
 
-**Promotion needs**: a comparison with other finders of cosmic rays and trails in
-``torchsky-harness``, and a camera with thick detectors, with the network trained on its
-dark frames.
+**Promotion needs**: trials by others, on cameras that had no part in the making. The
+comparison with other finders of cosmic rays and trails is in ``torchsky-harness``.
 """
 
 from ._background import Amplifiers, Background

@@ -86,23 +86,18 @@ def bounded(x: Tensor, limit: float | Tensor) -> Tensor:
 
 
 # ------------------------------------------------------------------ full wells
-def saturation(
-    data: Tensor, good: Tensor, full: float, residual: Tensor
-) -> tuple[Tensor, Tensor]:
-    """Pixels at full well, and the same with the bleed that hangs together with them.
+def bleeding(core: Tensor, residual: Tensor) -> Tensor:
+    """Pixels at full well with the bleed that hangs together with them.
 
     Args:
-        data: ``(H, W)`` values.
-        good: ``(H, W)`` Boolean, ``True`` for the values to use.
-        full: value from which a well counts as full.
+        core: ``(H, W)`` Boolean, ``True`` for the full wells.
         residual: ``(H, W)`` data minus sky, in units of the noise.
 
     Returns:
-        Two ``(H, W)`` Boolean maps.
+        ``(H, W)`` Boolean.
     """
-    core = good & (data >= full)
     if not core.any():
-        return core, core
+        return core
     columns = torch.nonzero(core.any(0))[:, 0]
     wells = core[:, columns]
     bright = (residual[:, columns] > _BLEED) | wells
@@ -113,7 +108,7 @@ def saturation(
     hit.index_put_((run[wells], column), hit.new_ones(()))
     bleed = torch.zeros_like(core)
     bleed[:, columns] = bright & hit.gather(0, run.long())
-    return core, bleed | core
+    return bleed | core
 
 
 # ------------------------------------------------------------------ dead pixels
@@ -213,7 +208,7 @@ def bad_columns(
     sharp = narrower_than_stars(three, low, fwhm)
     sure = (three[..., 1] - high).clamp(max=6) * typical - typical**2 / 2
     counted = torch.where(sharp, ratio.maximum(sure.clamp(max=_SURE)), ratio)
-    runs = torch.stack(_best_run(torch.cat((ratio, counted)))).cpu()
+    runs = torch.stack(best_run(torch.cat((ratio, counted)))).cpu()
     table = torch.stack((counted, one, sharp, excess.expand_as(one))).cpu()
     flagged = torch.zeros_like(votes, dtype=torch.bool)
     found = []
@@ -238,7 +233,7 @@ def _adds(column: Column, before: Column) -> bool:
     return not (inside and abs(before.level) > FLAGGED)
 
 
-def _best_run(ratio: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+def best_run(ratio: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     """The interval of every column of ``(N, S, X)`` with the largest sum: that sum, its first
     row, and its last row plus one."""
     total = F.pad(ratio.cumsum(1), (0, 0, 1, 0))

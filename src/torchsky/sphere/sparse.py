@@ -1882,9 +1882,9 @@ class SparseHealpixMap:
         fv = float(fv_raw) if fv_raw is not None else float(_healpix.UNSEEN)
         ns_cov = hdr.get("NSIDECOV", hdr.get("NSIDE_COV"))
         legacy_hierarch = hdr.get("HIERARCH")
-        legacy_nside_cov = isinstance(
-            legacy_hierarch, str
-        ) and legacy_hierarch.lstrip().startswith("NSIDE_COV")
+        if not isinstance(legacy_hierarch, str):
+            legacy_hierarch = ""
+        legacy_nside_cov = legacy_hierarch.lstrip().startswith("NSIDE_COV")
         if ns_cov is None and legacy_nside_cov:
             _, _, ns_cov = legacy_hierarch.partition("=")
             ns_cov = ns_cov.strip()
