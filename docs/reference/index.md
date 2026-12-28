@@ -94,12 +94,14 @@ reference pages carry the contracts.
 | `torchsky.map.operators.stellar_photometry` | experimental | [reference](map-operators-stellar-photometry.md) |
 | `torchsky.map.operators.noise` | experimental | [reference](map-operators-noise.md) |
 | `torchsky.experimental.defects` | experimental | [reference](experimental-defects.md) |
+| `torchsky.experimental.galaxies` | experimental | [reference](experimental-galaxies.md) |
 | `torchsky.experimental.learned` | experimental | [reference](experimental-learned.md) |
 | `torchsky.experimental.matched` | experimental | [reference](experimental-matched.md) |
 | `torchsky.experimental.orbits` | experimental | [reference](experimental-orbits.md) |
 | `torchsky.experimental.psf` | experimental | [reference](experimental-psf.md) |
 | `torchsky.experimental.record` | experimental | [reference](experimental-record.md) |
 | `torchsky.experimental.render` | experimental | [reference](experimental-render.md) |
+| `torchsky.experimental.shapes` | experimental | [reference](experimental-shapes.md) |
 | `torchsky.experimental.telescopes` | experimental | [reference](experimental-telescopes.md) |
 | `torchsky.experimental.tiles` | experimental | [reference](experimental-tiles.md) |
 | `torchsky.experimental.trailed` | experimental | [reference](experimental-trailed.md) |

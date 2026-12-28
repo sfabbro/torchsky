@@ -387,6 +387,48 @@ The errors count the photon noise of the light that the record knows, and what [
 blur](#state-the-error-of-a-blur) moves of it. Gather the record about a sky that has your
 sources, `gather(exposures, target, sky=sky)`, so that their own light counts.
 
+### Fit Galaxies
+
+`measure` takes all light of a galaxy if you say how it is spread. `Shapes.sersic` makes the
+usual profiles, with a radius of zero for stars. Neighbours are solved together as before.
+
+```python
+# fragment: `record` as above; all others are one number for each source of a list
+from torchsky.experimental.shapes import Shapes
+
+shape = Shapes.sersic(radius, index, ratio, angle)  # arcsec; degrees from north to east
+light = record.measure("F277W", ra, dec, shape=shape)
+```
+
+`fit_galaxies` finds the places and the shapes too. It needs a list of places that are right
+to about the width of the blur. Each source gets one shape for all bands, and a flux in each.
+
+```python
+# fragment: `record`, `ra` and `dec` as above; `later` is the record of another date
+from torchsky.experimental.galaxies import fit_galaxies
+
+found = fit_galaxies(record, ["F200W", "F277W"], ra, dec)
+print(found.flux, found.error)  # (N, 2); the errors count what is not known of the shapes
+again = later.measure("F277W", found.ra_deg, found.dec_deg, shape=found.shape)
+```
+
+Stars need no mark, since their radius comes out near zero. How large and how concentrated
+galaxies are is learned from the list itself, and it decides for faint sources.
+
+List each galaxy once. On a sharp and deep map, `detect` finds the knots of a bright galaxy
+too, and the fit then shares its light among them.
+
+| Total light in Euclid's VIS, against JADES | 20 to 22 mag | 22 to 23 | 23 to 24 | 24 to 25 | 25 to 26 | 26 to 27 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `fit_galaxies` in VIS, Y, J and H together | +7 ± 9% | 0 ± 7% | +1 ± 6% | −1 ± 8% | 0 ± 9% | +6 ± 16% |
+| `fit_galaxies` in VIS alone | +9 ± 12% | +2 ± 11% | +1 ± 8% | −3 ± 9% | −1 ± 13% | +8 ± 16% |
+| Sersic fits of Euclid's catalogue | +8 ± 11% | −1 ± 7% | 0 ± 9% | −1 ± 10% | −3 ± 12% | +3 ± 25% |
+
+These are medians and half-widths that hold 68%, for galaxies without bright neighbours on
+3.7 square arcmin. All three use the same eight visits and the same places. In Y, J and H the
+light scatters as much as that of Euclid's template fits, except for galaxies brighter than
+23 mag. For these it scatters by 8 to 11%, and theirs by 4 to 11%.
+
 ### Fix Pointing, Gain and Background
 
 `calibrate` compares each exposure with a sky and corrects four numbers: the shift
