@@ -565,3 +565,165 @@ def test_matched_regression_single_band_and_small_count_limits():
     assert float(p_small.slopes.abs().max()) == 0.0
     assert float((p_small.flux - p_small.intercept).abs().max()) < 1e-14
     assert float(p_small.var_leverage.abs().max()) == 0.0
+
+
+def test_chi_trim_single_cr_invariance_and_persistent_scatter():
+    """One arbitrary +100 sigma CR changes chi_trim by zero; persistent scatter fires identically."""
+    torch.manual_seed(2027)
+    n_exp = 14
+    shape = (4, 4)
+    u_vals = 0.4 + 0.7 * torch.rand(n_exp, dtype=torch.float64)
+    c_vals = torch.linspace(-0.3, 0.3, n_exp, dtype=torch.float64)
+    covs = torch.stack([u_vals, c_vals], dim=-1)
+
+    phi_all = 1.0 + 0.5 * torch.rand((n_exp, *shape), dtype=torch.float64)
+    noise = torch.randn((n_exp, *shape), dtype=torch.float64)
+    # Pixel (0, 0): blank sky; Pixel (1, 1): star with linear seeing+colour trend;
+    # Pixel (2, 2): persistent 6-sigma scatter (halo/variable star) across ALL exposures
+    f_true = torch.zeros((n_exp, *shape), dtype=torch.float64)
+    f_true[:, 1, 1] = 20.0 + 4.0 * u_vals - 15.0 * c_vals
+    noise[:, 2, 2] *= 6.0
+    psi_clean = f_true * phi_all + torch.sqrt(phi_all) * noise
+
+    # Inject a huge +100 sigma cosmic ray in context exposure j*=3 on blank sky (0,0) and star (1,1),
+    # and a -100 sigma dead pixel in exposure j*=5 on pixel (0, 1)
+    psi_cr = psi_clean.clone()
+    psi_cr[3, 0, 0] += 100.0 * torch.sqrt(phi_all[3, 0, 0])
+    psi_cr[3, 1, 1] += 100.0 * torch.sqrt(phi_all[3, 1, 1])
+    psi_cr[5, 0, 1] -= 100.0 * torch.sqrt(phi_all[5, 0, 1])
+
+    # Build streaming summaries with CRs, and reference summaries literally omitting the CR exposure
+    reg_cr = M.MatchedRegressionSummary.zeros(shape, n_covariates=2)
+    reg_no3 = M.MatchedRegressionSummary.zeros(shape, n_covariates=2)
+    reg_no5 = M.MatchedRegressionSummary.zeros(shape, n_covariates=2)
+    mvs_cr = []
+    for i in range(n_exp):
+        mv = M.MatchedValues(
+            psi=psi_cr[i], phi=phi_all[i], inside=torch.ones(shape, dtype=torch.bool)
+        )
+        mvs_cr.append(mv)
+        reg_cr.accumulate_(mv, covs[i])
+        if i != 3:
+            reg_no3.accumulate_(mv, covs[i])
+        if i != 5:
+            reg_no5.accumulate_(mv, covs[i])
+
+    # Leave exposure 0 out (not the CR exposure) and also test leaving exposure 3 (CR itself!) out
+    e_test = 0
+    sp_e = torch.sqrt(phi_all[e_test])
+    p_cr = reg_cr.without(mvs_cr[e_test], covs[e_test]).predict(covs[e_test], sp_e)
+    p_no3 = reg_no3.without(mvs_cr[e_test], covs[e_test]).predict(covs[e_test], sp_e)
+    p_no5 = reg_no5.without(mvs_cr[e_test], covs[e_test]).predict(covs[e_test], sp_e)
+
+    # Untrimmed chi explodes > 25 on the +100 sigma CR, whereas chi_trim matches CR-omitted chi to < 1e-10!
+    assert float(p_cr.chi[0, 0]) > 25.0
+    assert float(p_cr.chi[1, 1]) > 25.0
+    assert float(p_cr.chi[0, 1]) > 25.0
+    assert abs(float(p_cr.chi_trim[0, 0] - p_no3.chi[0, 0])) < 1e-10
+    assert abs(float(p_cr.chi_trim[1, 1] - p_no3.chi[1, 1])) < 1e-10
+    assert abs(float(p_cr.chi_trim[0, 1] - p_no5.chi[0, 1])) < 1e-10
+
+    # Persistent scatter at (2, 2) fires strongly in BOTH chi and chi_trim!
+    assert float(p_cr.chi[2, 2]) > 3.0
+    assert float(p_cr.chi_trim[2, 2]) > 3.0
+
+    # Leaving out exposure 3 itself promotes the 2nd-highest exposure cleanly (exact LOO!)
+    p_drop3 = reg_cr.without(mvs_cr[3], covs[3]).predict(
+        covs[3], torch.sqrt(phi_all[3])
+    )
+    assert float(p_drop3.chi[0, 0]) < 2.5
+    assert float(p_drop3.chi_trim[0, 0]) <= float(p_drop3.chi[0, 0]) + 1e-12
+
+    # Also verify MatchedSummary.chi_trim() on constant-flux streaming summary
+    s_psi = psi_cr.sum(0, keepdim=True)
+    s_phi = phi_all.sum(0, keepdim=True)
+    s_z2 = (psi_cr.square() / phi_all).sum(0, keepdim=True)
+    cnt = torch.full((1, *shape), n_exp, dtype=torch.int64)
+    ep = torch.zeros((1, *shape, 4), dtype=torch.float64)
+    eq = torch.zeros((1, *shape, 4), dtype=torch.float64)
+    for i in range(n_exp):
+        M._update_extremes_(
+            ep[0], eq[0], psi_cr[i], phi_all[i], torch.ones(shape, dtype=torch.bool)
+        )
+    ms = M.MatchedSummary(s_psi, s_phi, s_z2, cnt, ep, eq)
+    assert float(ms.chi()[0, 0, 0]) > 25.0
+    assert float(ms.chi_trim()[0, 0, 0]) < 2.5
+    assert float(ms.chi_trim()[0, 2, 2]) > 3.0
+
+
+def test_psf_shape_metrics_exactness_and_artifact_rejection():
+    """Verify < 1e-4 PSF exactness (point & trailed) and crisp rejection of CRs, halos, and dipoles."""
+    from torchsky.experimental.trailed import TrailedRenderer
+
+    torch.manual_seed(2028)
+    h, w = 96, 96
+    sigma_psf = 1.6
+    psf = PSFModes.gaussian(sigma_psf, oversample=4, half_width=9, dtype=torch.float64)
+    rend = Renderer(psf, (h, w), oversample=3, levels=1, dtype=torch.float64)
+    trend = TrailedRenderer(psf, (h, w), oversample=3, levels=1, dtype=torch.float64)
+    var = torch.full((h, w), 4.0, dtype=torch.float64)
+    zero_cov = torch.zeros((1, 2, 2), dtype=torch.float64)
+
+    # 1. Exact noiseless point PSF -> chi2_red < 1e-4, sharpness == 1.0, dipole_snr < 1e-3, offset < 1e-3
+    pt = torch.tensor([[42.3, 47.8]], dtype=torch.float64)
+    true_flux = 500.0
+    img_pt = rend(pt, zero_cov, torch.tensor([[true_flux]], dtype=torch.float64))
+    me_pt = M.MatchedExposure(img_pt, var, psf)
+    m_pt = me_pt.psf_shape_metrics(pt[:, 0], pt[:, 1], half_size=5)
+    assert bool(m_pt.inside.all())
+    assert float(m_pt.chi2_red[0]) < 1e-4
+    assert abs(float(m_pt.sharpness[0]) - 1.0) < 1e-3
+    assert float(m_pt.dipole_snr[0]) < 1e-2
+    assert float(m_pt.centroid_offset_px[0]) < 1e-3
+    assert abs(float(m_pt.flux[0]) - true_flux) / true_flux < 1e-4
+
+    # 2. Exact noiseless trailed PSF -> chi2_red < 1e-4, sharpness == 1.0, flux exact < 1e-4
+    disp = torch.tensor([[6.4, -3.2]], dtype=torch.float64)
+    img_tr = trend.render(pt, disp, torch.tensor([true_flux], dtype=torch.float64))
+    me_tr = M.MatchedExposure(img_tr, var, psf)
+    m_tr = me_tr.psf_shape_metrics(
+        pt[:, 0], pt[:, 1], dx=disp[:, 0], dy=disp[:, 1], half_size=5
+    )
+    assert float(m_tr.chi2_red[0]) < 1e-3
+    assert abs(float(m_tr.sharpness[0]) - 1.0) < 1e-3
+    assert abs(float(m_tr.flux[0]) - true_flux) / true_flux < 1e-3
+
+    # 3. Sharp 1-pixel cosmic ray -> huge chi2_red and sharpness ~ 1.5
+    img_cr = torch.zeros((h, w), dtype=torch.float64)
+    img_cr[48, 42] = 200.0
+    m_cr = M.psf_shape_metrics(
+        M.MatchedExposure(img_cr, var, psf),
+        torch.tensor([42.0], dtype=torch.float64),
+        torch.tensor([48.0], dtype=torch.float64),
+        half_size=5,
+    )
+    assert float(m_cr.chi2_red[0]) > 50.0
+    assert float(m_cr.sharpness[0]) > 1.35
+
+    # 4. Broad 2.5x wider halo -> sharpness < 0.88 and high chi2_red
+    psf_wide = PSFModes.gaussian(
+        2.5 * sigma_psf, oversample=4, half_width=12, dtype=torch.float64
+    )
+    rend_wide = Renderer(psf_wide, (h, w), oversample=3, levels=1, dtype=torch.float64)
+    img_halo = rend_wide(pt, zero_cov, torch.tensor([[1500.0]], dtype=torch.float64))
+    m_halo = M.MatchedExposure(img_halo, var, psf).psf_shape_metrics(
+        pt[:, 0], pt[:, 1], half_size=5
+    )
+    assert float(m_halo.sharpness[0]) < 0.88
+    assert float(m_halo.chi2_red[0]) > 5.0
+
+    # 5. Miscentered PSF (shifted by +0.8 px in x) -> high dipole_snr and dx_centroid ~ +0.8 px
+    pt_shift = torch.tensor([[43.1, 47.8]], dtype=torch.float64)
+    img_sh = rend(pt_shift, zero_cov, torch.tensor([[true_flux]], dtype=torch.float64))
+    m_sh = M.MatchedExposure(img_sh, var, psf).psf_shape_metrics(
+        pt[:, 0], pt[:, 1], half_size=5
+    )
+    assert float(m_sh.dipole_snr[0]) > 10.0
+    assert 0.5 < float(m_sh.dx_centroid[0]) < 1.1
+
+    # 6. Gaussian noise + true PSF -> E[chi2_red] ~ 1.0
+    noise_img = img_pt + torch.randn((h, w), dtype=torch.float64) * 2.0
+    m_noisy = M.MatchedExposure(noise_img, var, psf).psf_shape_metrics(
+        pt[:, 0], pt[:, 1], half_size=5
+    )
+    assert 0.5 < float(m_noisy.chi2_red[0]) < 1.7

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import math
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import compress
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -312,3 +315,319 @@ def spread(grid: Tensor, rounds: int | None = None) -> Tensor:
 def nine(padded: Tensor) -> Tensor:
     """Every cell of a grid with a margin of one, and its eight neighbours, ``(GY, GX, 9)``."""
     return padded.unfold(2, 3, 1).unfold(3, 3, 1).flatten(-2)[0, 0]
+
+
+# ------------------------------------------------------------------ FITS sections & archive variance
+_SECTION_RE = re.compile(r"^\[\s*(\d+)\s*:\s*(\d+)\s*,\s*(\d+)\s*:\s*(\d+)\s*\]$")
+_AMPLIFIER_CARDS = ("DSEC", "TSEC", "AMPSEC")
+_BIAS_CARDS = ("BIASSEC", "BSEC")
+
+
+def parse_fits_section(
+    section: str, shape: tuple[int, int]
+) -> tuple[int, int, int, int]:
+    """Parse an IRAF/FITS 1-indexed inclusive section string ``'[x1:x2,y1:y2]'``.
+
+    Handles optional whitespace and reversed axis ordering (e.g. ``'[2080:33,4612:1]'``),
+    returning 0-indexed half-open Python bounds ``(y0, y1, x0, x1)`` clamped to ``shape``.
+    """
+    if not isinstance(section, str):
+        raise ValueError(f"FITS section must be a string, got {type(section).__name__}")
+    m = _SECTION_RE.fullmatch(section.strip())
+    if m is None:
+        raise ValueError(f"invalid FITS section string: {section!r}")
+    x1, x2, y1, y2 = (int(g) for g in m.groups())
+    if x1 < 1 or x2 < 1 or y1 < 1 or y2 < 1:
+        raise ValueError(f"FITS section indices must be >= 1, got {section!r}")
+    h, w = int(shape[0]), int(shape[1])
+    x0 = max(0, min(x1, x2) - 1)
+    x_end = min(w, max(x1, x2))
+    y0 = max(0, min(y1, y2) - 1)
+    y_end = min(h, max(y1, y2))
+    return y0, y_end, x0, x_end
+
+
+def _matching_sections(
+    header: Mapping[str, Any], prefixes: tuple[str, ...]
+) -> list[str]:
+    found: list[tuple[str, str]] = []
+    for k, v in header.items():
+        ku = str(k).strip().upper()
+        if any(ku == p or ku.startswith(p) for p in prefixes) and isinstance(v, str):
+            if _SECTION_RE.fullmatch(v.strip()) is not None:
+                found.append((ku, v))
+    found.sort(key=lambda item: item[0])
+    return [v for _, v in found]
+
+
+def parse_datasec_mask(
+    shape: tuple[int, int],
+    header: Mapping[str, Any] | None = None,
+    *,
+    section: str | Sequence[str] | None = None,
+    border_px: int = 0,
+    border_fwhm: float = 0.0,
+    fwhm_px: float = 0.0,
+    device: torch.device | str | None = None,
+) -> Tensor:
+    """Boolean ``(H, W)`` mask of illuminated detector pixels from FITS ``DATASEC``/``TRIMSEC``.
+
+    Pixels outside the illuminated data section(s), inside any ``BIASSEC``/``BSEC*`` overscan
+    region, or within ``guard = max(border_px, ceil(border_fwhm * fwhm_px))`` pixels of an
+    unilluminated boundary are set to ``False`` so matched filters never convolve overscan
+    steps.
+
+    When ``header`` contains neither ``DATASEC``/``TRIMSEC`` nor amplifier ``DSEC*``/``TSEC*``
+    cards (e.g. an already-trimmed archive image), the full ``(H, W)`` detector is treated as
+    illuminated and only the ``guard`` margin around detector edges is trimmed.
+    """
+    h, w = int(shape[0]), int(shape[1])
+    if h <= 0 or w <= 0:
+        raise ValueError(f"shape must be positive, got {shape}")
+    if border_px < 0 or border_fwhm < 0.0 or fwhm_px < 0.0:
+        raise ValueError("border_px, border_fwhm, and fwhm_px must be non-negative")
+    dev = torch.device(device) if device is not None else torch.device("cpu")
+
+    guard = max(int(border_px), int(math.ceil(float(border_fwhm) * float(fwhm_px))))
+
+    if section is not None:
+        sec_list = [section] if isinstance(section, str) else list(section)
+        if not sec_list:
+            raise ValueError("section sequence must be non-empty")
+        mask = torch.zeros((h, w), dtype=torch.bool, device=dev)
+        for s in sec_list:
+            y0, y1, x0, x1 = parse_fits_section(s, (h, w))
+            if y1 > y0 and x1 > x0:
+                mask[y0:y1, x0:x1] = True
+    elif header is not None:
+        upper = {str(k).strip().upper(): v for k, v in header.items()}
+        primary_boxes: list[tuple[int, int, int, int]] = []
+        for key in ("DATASEC", "TRIMSEC"):
+            val = upper.get(key)
+            if isinstance(val, str) and _SECTION_RE.fullmatch(val.strip()) is not None:
+                primary_boxes.append(parse_fits_section(val, (h, w)))
+        if primary_boxes:
+            y0 = max(b[0] for b in primary_boxes)
+            y1 = min(b[1] for b in primary_boxes)
+            x0 = max(b[2] for b in primary_boxes)
+            x1 = min(b[3] for b in primary_boxes)
+            mask = torch.zeros((h, w), dtype=torch.bool, device=dev)
+            if y1 > y0 and x1 > x0:
+                mask[y0:y1, x0:x1] = True
+        else:
+            amp_secs = _matching_sections(upper, ("DSEC", "TSEC"))
+            if amp_secs:
+                mask = torch.zeros((h, w), dtype=torch.bool, device=dev)
+                for s in amp_secs:
+                    y0, y1, x0, x1 = parse_fits_section(s, (h, w))
+                    if y1 > y0 and x1 > x0:
+                        mask[y0:y1, x0:x1] = True
+            else:
+                mask = torch.ones((h, w), dtype=torch.bool, device=dev)
+        for bsec in _matching_sections(upper, _BIAS_CARDS):
+            by0, by1, bx0, bx1 = parse_fits_section(bsec, (h, w))
+            if by1 > by0 and bx1 > bx0:
+                mask[by0:by1, bx0:bx1] = False
+    else:
+        mask = torch.ones((h, w), dtype=torch.bool, device=dev)
+
+    if guard > 0:
+        # Erode mask by `guard` pixels from every False pixel AND outer detector border
+        # using exact separable box erosion: a pixel stays True iff every pixel within
+        # Chebyshev distance `guard` inside [0, H) x [0, W) is True and not on outer edge.
+        k = 2 * guard + 1
+        padded = F.pad(
+            mask.to(torch.float32)[None, None], (guard, guard, guard, guard), value=0.0
+        )
+        eroded = -F.max_pool2d(-padded, kernel_size=k, stride=1)[0, 0]
+        mask = eroded > 0.5
+    return mask
+
+
+def parse_amplifier_spans(
+    shape: tuple[int, int],
+    header: Mapping[str, Any] | None = None,
+    *,
+    min_width: int = 32,
+) -> Amplifiers:
+    """Infer contiguous column spans ``((0, c1), (c1, c2), ..., (ck, W))`` from FITS header cards.
+
+    Inspects amplifier data-section cards (``DSEC*``, ``TSEC*``, ``AMPSEC*``) or ``NAMPS``
+    without hard-coding ``w // 2``. Falls back cleanly to ``((0, W),)`` when single-amplifier
+    or when cards do not define clean column-split amplifiers of at least ``min_width`` columns.
+    """
+    h, w = int(shape[0]), int(shape[1])
+    if w <= 0 or h <= 0:
+        raise ValueError(f"shape must be positive, got {shape}")
+    if header is None:
+        return ((0, w),)
+
+    upper = {str(k).strip().upper(): v for k, v in header.items()}
+    # Check amplifier data sections first (e.g. MegaCam DSECA / DSECB)
+    for prefix in _AMPLIFIER_CARDS:
+        secs = _matching_sections(upper, (prefix,))
+        if len(secs) >= 2:
+            boxes = [parse_fits_section(s, (h, w)) for s in secs]
+            # Collect unique column intervals (handling vertical splits with shared x-range)
+            x_ranges = sorted({(b[2], b[3]) for b in boxes if b[3] > b[2]})
+            if len(x_ranges) >= 2:
+                # Build contiguous column boundaries across [0, W] using midpoints between
+                # adjacent amplifier data sections (assigning any left/right overscan to its amp)
+                boundaries = [0]
+                valid = True
+                for i in range(len(x_ranges) - 1):
+                    left_end = x_ranges[i][1]
+                    right_start = x_ranges[i + 1][0]
+                    if right_start < left_end - 1:
+                        valid = False
+                        break
+                    split = (left_end + right_start) // 2
+                    if split - boundaries[-1] < min_width:
+                        valid = False
+                        break
+                    boundaries.append(split)
+                boundaries.append(w)
+                if valid and boundaries[-1] - boundaries[-2] >= min_width:
+                    return tuple(
+                        (boundaries[i], boundaries[i + 1])
+                        for i in range(len(boundaries) - 1)
+                    )
+
+    # Check explicit NAMPS card when all amplifiers share the detector width equally
+    namps_raw = upper.get("NAMPS")
+    if namps_raw is not None:
+        try:
+            namps = int(namps_raw)
+        except (TypeError, ValueError):
+            namps = 1
+        if namps >= 2 and w % namps == 0 and (w // namps) >= min_width:
+            step = w // namps
+            return tuple((i * step, (i + 1) * step) for i in range(namps))
+
+    return ((0, w),)
+
+
+def _clipped_variance_cells(ranked: Tensor) -> Tensor:
+    """Asymmetric upper-clipped median of per-cell archive variance samples ``(N, M)``.
+
+    Uses lower-tail spread ``med - q16`` (and falls back to upper-tail spread ``q84 - med``
+    when the lower half is flat, e.g. clamped background variance) so positive source Poisson
+    spikes are clipped away without biasing the sky variance estimate.
+    """
+    high = torch.isfinite(ranked).sum(1)
+    low = torch.zeros_like(high)
+    enough = high > int(ranked.shape[1] * _ENOUGH)
+
+    def quantile(share: float) -> Tensor:
+        place = low + (high - low - 1).clamp_min(0) * share
+        return ranked.gather(1, place.long()[:, None])[:, 0]
+
+    def rank(value: Tensor) -> Tensor:
+        return torch.searchsorted(ranked, value[:, None])[:, 0]
+
+    for _ in range(_ROUNDS):
+        middle = quantile(0.5)
+        spread_lo = (middle - quantile(_ONE_BELOW)).clamp_min(0.0)
+        spread_hi = (quantile(1.0 - _ONE_BELOW) - middle).clamp_min(0.0)
+        spread = torch.where(spread_lo > 0.0, spread_lo, spread_hi)
+        has_sp = spread > 0.0
+        upper = torch.where(
+            has_sp, middle + _ABOVE * spread, torch.full_like(middle, torch.inf)
+        )
+        lower = torch.where(
+            has_sp, middle - _BELOW * spread, torch.full_like(middle, -torch.inf)
+        )
+        high = torch.minimum(high, rank(upper)).clamp_min(1)
+        low = torch.minimum(rank(lower), high - 1)
+
+    middle = quantile(0.5)
+    known = enough & torch.isfinite(middle) & (middle > 0.0)
+    return torch.where(known, middle, torch.nan)
+
+
+def source_free_variance(
+    variance: Tensor,
+    *,
+    mask: Tensor | None = None,
+    amplifiers: Amplifiers | None = None,
+    cell: int = CELL,
+    stride: int = 2,
+    smooth: bool = True,
+) -> Tensor:
+    """Reconstruct smooth, strictly source-free background variance from an archive ``VARIANCE`` plane.
+
+    Pre-calibrated survey archives (Rubin/LSST, Euclid, HSC, JWST) include each pixel's own
+    source Poisson counts in ``VARIANCE``. Using that variance directly leaks source flux into
+    matched-filter denominators and biases photometry. This helper estimates the smooth
+    background + readout variance per amplifier in ``cell x cell`` blocks via asymmetric
+    upper-clipped medians (rejecting bright-star Poisson spikes cleanly) followed by 3x3
+    cell-median regularization and smooth per-amplifier interpolation.
+
+    Args:
+        variance: ``(H, W)`` archive variance map (floating-point).
+        mask: optional ``(H, W)`` Boolean, ``True`` for usable pixels.
+        amplifiers: optional column spans per amplifier (defaults to ``((0, W),)``).
+        cell: cell side in pixels (automatically clamped if image/amplifier is smaller).
+        stride: subsampling stride within each cell (``1`` or ``2``).
+        smooth: if ``True`` (default), bilinearly interpolate cell medians within each
+            amplifier; otherwise use nearest-cell values.
+
+    Returns:
+        ``(H, W)`` smooth source-free background variance matching ``variance.dtype`` and device.
+    """
+    if variance.ndim != 2 or not variance.is_floating_point():
+        raise ValueError("variance must be a 2D floating-point tensor")
+    if mask is not None:
+        if mask.shape != variance.shape:
+            raise ValueError("mask must match variance shape")
+        if mask.dtype != torch.bool:
+            raise TypeError("mask must be Boolean, True for usable pixels")
+    if cell < 8:
+        raise ValueError("cell must be at least 8")
+    if stride < 1:
+        raise ValueError("stride must be a positive integer")
+
+    h, w = int(variance.shape[0]), int(variance.shape[1])
+    amps = ((0, w),) if amplifiers is None else amplifiers
+    good = torch.isfinite(variance) & (variance > 0)
+    if mask is not None:
+        good = good & mask
+
+    var32 = variance.to(torch.float32)
+    fallback_val = float(var32[good].median().item()) if bool(good.any()) else 1.0
+
+    eff_cell = min(int(cell), h, min(last - first for first, last in amps))
+    eff_stride = min(int(stride), max(1, eff_cell // 4))
+    # Ensure cell is an integer multiple of stride so block reshaping is exact
+    eff_cell = max(eff_stride, (eff_cell // eff_stride) * eff_stride)
+    side = eff_cell // eff_stride
+    sample = slice(eff_stride // 2, None, eff_stride)
+
+    grids: list[Tensor] = []
+    for first, last in amps:
+        sub_v = var32[:, first:last]
+        sub_g = good[:, first:last]
+        vals = torch.where(sub_g[sample, sample], sub_v[sample, sample], torch.inf)
+        gy = max(1, math.ceil(sub_v.shape[0] / eff_cell))
+        gx = max(1, math.ceil(sub_v.shape[1] / eff_cell))
+        room = (0, gx * side - vals.shape[1], 0, gy * side - vals.shape[0])
+        vals = F.pad(vals, room, value=torch.inf)
+        cells = vals.view(gy, side, gx, side).permute(0, 2, 1, 3).flatten(2)
+        ranked = cells.flatten(0, 1).sort(1).values.cpu()
+        meds = _clipped_variance_cells(ranked).view(gy, gx)
+        grid = filled(meds, fallback_val).clamp_min(1e-12).to(variance.device)
+        grids.append(grid)
+
+    parts: list[Tensor] = []
+    for (first, last), grid in zip(amps, grids, strict=True):
+        size = (grid.shape[0] * eff_cell, grid.shape[1] * eff_cell)
+        if smooth:
+            full = F.interpolate(
+                grid[None, None], size=size, mode="bilinear", align_corners=False
+            )
+        else:
+            full = F.interpolate(grid[None, None], size=size, mode="nearest")
+        parts.append(full[0, 0, :h, : last - first])
+
+    out = torch.cat(parts, dim=1) if len(parts) > 1 else parts[0].contiguous()
+    return out.to(dtype=variance.dtype)

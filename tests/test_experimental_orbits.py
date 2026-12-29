@@ -451,3 +451,40 @@ def test_predict_kinematic_spherical_exp_map_and_gradcheck():
         )
 
     assert torch.autograd.gradcheck(kin_fn, (params,), eps=1e-5, atol=1e-4, rtol=1e-4)
+
+
+def test_observers_pv_icrs_mixed_ground_and_spacecraft():
+    """Verify heterogeneous per-exposure CFHT + Rubin + L2 Euclid spacecraft states."""
+    from torchsky.experimental.orbits import (
+        AU_M,
+        ObserverState,
+        observers_pv_icrs,
+        spacecraft_pv_icrs,
+    )
+
+    mjds = torch.tensor([60200.25, 60200.25, 60200.26, 60200.26], dtype=torch.float64)
+    # L2 spacecraft ~1.5e9 m (~0.01 au) anti-sunward offset from Earth geocentre
+    l2_offset_m = torch.tensor([1.5e9, 0.0, 0.0], dtype=torch.float64)
+    l2_vel_ms = torch.tensor([0.0, 300.0, 0.0], dtype=torch.float64)
+    euclid = spacecraft_pv_icrs(mjds[2], l2_offset_m, l2_vel_ms)
+    assert isinstance(euclid, ObserverState)
+
+    pos, vel, tt = observers_pv_icrs(
+        mjds,
+        ["cfht", "rubin", euclid, (euclid.pos_au, euclid.vel_au_per_day)],
+    )
+    assert pos.shape == (4, 3) and vel.shape == (4, 3) and tt.shape == (4,)
+
+    p_cfht, v_cfht, _ = observer_pv_icrs(mjds[0], site="cfht")
+    p_rubin, v_rubin, _ = observer_pv_icrs(mjds[1], site="rubin")
+    p_geo, v_geo, _ = observer_pv_icrs(mjds[2], site=None)
+
+    assert torch.allclose(pos[0], p_cfht, atol=1e-14)
+    assert torch.allclose(vel[0], v_cfht, atol=1e-14)
+    assert torch.allclose(pos[1], p_rubin, atol=1e-14)
+    assert torch.allclose(pos[2], p_geo + l2_offset_m / AU_M, atol=1e-14)
+    assert torch.allclose(pos[3], pos[2], atol=1e-14)
+    assert torch.allclose(vel[3], vel[2], atol=1e-14)
+
+    # Joint simultaneous CFHT + L2 Euclid baseline produces ~50" instantaneous parallax at 40 au!
+    assert abs(float((pos[2] - pos[0]).norm()) - 1.5e9 / AU_M) < 1e-4

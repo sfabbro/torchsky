@@ -44,7 +44,14 @@ gradients.
 comparison with other finders of cosmic rays and trails is in ``torchsky-harness``.
 """
 
-from ._background import Amplifiers, Background
+from ._background import (
+    Amplifiers,
+    Background,
+    parse_amplifier_spans,
+    parse_datasec_mask,
+    parse_fits_section,
+    source_free_variance,
+)
 from ._crosstalk import (
     Crosstalk,
     CrosstalkLight,
@@ -80,5 +87,9 @@ __all__ = [
     "find_defects_many",
     "link_trails",
     "measure_crosstalk",
+    "parse_amplifier_spans",
+    "parse_datasec_mask",
+    "parse_fits_section",
+    "source_free_variance",
     "trail_light",
 ]

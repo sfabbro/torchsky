@@ -31,6 +31,10 @@ This page is generated from the module source. Import these names from
     options:
       members:
         - Background
+        - parse_amplifier_spans
+        - parse_datasec_mask
+        - parse_fits_section
+        - source_free_variance
       heading_level: 3
       show_root_heading: false
       show_root_toc_entry: false

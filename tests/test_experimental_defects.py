@@ -2578,3 +2578,93 @@ def test_a_star_that_the_last_row_cuts_is_no_hit(fwhm, beyond):
         expose(light, 78), Detector(GAIN, math.inf), fwhm=fwhm, trails=False
     )
     assert flagged(found, QualityBit.COSMIC_RAY).sum() < 3
+
+
+def test_parse_datasec_mask_and_amplifiers():
+    from torchsky.experimental.defects import (
+        parse_amplifier_spans,
+        parse_datasec_mask,
+        parse_fits_section,
+    )
+
+    # MegaCam-style 4644x2112 with 32-px overscan on left/right and 32-px on top
+    shape = (4644, 2112)
+    hdr = {
+        "DATASEC": "[33:2080,1:4612]",
+        "DSECA": "[33:1056,1:4612]",
+        "DSECB": "[1057:2080,1:4612]",
+        "BSECA": "[1:32,1:4612]",
+        "BSECB": "[2081:2112,1:4612]",
+    }
+    assert parse_fits_section("[33:2080,1:4612]", shape) == (0, 4612, 32, 2080)
+    assert parse_fits_section("[2080:33,4612:1]", shape) == (0, 4612, 32, 2080)
+
+    mask_raw = parse_datasec_mask(shape, hdr)
+    assert mask_raw.shape == shape and mask_raw.dtype == torch.bool
+    assert not bool(mask_raw[:, :32].any())
+    assert not bool(mask_raw[:, 2080:].any())
+    assert not bool(mask_raw[4612:, :].any())
+    assert bool(mask_raw[:4612, 32:2080].all())
+
+    # With border_fwhm=2.5, fwhm_px=4.0 -> guard=10 px inside DATASEC
+    mask_guard = parse_datasec_mask(shape, hdr, border_fwhm=2.5, fwhm_px=4.0)
+    assert not bool(mask_guard[:, :42].any())
+    assert not bool(mask_guard[:, 2070:].any())
+    assert not bool(mask_guard[:10, :].any())
+    assert not bool(mask_guard[4602:, :].any())
+    assert bool(mask_guard[10:4602, 42:2070].all())
+
+    # Amplifier spans inferred from DSECA/DSECB without hard-coding w // 2
+    assert parse_amplifier_spans(shape, hdr) == ((0, 1056), (1056, 2112))
+    # Asymmetric 3-amplifier header
+    hdr3 = {
+        "DSECA": "[1:200,1:512]",
+        "DSECB": "[201:600,1:512]",
+        "DSECC": "[601:900,1:512]",
+    }
+    assert parse_amplifier_spans((512, 900), hdr3) == ((0, 200), (200, 600), (600, 900))
+    # Already-trimmed archive image (no DATASEC) falls back to full frame minus guard
+    mask_trim = parse_datasec_mask((200, 300), {}, border_px=5)
+    assert not bool(mask_trim[:5, :].any()) and not bool(mask_trim[:, -5:].any())
+    assert bool(mask_trim[5:195, 5:295].all())
+
+
+def test_source_free_variance_invariant_to_1000_sigma_star():
+    """Injecting a +1000 sigma star into raw counts must change bg_var at that pixel by < 1e-4."""
+    from torchsky.experimental.defects import source_free_variance
+
+    h, w = 512, 512
+    amps = ((0, 256), (256, 512))
+    yy, xx = grid(h, w)
+    # Smooth sky variance with amplifier step and spatial gradient
+    bg_var_true = torch.where(
+        xx < 256,
+        25.0 + 0.005 * yy + 0.004 * xx,
+        36.0 + 0.004 * yy - 0.003 * (xx - 256),
+    ).float()
+    gain = 1.6
+    rng = draw(901)
+    sky_noise = torch.randn((h, w), generator=rng) * bg_var_true.sqrt()
+    # Archive VARIANCE includes source + sky Poisson noise (clamped excess above sky)
+    var_before = bg_var_true + sky_noise.clamp_min(0.0) / gain
+
+    # Inject a +1000 sigma Moffat star at (y0=200, x0=120) directly into counts & archive VARIANCE
+    y0, x0 = 200, 120
+    sigma_here = float(bg_var_true[y0, x0].sqrt().item())
+    bright_star = star(
+        float(x0), float(y0), 1000.0 * sigma_here, 2.2, bg_var_true
+    ).float()
+    var_after = bg_var_true + (sky_noise + bright_star).clamp_min(0.0) / gain
+
+    sf_before = source_free_variance(var_before, amplifiers=amps, cell=128)
+    sf_after = source_free_variance(var_after, amplifiers=amps, cell=128)
+
+    # Raw archive variance jumped by > 10x on the star; source-free variance changes by < 1e-4!
+    assert float(var_after[y0, x0] / var_before[y0, x0]) > 10.0
+    rel_change = abs(float(sf_after[y0, x0] - sf_before[y0, x0])) / float(
+        sf_before[y0, x0]
+    )
+    assert rel_change < 1e-4, f"self-information leak: rel_change={rel_change:.2e}"
+    # Also accurately recovers the true smooth background variance across both amplifiers
+    rel_acc = ((sf_after - bg_var_true).abs() / bg_var_true).median().item()
+    assert rel_acc < 0.02
