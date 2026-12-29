@@ -69,6 +69,22 @@ _SCHEMAS: dict[str, str] = {
     ),
 }
 
+# These need a compiler with vector types (GCC or Clang).
+_SPECTRA_SCHEMAS: dict[str, str] = {
+    "spectra_hear": (
+        "(Tensor light, Tensor noise, Tensor mean, Tensor shapes, Tensor rest, Tensor odds, "
+        "Tensor sizes, Tensor steps, Tensor known) -> (Tensor guess, Tensor far)"
+    ),
+    "spectra_hear_backward": (
+        "(Tensor light, Tensor noise, Tensor mean, Tensor shapes, Tensor rest, Tensor odds, "
+        "Tensor sizes, Tensor steps, Tensor known, Tensor guess_grad, Tensor far_grad, "
+        "bool learn) "
+        "-> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)"
+    ),
+}
+if hasattr(_ext, "spectra_hear"):
+    _SCHEMAS |= _SPECTRA_SCHEMAS
+
 _PYTHON_SCHEMAS: dict[str, str] = {
     "_spectral_spin_map2alm_from_basis": "(Tensor q, Tensor u, Tensor ycp_t, Tensor ycm_t, float pixel_weight) -> (Tensor coeff_plus, Tensor coeff_minus)",
     "_spectral_spin_alm2map_from_basis": "(Tensor coeff_plus, Tensor coeff_minus, Tensor y_plus, Tensor y_minus, Tensor y_plus_m0, Tensor y_minus_m0) -> Tensor",

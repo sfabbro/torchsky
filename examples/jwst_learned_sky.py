@@ -18,7 +18,7 @@ The learned sky must leave less than the best of them in every filter.
 
 The cutouts come from MAST by HTTP range reads (``examples/_mast_cutout.py``): about
 125 MB are transferred once and 19 MB are cached. The blur of each filter is a public
-table of STScI, 1 MB each. Runtime about 30 s on CPU once they are cached.
+table of STScI, 1 MB each. Runtime about 60 s on CPU once they are cached.
 
 Data: JWST ERO programme 2736 (Pontoppidan et al. 2022, ApJL 936, L14), NIRCam
 products from MAST (STScI), public; acknowledge MAST and STScI. Blur tables: public

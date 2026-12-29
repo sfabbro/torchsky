@@ -729,6 +729,33 @@ a date this averages out.
 The exposures of one record count as sharing their error, because they often share their
 blur. Those of the two dates in `change` do not. The variance of a `Sky` leaves it out.
 
+### Join Sharp and Blurry Telescopes
+
+One record and one sky serve telescopes whose blurs differ by a large factor. Choose the
+target for the sharpest one, and give `gather` all exposures:
+
+```python
+# fragment: `euclid` and `wise` are lists of exposures; `target` has cells for Euclid's blur
+record = gather(euclid + wise, target)
+sky = infer(record, prior)
+flux = record.measure("WISE W1", ra, dec)
+image, variance = sky.image("WISE W1")  # on the cells of `target`, as for every band
+```
+
+A band whose blur covers many cells of the target gets wider ones, 2, 4, 8 ... times as wide
+and at least eight across its blur. Its sums and solves then cost as many times less: for
+WISE on Euclid's cells, 64 times. All reads mean the same and take places on the sky, or
+answer on the cells of the target.
+
+- **Where the maps are.** `record.bands` names all bands. The tensors `record.data`,
+  `record.weight` and `record.kernel` hold those of `record.own`, and `record.wider` is the
+  record of the others. A [`Sky`](../reference/experimental-record.md#torchsky.experimental.record.Sky)
+  is built alike.
+- **Records that you add.** The first exposure of a band sets its cells. So records of the
+  same telescopes on one target add up, as before.
+- **One size for all.** `gather(..., wider=False)` keeps every band on the cells of the
+  target. `fit_galaxies` needs that, since it fits one shape to all bands.
+
 ### Map a Survey in Tiles
 
 A target is flat, and the sky on it is made in one go. So a survey is made in parts.

@@ -76,6 +76,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other exposures explain them.
 - Example `jwst_supernova.py`: a supernova in GOODS-South, found and measured in twelve
   public JWST exposures of four dates.
+- `gather` (experimental) gives a band with a wide blur cells 2, 4, 8 ... times as wide as
+  those of the target, so WISE and Euclid, or JWST, share one record and one sky at the cost
+  of the sharp one. Reads mean the same. `Record.own` and `Record.wider` say where the maps
+  of a band are, and `gather(wider=False)` keeps one size. Guide: [Join Sharp and Blurry
+  Telescopes](../models/records.md#join-sharp-and-blurry-telescopes).
+- `Learned` (experimental) lets sharp telescopes say where the light of a far blurrier one is,
+  and corrects it with one exact solve through the blurry one's own blur. Guide: [A Solve
+  across Blurs](../models/learned-prior.md#a-solve-across-blurs).
+- `infer(record, Learned(), bands=["F150W"])` (experimental) answers for filters that no
+  exposure has seen. Guide: [Predict a Filter Without
+  Exposures](../models/learned-prior.md#predict-a-filter-without-exposures).
+- `Learned(redshifts=Redshifts(ra, dec, z))` (experimental) takes redshifts that are known from
+  elsewhere. Guide: [Say What Is Known of
+  Redshifts](../models/learned-prior.md#say-what-is-known-of-redshifts).
 - `torchsky.experimental.tiles` (experimental): `Tiles` cuts a survey into the pixels of a
   HEALPix grid. Its sky can be made in parts, on any number of machines, and joins without
   gaps or doubles. `open_exposures(..., device="meta")` reads only headers, which is enough
@@ -124,10 +138,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gather` (experimental) sums an exposure in the modes of its own blur: 36 exposures of JWST
   at seven roll angles take 1.8 seconds instead of 19.5. `infer`, `Record.change` and
   `Record.detect` are two to six times faster with that many kernels.
+- `Learned` (experimental) has new weights, taught on 262 public fields. Its rule now knows
+  kinds of spectra that move with redshift, and gives every filter cells that fit its blur. On
+  45 fields that no training has read, its squared error against the weights before is level
+  for JWST, Hubble and several exposures of Euclid. It is 3% lower for CFHT, 2 to 3% higher
+  for WISE, and 4% higher for one exposure of Euclid. A filter without exposures comes out
+  closer than before for CFHT, level for JWST, and 2 to 9% further off for Hubble, WISE and
+  Euclid.
 - `Learned` (experimental) states its errors by a new network, taught by how the sky answers
-  to a little more light and by exposures that it was not given. On 45 public fields that no
-  training has read, the stated variance of a cell is within a factor of two in 70% of all
-  cases (68% before), and for Euclid in 66% (56% before).
+  to a little more light and by exposures that it was not given. On the same fields the
+  stated variance of a cell is 0.8 to 1.2 times the real squared error in the median for JWST
+  and Hubble, below a signal-to-noise ratio of 50. It is within a factor of two in 65% of all
+  cases, and too small by up to a half for WISE.
 - `Learned` and `Around` (experimental) solve until nothing is left that would move a point
   source by more than 3% of its error. Most skies take 20 to 140 steps instead of 160, and a
   gradient through one takes a third of the memory.

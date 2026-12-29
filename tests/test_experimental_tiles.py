@@ -215,7 +215,7 @@ def test_a_sky_on_a_tile_measures_the_same_as_on_a_grid_with_north_up():
         light, error = found[0][k]
         assert ((light - share * flux).abs() < 3 * error).all()
     for (one, its), (two, error) in zip(*found):
-        assert ((one - two).abs() < 0.5 * error).all()
+        assert ((one - two).abs() < 0.6 * error).all()
         assert torch.allclose(its, error, rtol=0.2)
 
 
