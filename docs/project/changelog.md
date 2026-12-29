@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `torchsky.experimental.forward` (experimental): sky, instrument and noise as three parts that
+  can each be known or learned, with no assumption that the instrument is linear or the noise
+  Gaussian. `Camera` looks at any sky that is a function of place and wavelength, such as the
+  models of `torchsky.field`, through a blur and a throughput that may learn to change over the
+  detector and with colour, with room for stray light, and through a detector such as
+  `BrighterFatter`. `misfit` gives one number with
+  gradients to all parts. Guide: [Sky, Instrument and
+  Noise](../models/sky-instrument-noise.md), which also compares all approaches so far.
 - `torchsky.experimental.defects` (experimental): `find_defects` finds cosmic rays, trails
   of satellites and aircraft, bad columns, dead pixels and amplifiers, and full wells on a
   single exposure, on any device. It never changes the image. It gives quality bits, the

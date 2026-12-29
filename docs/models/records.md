@@ -5,6 +5,10 @@
     behaviour may change or disappear without a deprecation period, and no
     stable namespace re-exports it.
 
+A record is for an instrument that is linear, with a known blur and known noise. That is one
+of several approaches: [Sky, Instrument and Noise](sky-instrument-noise.md) has them all, and
+the goal beyond them.
+
 A **record** is everything that a set of exposures says about the sky, kept as a
 few maps. You gather it once. After that a fit, a coadd, a search for sources or
 a joint flux no longer opens the exposures, and costs the same for ten of them
