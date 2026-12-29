@@ -571,6 +571,49 @@ class MatchedRegressionPrediction:
     count: Tensor
 
 
+def _solve_sym_small(mat: Tensor, rhs: Tensor) -> Tensor:
+    """Fast vectorized solve ``mat @ x = rhs`` for symmetric PD ``mat`` of size ``d <= 3``."""
+    d = int(rhs.shape[-1])
+    if d == 1:
+        return rhs / mat[..., 0, 0:1].clamp(min=_PHI_EPS)
+    if d == 2:
+        a00 = mat[..., 0, 0]
+        a01 = mat[..., 0, 1]
+        a11 = mat[..., 1, 1]
+        det = (a00 * a11 - a01 * a01).clamp(min=_PHI_EPS)
+        r0 = rhs[..., 0]
+        r1 = rhs[..., 1]
+        return torch.stack(
+            [(a11 * r0 - a01 * r1) / det, (-a01 * r0 + a00 * r1) / det], dim=-1
+        )
+    if d == 3:
+        a00 = mat[..., 0, 0]
+        a01 = mat[..., 0, 1]
+        a02 = mat[..., 0, 2]
+        a11 = mat[..., 1, 1]
+        a12 = mat[..., 1, 2]
+        a22 = mat[..., 2, 2]
+        c00 = a11 * a22 - a12 * a12
+        c01 = a02 * a12 - a01 * a22
+        c02 = a01 * a12 - a02 * a11
+        c11 = a00 * a22 - a02 * a02
+        c12 = a01 * a02 - a00 * a12
+        c22 = a00 * a11 - a01 * a01
+        det = (a00 * c00 + a01 * c01 + a02 * c02).clamp(min=_PHI_EPS)
+        r0 = rhs[..., 0]
+        r1 = rhs[..., 1]
+        r2 = rhs[..., 2]
+        return torch.stack(
+            [
+                (c00 * r0 + c01 * r1 + c02 * r2) / det,
+                (c01 * r0 + c11 * r1 + c12 * r2) / det,
+                (c02 * r0 + c12 * r1 + c22 * r2) / det,
+            ],
+            dim=-1,
+        )
+    return torch.linalg.solve(mat, rhs[..., None]).squeeze(-1)
+
+
 def _regression_solve_and_rss(
     sum_phi: Tensor,
     sum_psi: Tensor,
@@ -610,13 +653,14 @@ def _regression_solve_and_rss(
         scales = sc_t.expand_as(x_bar).clamp(min=1e-6)
 
     diag_reg = (ridge_t * sphi[..., None] * (scales * scales)).clamp(min=_PHI_EPS)
-    mat = cov_xx + torch.diag_embed(diag_reg)
+    mat = cov_xx.clone()
+    mat.diagonal(dim1=-2, dim2=-1).add_(diag_reg)
 
     has_slopes = has & (count >= int(min_count_for_slopes))
     eye = torch.eye(d_cov, dtype=torch.float64, device=dev).expand_as(mat)
     mat_safe = torch.where(has_slopes[..., None, None], mat, eye)
     rhs_safe = torch.where(has_slopes[..., None], rhs, torch.zeros_like(rhs))
-    beta = torch.linalg.solve(mat_safe, rhs_safe[..., None]).squeeze(-1)
+    beta = _solve_sym_small(mat_safe, rhs_safe)
     beta = torch.where(has_slopes[..., None], beta, torch.zeros_like(beta))
 
     c_int = f0 - (beta * x_bar).sum(dim=-1)
@@ -846,6 +890,23 @@ class MatchedRegressionSummary:
         xe = self._as_cov_vec(covariates_e)
         sp_e = _to(sqrt_phi_e, dev, torch.float64)
 
+        if not bool((self.count > 0).any()):
+            sh = self.sum_phi.shape
+            zeros = torch.zeros(sh, dtype=torch.float64, device=dev)
+            ones = torch.ones(sh, dtype=torch.float64, device=dev)
+            return MatchedRegressionPrediction(
+                flux=zeros,
+                snr=zeros,
+                intercept=zeros,
+                slopes=torch.zeros((*sh, d_cov), dtype=torch.float64, device=dev),
+                chi=ones,
+                chi_trim=ones,
+                var_loo=ones,
+                var_leverage=zeros,
+                mean_covariates=xe.expand((*sh, d_cov)).clone(),
+                count=self.count,
+            )
+
         ridge_t = _as_tensor(ridge, torch.float64, dev)
         if ridge_t.ndim == 0:
             ridge_t = ridge_t.expand(d_cov)
@@ -921,7 +982,7 @@ class MatchedRegressionSummary:
         var_loo = torch.where(has, phi_e / sphi, torch.ones_like(phi_e)).clamp(
             0.0, float(var_loo_cap)
         )
-        inv_dx = torch.linalg.solve(mat_safe, dx[..., None]).squeeze(-1)
+        inv_dx = _solve_sym_small(mat_safe, dx)
         lev_quad = (dx * inv_dx).sum(dim=-1).clamp(min=0.0)
         var_lev = torch.where(
             has_slopes, phi_e * lev_quad, torch.zeros_like(phi_e)
