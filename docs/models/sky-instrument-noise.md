@@ -332,11 +332,13 @@ These exist, are tested alone, and have not yet been part of a fit of a real sky
 | `ccd_brighter_fatter` | charge that steers later charge | [`BrighterFatter`](../reference/experimental-forward.md#torchsky.experimental.forward.BrighterFatter) |
 | `GatedResidualOperator` | unknown dependence on a value and its neighbours, and on earlier frames | [`Residual`](../reference/experimental-forward.md#torchsky.experimental.forward.Residual), without earlier frames |
 | `NestedKernelPSF`, `ConditionedKernelPSF`, `LowRankChromaticPSF` | blurs learned with place, colour and time | `Camera(blur=...)` |
+| `map.field.chromatic.ChromaticPSFField` | one network for the blur of all bands, in units of \(\lambda / D\), so that its rings scale with colour by construction; mixed over the detector | not yet: it gives kernels, and needs a few lines to apply them |
+| `map.field.chromatic.SpectralSkyField` | a sky of maps times a smooth basis in log wavelength | not yet: it lives on a fixed grid |
 | `measure_psf`, `Optics` | measured blur of a camera, from its stars | `TableBlur` as a start |
 | `ccd_charge_transfer` | charge left behind on readout | not yet |
 | `IntegratedDetectorMoments`, `OneOverFRowNoise` | noise shared by pixels | not yet |
 
-They are in `torchsky.map.operators`, `torchsky.experimental.psf` and
+Those without a path are in `torchsky.map.operators`, `torchsky.experimental.psf` and
 `torchsky.experimental.optics`.
 
 ## Is the Bayesian Solve Justified?
