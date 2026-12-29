@@ -303,6 +303,112 @@ def test_stripes_of_the_readout_do_not_hide_hits_or_make_them():
     assert torch.allclose(turned.rate.mT, found.rate)
 
 
+# As Roman reads: a few reads alone at both ends, and long averages between them.
+UNEVEN = Readout(
+    tuple(
+        tuple(3.16 * read for read in reads)
+        for reads in ((1,), (2, 3), range(4, 14), range(14, 30), range(30, 34), (34,))
+    )
+)
+
+
+def test_weights_say_how_much_a_step_tells():
+    even = Readout.regular(6, READ)
+    x = exposure(even, (64, 64))[0]
+    d, u = ramps._steps(x, even), x[1:] > -torch.inf
+    weights = ramps._weights(d, u, torch.full((64, 64), NOISE**2), even)
+    assert weights.alone is None
+    x = exposure(UNEVEN, (64, 64))[0]
+    d, u = ramps._steps(x, UNEVEN), x[1:] > -torch.inf
+    weights = ramps._weights(d, u, torch.full((64, 64), NOISE**2), UNEVEN)
+    # the rate that fits best is the sum of the steps with these weights
+    fit = fit_ramps(x, UNEVEN, NOISE, level=torch.full((64, 64), SKY))
+    rate = (weights.together[:, None, None] * d).sum(0)
+    assert torch.allclose(rate, fit.rate, atol=2e-3)
+    assert weights.alone is not None
+    assert weights.alone.argmax() == 2 and float(weights.alone.sum()) == pytest.approx(
+        1.0
+    )
+
+
+def test_median_with_weights():
+    x = torch.tensor([[5.0, 1.0], [1.0, 2.0], [3.0, 9.0], [2.0, 7.0]])
+    use = torch.tensor([[True, True], [True, True], [True, True], [True, False]])
+    even = torch.full((4,), 0.25)
+    assert ramps._middle(x, use, even).tolist() == ramps._middle(x, use).tolist()
+    assert ramps._middle(x, use, torch.tensor([0.6, 0.1, 0.1, 0.2])).tolist() == [5, 1]
+    assert ramps._middle(x, use & False, even).tolist() == [0.0, 0.0]
+
+
+def test_steps_of_uneven_length_in_a_field_of_stars():
+    # The short steps are noisy and the long ones are not. That is no change of the light.
+    make = torch.Generator().manual_seed(2)
+    side, count = 512, 4000
+    y, x = torch.meshgrid(torch.arange(side), torch.arange(side), indexing="ij")
+    sky = torch.full((side, side), SKY)
+    at = side * torch.rand(2, count, generator=make)
+    flux = 3.0 / torch.rand(count, generator=make)
+    for a, b, f in zip(*at.tolist(), flux.clamp_max(3e3).tolist()):
+        near = tuple(slice(max(0, int(c) - 9), int(c) + 10) for c in (a, b))
+        r2 = (y[near] - a) ** 2 + (x[near] - b) ** 2
+        sky[near] += f * torch.exp(-r2 / 4.0) / 12.6
+    # hits at all times, on two pixels each
+    many, total = 600, sum(len(group) for group in UNEVEN.reads)
+    light = torch.zeros(total, side, side)
+    t = torch.randint(1, total, (many,), generator=make)
+    v, h = (torch.randint(0, side - 1, (many,), generator=make) for _ in range(2))
+    light[t, v, h] = light[t, v, h + 1] = 700.0
+    groups = exposure(UNEVEN, (side, side), sky=sky, light=light, seed=3)[0]
+    amplifiers = [(a, a + 128) for a in range(0, side, 128)]
+
+    found = find_jumps(groups, UNEVEN, NOISE, amplifiers=amplifiers)
+
+    hit = light.any(0)
+    assert float(found.hit[hit].float().mean()) > 0.97
+    beside = torch.nn.functional.max_pool2d(hit.float()[None], 3, 1, 1)[0] > 0
+    assert float(found.hit[~beside].float().mean()) < 1e-4
+    off = (found.rate - sky) / found.variance.sqrt()
+    assert 1.4826 * float(off[~hit].abs().median()) == pytest.approx(1.0, abs=0.02)
+    assert float((off[hit].abs() > 5.0).float().mean()) < 0.03
+
+
+def test_a_hit_late_in_a_long_average_is_in_the_step_before_as_well():
+    # Two of sixteen reads have the hit. That is four standard deviations in the step before.
+    make = torch.Generator().manual_seed(6)
+    v, h = (torch.randint(0, 255, (500,), generator=make) for _ in range(2))
+    light = torch.zeros(34, 256, 256)
+    light[27, v, h] = 700.0
+    found = find_jumps(exposure(UNEVEN, (256, 256), light=light)[0], UNEVEN, NOISE)
+    hit = light[27] > 0
+    assert not found.good[3, hit].any()
+    assert float(found.good[2, hit].float().mean()) < 0.2
+    off = (found.rate - SKY)[hit] / found.variance[hit].sqrt()
+    assert abs(float(off.median())) < 0.3
+
+
+def test_levels_of_the_readout_leave_the_sky_as_it_is():
+    # the level of a row is known worst in the shortest steps, and they say least about the sky
+    groups = exposure(UNEVEN, (256, 128))[0]
+    found = find_jumps(groups, UNEVEN, NOISE)
+    fit = fit_ramps(groups, UNEVEN, NOISE)
+    change = (found.rate - fit.rate).median(1).values
+    assert float(change.std() / fit.variance.sqrt().median()) < 0.02
+
+
+def test_a_telescope_that_moves_is_no_detector_that_drifts():
+    readout = Readout.regular(6, READ)
+    make = torch.Generator().manual_seed(8)
+    light = 40.0 * (torch.rand(16, 16, generator=make) < 0.2).float()
+    light = light.repeat_interleave(16, 0).repeat_interleave(16, 1)
+    moved = torch.stack([light.roll(8 * max(0, k - 3), 1) for k in range(6)])
+    groups = torch.poisson((SKY + moved) * READ, generator=make).cumsum(0)
+    groups = groups + NOISE * torch.randn(groups.shape, generator=make)
+    d, u = ramps._steps(groups, readout), groups[1:] > -torch.inf
+    noise2 = torch.full((256, 256), NOISE**2)
+    added = ramps._levelled(groups, u, noise2, readout, [(0, 256)])[2]
+    assert not added.share.any() and d.shape == (5, 256, 256)
+
+
 def test_wide_faint_light_is_found():
     readout = Readout.regular(12, READ)
     y, x = torch.meshgrid(torch.arange(200.0), torch.arange(200.0), indexing="ij")

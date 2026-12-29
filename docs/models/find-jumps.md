@@ -5,8 +5,8 @@
     may change or disappear without a deprecation period, and no stable
     namespace re-exports it.
 
-The detectors of JWST, Euclid and Roman are read many times while they collect light. The
-charge of a pixel climbs steadily, and a cosmic ray is a sudden step in it. If you have these
+The infrared detectors of JWST, Roman and Hubble's WFC3 are read many times while they collect
+light. The charge of a pixel climbs steadily, and a cosmic ray is a sudden step in it. If you have these
 reads, look for hits there and not on the finished image: a pixel that was hit keeps its rate
 from the time before and after the hit, and only its error grows.
 
@@ -73,7 +73,8 @@ assert found.hit.float().mean() < 1e-3
    noise, and is kept. A step that is off by more than five is of no use either way.
 4. **What the readout adds.** All pixels of a row that one amplifier reads are off together, by a
    different amount in each group. That is taken off step by step. The sky is the same in all
-   steps, so nothing of it goes with that.
+   steps, so nothing of it goes with that. Steps may be short or long, as on Hubble and Roman, and
+   each counts by what it tells about the rate.
 5. **Bright stars.** A telescope is never quite still, so the sides of a star get brighter and
    fainter from step to step by much more than their noise. By how much is measured on the steep
    places of the exposure: a hundredth to a fortieth of the contrast between neighbours in our
@@ -87,6 +88,9 @@ The fit has no other settings. `log_odds()` says how sure each step is, if you w
 stricter than even odds.
 
 ## Recipes
+
+`Readout` holds the times of all reads, group by group. The rest is the same for any telescope: groups
+in electrons that grow in a straight line, the noise of one read, and a mask of the groups to use.
 
 ### From the Files of JWST
 
@@ -121,6 +125,60 @@ NIRISS, NIRSpec and the guiders are read along the columns: give `rows="y"`. On 
 and the last group, and the first four after a reset, do not follow a steady rate. The pipeline
 marks them as not to be used, and so the mask above leaves them out.
 
+### From the Files of Hubble
+
+The `_ima.fits` files of WFC3's infrared detector hold all reads, already linear. They have the light since
+the first read, per second and divided by the flat field, and the last read comes first.
+
+```python
+# fragment: `flat` holds the flat field that the header names (PFLTFILE)
+import torch
+import torchfits
+
+from torchsky.experimental.ramps import Readout, find_jumps
+
+name = "ibaq03juq_ima.fits"
+times, groups, flags = [], [], []
+for hdu in range(5 * torchfits.read_header(name)["NSAMP"] - 4, 0, -5):
+    seconds = torchfits.read_header(name, hdu=hdu)["SAMPTIME"]
+    times.append((seconds,))
+    groups.append(torchfits.read(name, hdu=hdu)[5:-5, 5:-5] * seconds * flat)
+    flags.append(torchfits.read(name, hdu=hdu + 2)[5:-5, 5:-5].int())
+
+found = find_jumps(
+    torch.stack(groups),
+    Readout(tuple(times)),
+    20.0 / 2**0.5,  # the pipeline has the noise of the difference of two reads
+    mask=torch.stack(flags) & (4 | 32 | 256) == 0,  # bad, unstable, full
+    amplifiers=[(0, 507), (507, 1014)],
+)
+rate = found.rate / flat  # electrons per second, as in the `_flt.fits`
+```
+
+If the header says `BUNIT = 'COUNTS/S'`, no flat field was taken off, and the gain takes its place.
+
+### From the Files of Roman
+
+Each group is the average of the reads that `read_pattern` lists, one read every `frame_time` seconds.
+
+```python
+# fragment: `groups`, `noise` and `full` follow from the raw file and its reference files
+readout = Readout(tuple(tuple(n * frame_time for n in reads) for reads in read_pattern))
+usable = ~full
+usable[:-1] &= ~full[1:]  # it may have filled up half way through this average
+
+found = find_jumps(
+    groups,
+    readout,
+    noise,
+    mask=usable,
+    amplifiers=[(a, a + 128) for a in range(0, 4096, 128)],
+)
+```
+
+An average in which a pixel fills up half way is too low and still below the limit of the reference file. So
+the group before a full one is left out as well.
+
 ### Many Integrations
 
 Give all integrations of an exposure at once. Each is judged on its own, but they are counted
@@ -145,30 +203,84 @@ model and not from the data, and faint pixels are not biased low.
 
 ## Accuracy
 
-On 16 public exposures of JWST with three to five integrations of the same sky, the rate that each
-integration gives a pixel is judged by the others. These exposures also guided how the module works, so this
-is no blind test. The two methods of the pipeline of JWST
-([stcal](https://github.com/spacetelescope/stcal)) got the same groups. This is the mean of the eleven
-exposures of NIRCam and NIRISS on which the telescope stood still:
+In each comparison all methods got the same groups, and the steps that they keep were fitted in the same
+way. All numbers are in [torchsky-harness](https://github.com/astroai/torchsky-harness)
+(`docs/ramp-benchmarks.md` there).
+
+### Hubble and Roman, Blind
+
+The module was asked once about exposures that it had never seen, after which it was not changed.
+
+**Hubble.** Seven fields of WFC3's infrared detector, three equal exposures of each. The rate that one
+exposure gives a pixel is judged by the two others. The pipelines are Hubble's own (`calwf3`) and the
+likelihood fit of [stcal](https://github.com/spacetelescope/stcal).
+
+| Of a million pixels of the sky | `find_jumps` | Hubble's pipeline | Likelihood | No search |
+|---|---|---|---|---|
+| Rates more than 5σ too high | 97 | 393 | 225 | 3 282 |
+| Rates more than 5σ too low | 113 | 114 | 115 | 119 |
+| Variance that the search costs | 0.9% | 2.2% | 0.4% | |
+
+`find_jumps` leaves the fewest high rates on all seven. On two more fields the telescope moved between the
+exposures, and nothing can be said about any method.
+
+**Roman.** Ten exposures that the
+[Roman team simulated](https://spacetelescope.github.io/roman_notebooks/notebooks/ccs_simulations/ccs_simulations.html),
+with 5 to 15 averages of 1 to 16 reads. Their files say where the hits are. So the rate from the steps that a
+method keeps is compared with the one from all steps without a hit. The likelihood fit is the method of Roman's
+pipeline, and `cas22` the one that it had before.
+
+| Of a million pixels, rates that are too high / too low by more than | `find_jumps` | Likelihood | `cas22` | No search |
+|---|---|---|---|---|
+| 1σ | 46 / 23 | 59 / 122 | 168 / 170 | 4 047 / 0 |
+| 3σ | 15 / 10 | 19 / 34 | 41 / 39 | 4 043 / 0 |
+| 5σ | 4 / 8 | 11 / 10 | 22 / 23 | 4 032 / 0 |
+
+`find_jumps` has the fewest rates off by 1σ on all ten. On the five with 15 averages `cas22` has fewer that are
+off by 3σ and more, by 1 to 11 of a million.
+
+An earlier test, on 16 other fields of Hubble and six other exposures of Roman, showed that the module took all
+steps for equally long. That is repaired, and those exposures now give the same picture.
+
+### JWST
+
+On 16 public exposures with three to five integrations of the same sky, the rate that each integration gives a
+pixel is judged by the others. These exposures guided how the module works, so this is no blind test. This is
+the mean of the eleven exposures of NIRCam and NIRISS on which the telescope stood still, with the two methods
+of the pipeline of JWST (stcal):
 
 | Of a million pixels of the sky | `find_jumps` | Pipeline, two-point | Pipeline, likelihood | No search |
 |---|---|---|---|---|
-| Rates more than 5σ too high | 22 | 44 | 328 | 14 294 |
+| Rates more than 5σ too high | 22 | 44 | 328 | 14 293 |
 | Rates more than 5σ too low | 24 | 17 | 21 | 27 |
-| Pixels without a rate | 1 | 700 | 582 | 0 |
+| Pixels without a rate | 2 | 700 | 582 | 0 |
 | Variance that the search costs | 2.3% | 8.3% | 9.4% | |
-| Seconds for an integration of 512 × 2048 pixels, one core | 4.4 | 8.3 | 9.0 | |
 
 On seven of the eleven the two-point method leaves fewer high rates, by up to 21 of a million, and has a
 larger variance on all of them. On four exposures of MIRI the integrations differ by more than their noise
-whatever is done, and no method is better than the others on all of them. `find_jumps` takes three to nine
-times as long there. All numbers are in
-[torchsky-harness](https://github.com/astroai/torchsky-harness) (`docs/ramp-benchmarks.md` there).
+whatever is done, and no method is better than the others on all of them.
+
+### Time
+
+Seconds for one integration, on one core:
+
+| | `find_jumps` | Likelihood | The other one of the pipeline |
+|---|---|---|---|
+| JWST, 512 × 2048 pixels, mean of eleven exposures | 4.4 | 9.0 | 8.3 (two-point) |
+| Hubble, 1014 × 1014 pixels, 16 reads | 12.3 | 4.0 | 4.2 (`calwf3`) |
+| Roman, 1024 × 4096 pixels, 15 averages | 55.7 | 12.5 | 3.0 (`cas22`) |
+
+So a whole detector of Roman takes four minutes on one core. On MIRI's long ramps `find_jumps` takes three to
+nine times as long as the pipeline.
 
 ## Limits
 
-- **JWST only.** The method uses nothing that belongs to one detector, but it has not been tried on ramps
-  of Euclid, of Roman or of cameras on the ground.
+- **Where it was tried.** NIRCam, NIRISS and MIRI's imager on JWST, WFC3 on Hubble, and simulated ramps of
+  Roman. NIRSpec, the real Roman and cameras on the ground are still to come. Euclid
+  [fits its ramps on board](https://euclid.esac.esa.int/dr/q1/dpdd/le1dpd/dpcards/le1_nisprawframe.html), so
+  nobody on the ground has them.
+- **Pixels with much more noise than `read_noise` says.** Most of their steps look like hits, and the few that are
+  left can give any rate. No method treats them well. Mask them.
 - **Detectors that drift.** A rate that changes slowly over a ramp is taken off if it is the same share of the
   light in all pixels. On MIRI some of it is left, above all after a reset.
 - **What was there before the exposure.** The glow that a bright source leaves for the next exposures is no

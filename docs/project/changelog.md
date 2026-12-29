@@ -31,8 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `QualityBit.CROSSTALK` (64), for pixels that show light of another amplifier. It is one of
   `DEFAULT_ZERO_WEIGHT_BITS`, so `build_weight_product` gives such pixels no weight.
 - `torchsky.experimental.ramps` (experimental): `find_jumps` finds cosmic rays in the ramps of
-  detectors that are read many times without a reset, as those of JWST, and gives the rate of
-  each pixel from its clean steps, with its variance. A pixel that was hit keeps the rate of
+  detectors that are read many times without a reset, as those of JWST, Roman and Hubble's WFC3,
+  and gives the rate of each pixel from its clean steps, with its variance. A pixel that was hit keeps the rate of
   its other steps. How many jumps are chance is read from the same exposure. `fit_ramps` fits
   the rates only, with gradients. Guide: [Find Jumps in Ramps](../models/find-jumps.md).
 - `torchsky.experimental.telescopes` (experimental): `open_exposures` opens the calibrated

@@ -3,8 +3,8 @@
 Experimental: names, signatures and behaviour may change or disappear without a
 deprecation period. Nothing here is re-exported from a stable namespace.
 
-**Use.** Detectors of the near and mid infrared, as those of JWST, Euclid and Roman, are read
-many times without a reset. The charge of a pixel climbs steadily, and a cosmic ray is a sudden
+**Use.** Detectors of the near and mid infrared, as those of JWST, Roman and Hubble's WFC3, are
+read many times without a reset. The charge of a pixel climbs steadily, and a cosmic ray is a sudden
 step in it. :func:`find_jumps` takes the groups of one or more integrations and gives
 :class:`Jumps`: which steps between neighbouring groups are clean, how likely each one is to
 hold a hit, and the rate of each pixel from its clean steps alone, with its variance.
@@ -29,7 +29,8 @@ four things are read from the exposure itself:
   step, and full pixels lose charge to those around them. By how much is measured on the steep
   places of the image, and a steady drift of that size is no hit.
 - What the readout adds to whole rows of an amplifier is taken off step by step. The sky does not
-  change from one step to the next, so nothing of the sky goes with it.
+  change from one step to the next, so nothing of the sky goes with it. Steps may be short or long,
+  and each counts by what it tells.
 - Light that comes suddenly but is spread too thin to see in a pixel, as the wings of a snowball
   or a shower on MIRI, is searched for in wider and wider boxes.
 
@@ -37,7 +38,7 @@ four things are read from the exposure itself:
 integrations of ``N`` groups have ``N - 1`` steps each. Rates are in electrons per unit of time of
 :class:`Readout`. A mask is ``True`` for values to use.
 
-**Promotion needs**: trials on Euclid and Roman, and on whole programs of JWST.
+**Promotion needs**: trials on real ramps of Roman, and on whole programs of JWST.
 """
 
 from __future__ import annotations
@@ -71,7 +72,7 @@ _STEEP = (30.0, 60.0, 120.0)
 # four across the corners, all in standard deviations.
 _STRENGTH = (*(0.5 * k for k in range(16)), 8.0, 10.0, 13.0, 17.0, 25.0, 40.0, 80.0)
 _BESIDE, _ACROSS = (2.0, 3.0, 5.0, 10.0, 30.0, 100.0, 1000.0), (3.0, 10.0, 100.0)
-# And by the strongest earlier step of the same pixel.
+# And by the strongest earlier step of the same pixel, or the next one if a hit can be in both.
 _BEFORE = (10.0, 100.0, 1000.0)
 _KINDS = (len(_BESIDE) + 1) * (len(_ACROSS) + 1) * (len(_BEFORE) + 1)
 # Wide light is searched for in boxes of so many cells, on cells of so many pixels. It is left out
@@ -172,6 +173,14 @@ class Readout:
             torch.tensor(t, dtype=like.dtype, device=like.device)[:, None] for t in out
         )
         return a, b, c, d, e
+
+    def _places(self, like: Tensor) -> Tensor:
+        """``(n, 1)`` the middle of each step in time, from -1 for the first to 1 for the last."""
+        mean = [sum(r) / len(r) for r in self.reads]
+        middle = [(a + b) / 2 for a, b in zip(mean[:-1], mean[1:])]
+        t = torch.tensor(middle, dtype=torch.float64)
+        t = 2 * (t - t[0]) / (t[-1] - t[0]) - 1 if len(t) > 1 else t * 0
+        return _to(t, like.device, like.dtype)[:, None]
 
 
 class RampFit(NamedTuple):
@@ -336,13 +345,15 @@ def _from_above(d: Tensor, u: Tensor, diagonal: Tensor, beside: Tensor) -> Tenso
 
 
 def _from_below(d: Tensor, u: Tensor, diagonal: Tensor, beside: Tensor) -> Tensor:
-    """Starts with the lowest step and adds the next higher one for as long as they agree."""
+    """Starts with the lowest step and adds the next higher one if they agree."""
+    # if all have the same noise and one is too high, all that are higher are so as well
+    even = bool((diagonal.amax(0) < 1.01 * diagonal.amin(0)).all())
     order = torch.where(u, d, torch.inf).argsort(0)
     use = torch.zeros_like(u).scatter_(0, order[:1], True) & u
     todo = torch.arange(d.shape[1], device=d.device)
     for i in range(1, len(d)):
         k = order[i, todo]
-        there = u[k, todo]
+        there = u[k, todo]  # those that are not come last
         todo, k = todo[there], k[there]
         if not len(todo):
             break
@@ -351,8 +362,8 @@ def _from_below(d: Tensor, u: Tensor, diagonal: Tensor, beside: Tensor) -> Tenso
         more[k, at] = True
         s = _solve(d[:, todo], more, diagonal[:, todo], beside[:, todo])
         fine = (s.jump / s.error)[k, at] < _LEVEL - 1.0
-        todo = todo[fine]
-        use[k[fine], todo] = True
+        use[k[fine], todo[fine]] = True
+        todo = todo[fine] if even else todo
     return use
 
 
@@ -415,6 +426,37 @@ def _contrast(rate: Tensor) -> Tensor:
     return (light * beside.amax(0)).sqrt()
 
 
+class _Weights(NamedTuple):
+    """How much each step tells about the rate of a usual pixel, ``(n,)`` with a sum of one."""
+
+    alone: Tensor | None  # by its own noise. None if all steps have the same
+    together: Tensor  # in the best rate, with the noise that neighbours share
+
+
+def _weights(d: Tensor, u: Tensor, noise2: Tensor, readout: Readout) -> _Weights:
+    """Steps may be short or long, and averages of few or many reads."""
+    steps, read, light, read_off, light_off = readout._terms(
+        d.new_zeros((), device="cpu")
+    )
+    every = max(1, noise2.numel() // 100_000)
+    x, v = (a.flatten(1)[:, ::every].cpu() for a in (d, u))
+    seconds = (steps * v).sum(0)
+    rate = ((steps * v * x).sum(0) / seconds.clamp_min(1e-30))[seconds > 0]
+    a = float(rate.median().clamp_min(0.0)) if len(rate) else 0.0
+    r = float(noise2.flatten()[::every].median())
+    diagonal, beside = (
+        (p * r + q * a)[:, 0].double()
+        for p, q in ((read, light), (read_off, light_off))
+    )
+    c = torch.diag(diagonal) + torch.diag(beside, 1) + torch.diag(beside, -1)
+    best = torch.linalg.solve(c, torch.ones_like(diagonal))
+    alone, together = (
+        _to(w / w.sum(), d.device, d.dtype) for w in (1.0 / diagonal, best)
+    )
+    even = float(diagonal.max() / diagonal.min()) < 1.01
+    return _Weights(None if even else alone, together)
+
+
 def _shake(
     d: Tensor,
     u: Tensor,
@@ -422,6 +464,7 @@ def _shake(
     rate: Tensor,
     contrast: Tensor,
     readout: Readout,
+    weights: _Weights,
 ) -> Tensor:
     """``(M,)`` by how much each pixel changes from step to step, besides the noise.
 
@@ -434,7 +477,11 @@ def _shake(
         return out
     _, read, light, read_off, light_off = readout._terms(d)
     a = rate.clamp_min(0.0)
-    times = contrast / (read.mean() * noise2 + light.mean() * a).sqrt()
+    p = torch.full_like(d[:, 0], 1 / len(d)) if weights.alone is None else weights.alone
+    # the noise of a usual step, and how much a step differs from the mean of the others
+    usual = 1.0 / (read * noise2[None] + light * a).reciprocal().mean(0)
+    times = contrast / usual.sqrt()
+    apart = (1.0 + ((p**2).sum() - p**2) / (1.0 - p) ** 2)[:, None]
     classes = torch.bucketize(times, times.new_tensor(_STEEP), right=True)
     share = 0.0
     for c in range(1, len(_STEEP) + 1):
@@ -446,7 +493,7 @@ def _shake(
             s = _solve(
                 d[:, k], u[:, k], read * r + light * b, read_off * r + light_off * b
             )
-            others = contrast[k] ** 2 * len(d) / (len(d) - 1)
+            others = contrast[k] ** 2 * apart
             low, high = 0.0, 1.0
             for _ in range(12):
                 middle = (low + high) / 2
@@ -504,8 +551,7 @@ def _strengths(
         if len(d) > 2:
             # Or the pixel gets slower or faster as it and its neighbours fill.
             other = noise(k, _rate(x, v, diagonal, beside))
-            t = torch.linspace(-1, 1, len(d), dtype=d.dtype, device=d.device)[:, None]
-            t = t * _DRIFT * shake[k]
+            t = readout._places(d) * _DRIFT * shake[k]
             use = v
             for _ in range(2):
                 times = _drift(x, use, *other, t)
@@ -574,8 +620,13 @@ def _network(n: int) -> tuple[tuple[int, int], ...]:
     return tuple(out)
 
 
-def _middle(x: Tensor, use: Tensor) -> Tensor:
-    """:func:`_median` along the first axis. Few steps of many pixels are sorted all at once."""
+def _middle(x: Tensor, use: Tensor, weight: Tensor | None = None) -> Tensor:
+    """:func:`_median` along the first axis. Few steps of many pixels are sorted all at once.
+
+    With a weight for each step it is the first value with half of the weight at or below it.
+    """
+    if weight is not None:
+        return _weighted(x, use, weight)
     if len(x) > 64:
         return _median(x, use, 0)
     chunk = _CHUNK // 4 if x.device.type == "cpu" else x[0].numel()
@@ -591,12 +642,24 @@ def _middle(x: Tensor, use: Tensor) -> Tensor:
     return torch.cat(out).view_as(x[0])
 
 
+def _weighted(x: Tensor, use: Tensor, weight: Tensor) -> Tensor:
+    chunk = _CHUNK if x.device.type == "cpu" else x[0].numel()
+    out = []
+    for a, b in zip(x.flatten(1).split(chunk, 1), use.flatten(1).split(chunk, 1)):
+        value, order = torch.where(b, a, torch.inf).sort(0)
+        below = (b * weight[:, None]).gather(0, order).cumsum(0)
+        at = (below < 0.5 * below[-1:]).sum(0, keepdim=True).clamp_max(len(x) - 1)
+        middle = value.gather(0, at)[0]
+        out.append(torch.where(torch.isfinite(middle), middle, 0.0))
+    return torch.cat(out).view_as(x[0])
+
+
 class _Added(NamedTuple):
     """What the readout adds to the steps of one integration."""
 
     rows: Tensor  # (n, H, A) to each row of each amplifier
-    share: Tensor  # (n,) to each pixel, as a share of its rate
-    rate: Tensor  # (H, W)
+    share: Tensor  # (n,) to each pixel, as a share of its light
+    light: Tensor  # (H, W) above the sky
 
 
 def _steps(groups: Tensor, readout: Readout) -> Tensor:
@@ -611,64 +674,84 @@ def _take_off(
     for a, (first, last) in enumerate(amplifiers):
         d[..., first:last] -= added.rows[..., a, None]
     if added.share.any():
-        d -= added.share[:, None, None] * added.rate
+        d -= added.share[:, None, None] * added.light
     return d
 
 
 def _levelled(
     groups: Tensor,
     u: Tensor,
+    noise2: Tensor,
     readout: Readout,
     amplifiers: Sequence[tuple[int, int]],
-) -> tuple[Tensor, Tensor, _Added]:
-    """Steps without what the readout adds, their median, and what was taken off."""
+) -> tuple[Tensor, Tensor, _Added, _Weights]:
+    """Steps without what the readout adds, their median, what was taken off, and the weights."""
     d = _steps(groups, readout)
-    rate = _middle(d, u)
+    weights = _weights(d, u, noise2, readout)
+
+    def usual(d: Tensor) -> tuple[Tensor, Tensor]:
+        low = _middle(d, u)
+        if weights.alone is None:
+            return low, low
+        # One long step may tell more than all others, and it may be hit. Hits only add, so the
+        # lower one of both medians has none. The other one is even on both sides.
+        rate = _middle(d, u, weights.alone)
+        return rate, torch.minimum(rate, low)
+
+    rate, low = usual(d)
     n, height, _ = d.shape
-    added = _Added(d.new_zeros(n, height, len(amplifiers)), d.new_zeros(n), rate)
+    added = _Added(d.new_zeros(n, height, len(amplifiers)), d.new_zeros(n), low * 0)
     for _ in range(2 if n > 1 else 0):
         rows = [
             _median(d[..., a:b] - rate[:, a:b], u[..., a:b], -1) for a, b in amplifiers
         ]
         row = torch.stack(rows, -1)
-        # what all steps share is light of the sky
-        rows = added.rows + row - row.mean(0)
+        # what all steps share is light of the sky: the best rate of a row stays as it is
+        rows = added.rows + row - (weights.together[:, None, None] * row).sum(0)
         d = _take_off(_steps(groups, readout), added._replace(rows=rows), amplifiers)
-        share = added.share + _unsteady(d, u, rate)
-        added = _Added(rows, share, rate)
+        share = added.share + _unsteady(d, u, rate, low, weights.together)
+        added = _Added(rows, share, low - low.median())
         d = _take_off(_steps(groups, readout), added, amplifiers)
-        rate = _middle(d, u)
-    return d, rate, added
+        rate, low = usual(d)
+    return d, low, added, weights
 
 
-def _unsteady(d: Tensor, u: Tensor, rate: Tensor) -> Tensor:
+def _unsteady(
+    d: Tensor, u: Tensor, rate: Tensor, low: Tensor, weight: Tensor
+) -> Tensor:
     """``(n,)`` what every pixel has more or less in each step, as a share of its light."""
-    level = rate[::4, ::4].flatten()
+    # Pixels are sorted by the light of those beside them. A rate that is high by chance follows
+    # the steps that made it so, and with its own light that would look like a share.
+    p = F.pad(low[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+    beside = (p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:]) / 4
+    level, beside = rate[::4, ::4].flatten(), beside[::4, ::4].flatten()
     x, v = d[:, ::4, ::4].flatten(1) - level, u[:, ::4, ::4].flatten(1)
-    # Only where the light differs by more than noise. A rate that is high by chance would
-    # follow the steps that made it so.
-    noise = 1.4826 * _median(x.abs(), v, 1).median()
-    far = (level - level.median()).abs() > 4.0 * noise
+    noise = 1.4826 * (level - beside).abs().median()
+    far = (beside - beside.median()).abs() > 4.0 * noise
     if int(far.sum()) < 1000:
         return d.new_zeros(len(d))
-    some = level[far]
+    some = beside[far]
     cuts = torch.quantile(
         some[:: max(1, len(some) // 100_000)],
         torch.linspace(0.125, 0.875, 7, dtype=d.dtype, device=d.device),
     )
-    part = torch.where(far, torch.bucketize(level, cuts), 8)
+    part = torch.where(far, torch.bucketize(beside, cuts), 8)
     share = torch.bincount(part, minlength=9).to(d) / len(level)
     is_part = [part == k for k in range(9)]
     middle = torch.stack([_median(level, p, -1) for p in is_part])
     off = torch.stack([_median(x, p & v, 1) for p in is_part], 1)
     middle = middle - (share * middle).sum()
     slope = (share * middle * off).sum(1) / (share * middle**2).sum().clamp_min(1e-30)
-    return slope - slope.mean()
+    slope = slope - (weight * slope).sum()
+    # no detector has half as much again: the telescope moved, and nothing here is steady
+    return slope * (slope.abs().max() < 0.5)
 
 
-def _surroundings(z: Tensor) -> Tensor:
+def _surroundings(z: Tensor, readout: Readout) -> Tensor:
     """``(n, H, W)`` a number for how strong the pixels beside and across the corners are, and
-    how strong the pixel itself was in an earlier step: a strong hit leaves an afterglow."""
+    how strong the pixel itself was in an earlier step: a strong hit leaves an afterglow. A hit in
+    the middle of a group that is an average is in the step before that group and in the one after.
+    """
     p = F.pad(z[:, None], (1, 1, 1, 1), value=-torch.inf)[:, 0]
     rows = torch.maximum(p[:, :-2], p[:, 2:])
     beside = torch.maximum(
@@ -677,6 +760,11 @@ def _surroundings(z: Tensor) -> Tensor:
     across = torch.maximum(rows[..., 2:], rows[..., :-2])
     before = torch.full_like(z, -torch.inf)
     before[1:] = z[:-1].cummax(0).values
+    ends = [len(r) > 1 for r in readout.reads[1:-1]]
+    if any(ends):
+        shared = torch.tensor(ends, device=z.device)[:, None, None]
+        after = torch.where(shared, z[1:], -torch.inf)
+        before[:-1] = torch.maximum(before[:-1], after)
     out = torch.bucketize(beside, z.new_tensor(_BESIDE), right=True)
     for other, levels in ((across, _ACROSS), (before, _BEFORE)):
         out *= len(levels) + 1
@@ -791,7 +879,12 @@ def _inputs(
 
 
 def _fit(
-    d: Tensor, use: Tensor, noise2: Tensor, level: Tensor | None, readout: Readout
+    d: Tensor,
+    use: Tensor,
+    noise2: Tensor,
+    level: Tensor | None,
+    readout: Readout,
+    weight: Tensor | None = None,
 ) -> RampFit:
     """The rate of ``(n, M)`` steps. The noise of the light follows from a first fit, or ``level``."""
     _, read, light, read_off, light_off = readout._terms(d)
@@ -802,7 +895,7 @@ def _fit(
 
     if level is None:
         y = d.detach()
-        level = _rate(y, use, *noise(_middle(y, use)))
+        level = _rate(y, use, *noise(_middle(y, use, weight)))
     s = _solve(d, use, *noise(level))
     some = s.count > 0
     return RampFit(
@@ -845,7 +938,8 @@ def fit_ramps(
         a = None
         if level is not None:
             a = (level if level.ndim == 2 else level[k]).to(d).flatten()
-        fit = _fit(d.flatten(1), u.flatten(1), noise2.flatten(), a, readout)
+        weight = _weights(d.detach(), u, noise2, readout).alone
+        fit = _fit(d.flatten(1), u.flatten(1), noise2.flatten(), a, readout, weight)
         fits.append(RampFit(*(part.view(g.shape[1:]) for part in fit)))
     if groups.ndim == 3:
         return RampFit(*fits[0])
@@ -871,11 +965,13 @@ def find_jumps(
         readout: when the groups were read.
         read_noise: that of a single read in electrons, one number or ``(H, W)``.
         mask: groups to use, in the shape of ``groups`` or ``(H, W)``. Groups with a full well,
-            and all later ones, must be ``False``.
+            and all later ones, must be ``False``, and so must an average in which it fills up
+            half way.
         amplifiers: first and last (not included) column of each amplifier. All columns are one
             by default. With ``rows="y"`` they are rows.
-        rows: the axis along which the detector is read. It is ``"x"`` for NIRCam and MIRI and
-            ``"y"`` for NIRISS, NIRSpec and the guiders (``FASTAXIS`` of 2 or -2).
+        rows: the axis along which the detector is read. It is ``"x"`` for NIRCam, MIRI, Roman and
+            Hubble's WFC3, and ``"y"`` for NIRISS, NIRSpec and the guiders (``FASTAXIS`` of 2 or
+            -2).
 
     Raises:
         ValueError: if the shapes do not go together.
@@ -896,23 +992,25 @@ def find_jumps(
     seen, steps = [], usable[:, 1:] & usable[:, :-1]
     up = down = flipped = torch.zeros((), dtype=torch.float64)
     for g, u in zip(x, steps):
-        d, rate, added = _levelled(g, u, readout, ranges)
+        d, rate, added, weights = _levelled(g, u, noise2, readout, ranges)
         flat = d.flatten(1), u.flatten(1), noise, rate.flatten()
-        shake = _shake(*flat, _contrast(rate).flatten(), readout)
+        shake = _shake(*flat, _contrast(rate).flatten(), readout, weights)
         parts = [part.split(chunk, -1) for part in (*flat, shake)]
         z = [_strengths(a, b, c, e, f, readout) for a, b, c, e, f in zip(*parts)]
         z = torch.cat(z, 1).view_as(d)
-        around = _surroundings(z)
+        around = _surroundings(z, readout)
         up = up + _counts(z, u, around)
         down = down + _counts(-z, u, around)
-        flipped = flipped + _counts(-z, u, _surroundings(-z))
-        seen.append((z.clamp(-6e4, 6e4).to(torch.float16), around, added))
+        flipped = flipped + _counts(-z, u, _surroundings(-z, readout))
+        seen.append(
+            (z.clamp(-6e4, 6e4).to(torch.float16), around, added, weights.alone)
+        )
     # Beside a hit noise falls as often as it rises. Where neighbours share their noise, the image
     # upside down says how often they rise together.
     chances = _chances(up, torch.maximum(down, flipped)).to(x.device)
 
     out: list[tuple[Tensor, ...]] = []
-    for g, u, (z, around, added) in zip(x, steps, seen):
+    for g, u, (z, around, added, weight) in zip(x, steps, seen):
         z = z.to(torch.float32)
         at = torch.bucketize(z, z.new_tensor(_STRENGTH), right=True) - 1
         chance = chances[around.int(), at.clamp_min_(0)] * (z > 0)
@@ -925,7 +1023,7 @@ def find_jumps(
         d = _take_off(_steps(g, readout), added, ranges)
         flat = d.flatten(1), good.flatten(1), noise
         parts = [part.split(chunk, -1) for part in flat]
-        fits = [_fit(a, b, c, None, readout) for a, b, c in zip(*parts)]
+        fits = [_fit(a, b, c, None, readout, weight) for a, b, c in zip(*parts)]
         fit = RampFit(*(torch.cat(part).view(height, width) for part in zip(*fits)))
         odds = torch.logit(chance.clamp(3e-4, 1.0 - 3e-4)).clamp(-8.0, 8.0)
         odds = torch.where(u, odds, 0.0)
