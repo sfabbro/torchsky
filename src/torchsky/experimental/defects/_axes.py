@@ -51,6 +51,9 @@ _WIDER, _STARS = 1.3, 4.0
 # The median part must stand so many errors above the scatter of the rows. All but two of
 # the parts have at least the first share of its light, and at most the second.
 _LEAST, _EVEN = 10.0, (0.5, 2.0)
+# Where the readout leaves stripes, all parts of a row are off together. A trail is so many
+# times brighter than the scatter of whole rows.
+_STRIPES = 6.0
 # Lines that are fitted at most.
 _FITTED = 6
 # In the blue the flat field of a thinned detector has stripes along the rows. Those of
@@ -277,6 +280,7 @@ def _ridges(level: Tensor, box: int, most: int) -> list[tuple[int, int, float, f
     detector, the climb, the ratio of signal to noise, and how even the light is."""
     rows, part = level.shape[0], torch.arange(_PARTS)
     noise = MAD_TO_SIGMA * level.abs().nanmedian(0).values
+    least = _STRIPES * _stripes(level, noise)
     score = torch.nan_to_num(level / noise.clamp_min(1e-3))
     most -= most % _STEP
     climbs = torch.arange(-most, most + 1, _STEP)
@@ -298,11 +302,20 @@ def _ridges(level: Tensor, box: int, most: int) -> list[tuple[int, int, float, f
             break
         ranked = torch.nan_to_num(light[best]).sort().values
         ranked = ranked / ranked[(_PARTS - 1) // 2]
-        if ranked[2] > _EVEN[0] and ranked[-3] < _EVEN[1]:
+        bright = float(light[best].nanmedian()) > least
+        if bright and ranked[2] > _EVEN[0] and ranked[-3] < _EVEN[1]:
             row, steady = int(middle[best]), float(ranked[2])
             found.append((row, int(climbs[climb[best]]), float(ratio[best]), steady))
         ratio[(middle - middle[best]).abs() <= 3 * box] = 0
     return found
+
+
+def _stripes(level: Tensor, noise: Tensor) -> float:
+    """The scatter of whole rows of ``(H, P)`` levels that is more than chance, if each part
+    has its own ``(P,)`` noise."""
+    whole = MAD_TO_SIGMA * float(level.nanmedian(1).values.abs().nanmedian())
+    alone = MEDIAN * float(noise.nanmedian()) / math.sqrt(level.shape[1])
+    return math.sqrt(max(whole**2 - alone**2, 0.0))
 
 
 def _runs(
@@ -339,7 +352,9 @@ def _runs(
     place = (line[:, None] + above[climb]).clamp(0, many - 1)
     lit = (part >= first[:, None]) & (part < last[:, None])
     light = torch.where(lit, score.cpu()[place, part], torch.nan).nanmedian(1).values
+    stripes = _STRIPES * _stripes(level, noise) / float(noise.nanmedian())
     order = (light * (last - first).sqrt()).argsort(descending=True)
+    order = order[light[order] > stripes]
     # A line has light at other climbs too, so what counts is where its middle is.
     slope = climbs[climb] / parts
     middle = (first + last) / 2 - parts / 2

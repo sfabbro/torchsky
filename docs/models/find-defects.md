@@ -367,6 +367,18 @@ calibrated images may be off by 15 to 60 pixels, and then pieces are missed. A t
 fewer than three pieces is dropped when it leads to the spike of a bright star on a
 neighbour.
 
+### Search an Image From JWST
+
+Detectors that are read many times without a reset show a cosmic ray as a sudden step, so look
+for it there, with [`find_jumps`](find-jumps.md). `find_defects` then finds the bad columns, the
+dead pixels and the full wells of the image that comes out. No satellite crosses the view of a
+telescope so far from the Earth, so leave the search for trails out:
+
+```python
+# fragment: a rate image times its exposure time, in electrons
+found = find_defects(image, Detector(gain=1.0), mask=good, flat=flat, trails=False)
+```
+
 ### Work Through Many Exposures
 
 Give each core its own process with one thread: trails and rules do not gain from more.

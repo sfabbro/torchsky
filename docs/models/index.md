@@ -60,6 +60,7 @@ flowchart LR
 | Turn exposures of any telescopes into one sky with the least error, in all filters at once, or predict a filter that nobody has observed | [The Learned Prior](learned-prior.md) | [`Learned`](../reference/experimental-learned.md#torchsky.experimental.learned.Learned) |
 | Measure the PSF of a detector from the stars on its exposures | [Measure a PSF](measure-psf.md) | [`measure_psf`](../reference/experimental-psf.md#torchsky.experimental.psf.measure_psf) |
 | Find cosmic rays, satellite trails and bad pixels on a single exposure, and leave them out or model them | [Find Defects and Trails](find-defects.md) | [`find_defects`](../reference/experimental-defects.md#torchsky.experimental.defects.find_defects) |
+| Find cosmic rays in the ramps of an infrared detector, and fit the rate of each pixel | [Find Jumps in Ramps](find-jumps.md) | [`find_jumps`](../reference/experimental-ramps.md#torchsky.experimental.ramps.find_jumps) |
 | Fit a continuous multi-band sky model to images | [Fields](fields.md) | [`field.fit`](../reference/field.md#torchsky.field.fit), [`field.FieldObservation`](../reference/field.md#torchsky.field.FieldObservation) |
 | Forced photometry, star stamps, and pixel likelihoods without a global field | [Likelihoods](likelihoods.md) | [`GaussianLikelihoodFactor`](../reference/map-likelihood.md#torchsky.map.likelihood.GaussianLikelihoodFactor) |
 | Orient PSF kernels and separate source flux from uniform sky | [PSF conventions](psf-conventions.md) | — |

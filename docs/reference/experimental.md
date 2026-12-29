@@ -26,6 +26,7 @@ namespace `torchsky.experimental` unless the group text says otherwise.
 | `torchsky.experimental.matched` | experimental | [reference](experimental-matched.md) |
 | `torchsky.experimental.orbits` | experimental | [reference](experimental-orbits.md) |
 | `torchsky.experimental.psf` | experimental | [reference](experimental-psf.md) |
+| `torchsky.experimental.ramps` | experimental | [reference](experimental-ramps.md) |
 | `torchsky.experimental.record` | experimental | [reference](experimental-record.md) |
 | `torchsky.experimental.render` | experimental | [reference](experimental-render.md) |
 | `torchsky.experimental.telescopes` | experimental | [reference](experimental-telescopes.md) |

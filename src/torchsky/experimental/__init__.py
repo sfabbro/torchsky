@@ -22,6 +22,8 @@ Modules (imported on first access):
   light travel time, and ground/space observer positions and velocities.
 * :mod:`torchsky.experimental.psf`: the blur of an instrument measured from the stars on
   its exposures, finer than the pixels and changing over the detector.
+* :mod:`torchsky.experimental.ramps`: cosmic rays in the ramps of detectors that are read
+  many times without a reset, and the rate of each pixel from the reads that they spare.
 * :mod:`torchsky.experimental.record`: everything that a set of exposures says about
   the sky, kept as a few maps, with the fits, fluxes, detections and coadds that no
   longer need the exposures.
@@ -48,6 +50,7 @@ _MODULES = (
     "matched",
     "orbits",
     "psf",
+    "ramps",
     "record",
     "render",
     "telescopes",
@@ -77,6 +80,7 @@ if TYPE_CHECKING:
         matched as matched,
         orbits as orbits,
         psf as psf,
+        ramps as ramps,
         record as record,
         render as render,
         telescopes as telescopes,

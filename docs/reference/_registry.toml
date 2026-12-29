@@ -462,6 +462,13 @@ related = ["models/measure-psf.md", "models/records.md", "models/psf-conventions
 intro = "The blur of an instrument, measured from the stars on its exposures: finer than the pixels, changing over the detector where the stars show it, with its error at stars left out of the fit, and ready for a record."
 
 [[module]]
+name = "torchsky.experimental.ramps"
+slug = "experimental-ramps"
+tier = "experimental"
+related = ["models/find-jumps.md", "models/find-defects.md"]
+intro = "Ramps of detectors that are read many times without a reset, as those of JWST: which steps between the reads hold a cosmic ray, and the rate of each pixel from the clean ones, with its variance."
+
+[[module]]
 name = "torchsky.experimental.record"
 slug = "experimental-record"
 tier = "experimental"
