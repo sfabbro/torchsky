@@ -820,12 +820,14 @@ def unlisted_stars(model, sne, start, kinds, gaia, point, *, cfg, kw, log=log) -
     gaia, point = np.asarray(gaia, bool), np.asarray(point, bool)
     fit = sf.fit_population(model, sne, cfg=cfg, start_sne=start, log=log, use=own_latents(gaia, kinds, sne.v.device),
                             anchors={int(i): 0.0 for i in np.flatnonzero(gaia)}, **kw)  # fmt: skip
-    best = {}
-    for kind, z_grid in (("galaxy", cfg.z_grid), ("star", np.zeros(1))):
-        use = own_latents(np.full(gaia.size, kind == "star"), kinds, sne.v.device)
-        best[kind] = sf.redshift_profiles(model, sne, fit, z_grid=z_grid, tau_grid=cfg.tau_grid, use=use, **kw)  # fmt: skip
-    q_gal = np.minimum(best["galaxy"]["chi2_best"], best["galaxy"]["chi2_fit"])
-    return ~gaia & point & (best["star"]["chi2_best"] < q_gal)
+    every = np.ones(gaia.size, bool)
+    dev = sne.v.device
+    gal = sf.redshift_profiles(model, sne, fit, z_grid=cfg.z_grid, tau_grid=cfg.tau_grid, include_fit_tau=False,
+                               use=own_latents(~every, kinds, dev), **kw)  # fmt: skip
+    as_star, _ = sf.conditional_cells(model, sne, fit, z_grid=np.zeros(1), tau_grid=np.linspace(0.0, 1.2, 13),
+                                      use=own_latents(every, kinds, dev), **kw)  # fmt: skip
+    q_star = as_star.amin((1, 2)).cpu().numpy()
+    return ~gaia & point & (q_star < np.minimum(gal["chi2_best"], gal["chi2_fit"]))
 
 
 def jitter_templates(model, amp: float, seed: int, corr_ln: float = 0.3) -> None:
@@ -884,6 +886,25 @@ def source_summary(chi2, null, rows, ab, star, ref=None) -> dict[str, Any]:
         **{c: {"all": summ(cm), **{f"{lo:g}-{hi:g}": summ(cm & (ab >= lo) & (ab < hi)) for lo, hi in AB_BINS}}
            for c, cm in (("star", star), ("galaxy", ~star))},
     }  # fmt: skip
+
+
+def field_prior_redshifts(model, sne, fit, ab, galaxy, *, tau_grid, kw, use=None) -> dict[str, Any]:  # fmt: skip
+    """Redshifts of the `galaxy` atoms with training light under the prior the field itself teaches
+    (`population_prior`), from the fit's own templates and neighbours. z (N,): the fit's where the prior does not apply;
+    peak_probability (N,): nan there."""
+    import population_prior as pp
+    import spectral_fit as sf
+
+    zg = pp.log_z_grid()
+    chi2, w = sf.conditional_cells(model, sne, fit, z_grid=zg, tau_grid=tau_grid, use=use, **kw)  # fmt: skip
+    on = np.flatnonzero(np.asarray(galaxy, bool) & (sne.v != 0).any(1).cpu().numpy() & np.isfinite(ab))  # fmt: skip
+    t = torch.as_tensor(on, device=chi2.device)
+    r = pp.learn_prior(chi2[t], pp.cell_classes(w[t]), zg, np.asarray(ab)[on])
+    o = pp.redshifts(r["posterior"], zg)
+    z, peak = fit["z"].detach().cpu().numpy().copy(), np.full(len(ab), np.nan)
+    z[on], peak[on] = o["z"], o["peak_probability"]
+    return {"z": z, "peak_probability": peak, "n": int(on.size), "log_evidence": r["log_evidence"],
+            "p_z": r["p_z"].cpu().numpy(), "ab_edges": r["ab_edges"]}  # fmt: skip
 
 
 def matched_with_data(matches: dict[int, dict[str, float]], v: torch.Tensor) -> dict[int, dict[str, float]]:  # fmt: skip
@@ -1169,10 +1190,33 @@ def run_fit(a: argparse.Namespace) -> None:
             rec["specz_by_ab"] = specz_by_ab(rec["specz_per_atom"], ab)
             for line in _source_lines(arm, rec["by_source"], rec["specz_by_ab"]):
                 log(line)
+        extra: dict[str, np.ndarray] = {}
+        if (
+            a.field_prior and base != "learned_anchored"
+        ):  # its redshifts come from several fits
+            held0 = np.zeros(N, bool)
+            held0[list(stars_z0)] = True
+            fp = field_prior_redshifts(model, sne, fit, ab, ~held0, tau_grid=PopulationFitConfig().tau_grid, kw=kw,
+                                       use=use)  # fmt: skip
+            extra = {"z_field_prior": fp["z"], "peak_probability": fp["peak_probability"],
+                     "field_prior_p_z": fp["p_z"], "field_prior_ab_edges": fp["ab_edges"]}  # fmt: skip
+            sp = redshift_scores({i: float(fp["z"][i]) for i in matches}, matches) if matches else {}  # fmt: skip
+            pa = sp.get("per_atom", [])
+            sure = [q for q in pa if fp["peak_probability"][q["atom"]] > 0.9]
+            rec["field_prior"] = {"n": fp["n"], "log_evidence": fp["log_evidence"], "specz_per_atom": pa,
+                                  "specz": {k: v for k, v in sp.items() if k != "per_atom"},
+                                  "specz_by_ab": specz_by_ab(pa, ab), "specz_by_ab_sure": specz_by_ab(sure, ab),
+                                  "specz_offset_removed": offset_removed_scores(pa, ab)}  # fmt: skip
+            log(f"[field prior] {arm}: learned from {fp['n']} galaxies, ln evidence {fp['log_evidence'][0]:.1f} -> "
+                f"{fp['log_evidence'][-1]:.1f}")  # fmt: skip
+            for name, by in (("all", "specz_by_ab"), ("P > 0.9", "specz_by_ab_sure")):
+                log(f"[field prior] {arm} spec-z by AB, {name}: " + "; ".join(
+                    f"{k} n {v['n']} nmad {v['nmad']:.4f} out {v['outliers']:.1%} bias {v['bias']:+.3f}"
+                    for k, v in rec["field_prior"][by].items()))  # fmt: skip
         np.savez(res / f"fit_{arm}.npz", kept=kept, z=zs, tau=fit["tau"].detach().cpu().numpy(),
                  w=fit["w"].detach().cpu().numpy(), ab=ab, is_star=star,
                  fitted_as_star=split_star if shapes == "split" else np.zeros(N, bool),
-                 **{f"heldout_{k}": v for k, v in per_source.items()})  # fmt: skip
+                 **extra, **{f"heldout_{k}": v for k, v in per_source.items()})  # fmt: skip
         record["arms"][arm] = rec
         rec["specz_offset_removed"] = offset_removed_scores(rec["specz_per_atom"], ab)
         g = rec["specz"].get("galaxies", {})
@@ -1224,6 +1268,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repeat-weights", action="store_true",
                     help="fit: weigh each cell by its agreement with the same source in other frames (cell_consensus)")  # fmt: skip
     ap.add_argument("--workers", type=int, default=1, help="fit --repeat-weights: processes reading cells")  # fmt: skip
+    ap.add_argument("--field-prior", action="store_true",
+                    help="also score redshifts under a prior on (z, dust, mix) learned from the field (population_prior)")  # fmt: skip
     ap.add_argument("--star-z0", action="store_true",
                     help="fit: hold Gaia's astrometric stars at redshift 0 in every arm")  # fmt: skip
     ap.add_argument("--start-jitter", type=float, default=0.2,

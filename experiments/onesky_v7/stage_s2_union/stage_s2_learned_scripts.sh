@@ -16,7 +16,7 @@ for d in protocol_v2 test1_f6 test2_solver test3_spectra stage_s2_union test6_me
 done
 cp "$HERE"/run_stage_s2_spherex_learned_v*.sh "$HERE"/run_stage_s2_spherex_only_*.sh "$HERE"/run_stage_s2_imaging_learned_b*.sh "$DEST/"
 cp "$HERE"/filter_curves/*.par "$DEST/"  # measured broadband throughputs (FILTER_CURVE_DIR when flat)
-cp "$V7"/test3_spectra/published_templates_k*.json "$DEST/"  # starting spectra (published_templates.py)
+cp "$V7"/test3_spectra/published_templates_*.json "$DEST/"  # starting spectra (published_templates.py)
 cp "$HERE"/run_stage_s2_spherex_sources_*.sh "$HERE"/run_track_a_*.sh "$DEST/"  # track A run A2 onwards, scouting
 (cd "$DEST" && sha256sum ./*.py ./*.par ./*.json > scripts.sha256)
 echo "staged $(ls "$DEST"/*.py | wc -l) scripts in $DEST (commit $(git -C "$V7" rev-parse --short HEAD))"

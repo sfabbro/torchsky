@@ -497,6 +497,41 @@ def redshift_profiles(
     }
 
 
+def conditional_cells(
+    model: Any,
+    sne: SpectralNormalEq,
+    fit: dict[str, torch.Tensor],
+    *,
+    ln_lam: torch.Tensor,
+    d_ln_lam: torch.Tensor,
+    ref_rest: torch.Tensor | None,
+    z_grid: np.ndarray,
+    tau_grid: np.ndarray,
+    use: torch.Tensor | None = None,
+    budget: int = 1 << 26,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Every atom's chi2 (N, Z, T), up to a constant of its own, and best weights (N, Z, T, K) at each grid point of
+    (z, tau) with every other atom held at the fit; the input of `population_prior`. `use` as in `sweep`."""
+    dev, dt = sne.v.device, sne.v.dtype
+    kw = dict(ln_lam=ln_lam, d_ln_lam=d_ln_lam, ref_rest=ref_rest, l0=sne.l0, L=sne.L)
+    N, K = sne.n_atoms, model.K
+    zg, tg = _grid_points(np.asarray(z_grid), np.asarray(tau_grid), dt, dev)
+    shape = (len(z_grid), len(tau_grid))
+    chi2 = torch.empty((N, zg.numel()), dtype=dt, device=dev)
+    weights = torch.zeros((N, zg.numel(), K), dtype=torch.float32, device=dev)
+    with torch.no_grad():
+        s_grid = torch.cat([spectra(model, z, t, **kw) for z, t in zip(zg.split(256), tg.split(256))])  # fmt: skip
+        x = torch.einsum("nk,nkl->nl", fit["w"], spectra(model, fit["z"], fit["tau"], **kw))  # fmt: skip
+        h = sne.matvec(x) - sne.diag_matvec(x) - sne.v
+        nb = _batch_size(zg.numel(), K, sne.L, budget)
+        for mine, ks in _latent_groups(use, N, K, dev):
+            for a in torch.nonzero(mine).flatten().split(nb):
+                w, q = _cond_quadratic(sne, a, h[a], s_grid[:, ks])
+                chi2[a] = q
+                weights[a[:, None], :, ks[None]] = w.permute(0, 2, 1).to(weights.dtype)
+    return chi2.reshape(N, *shape), weights.reshape(N, *shape, K)
+
+
 def fit_population(
     model: Any,
     sne: SpectralNormalEq,

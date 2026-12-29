@@ -498,7 +498,7 @@ def test_published_start_and_stars_at_redshift_zero(tmp_path, monkeypatch):
     truth = tmp_path / "specz.json"
     truth.write_text(json.dumps({"objects": [
         {"ra": float(scene.ra[i]), "dec": float(scene.dec[i]), "z": float(z[i]), "row": i} for i in range(scene.n)]}))  # fmt: skip
-    T.main(["fit", *base, "--arms", "frozen+pub", "learned+pub", "frozen+split", "learned+split", "--star-z0", "--repeat-weights", "--rounds", "1", "--steps", "3",
+    T.main(["fit", *base, "--arms", "frozen+pub", "learned+pub", "frozen+split", "learned+split", "--star-z0", "--repeat-weights", "--field-prior", "--rounds", "1", "--steps", "3",
             "--specz-json", str(truth)])  # fmt: skip
     rec = json.loads((out / "scoreboard.json").read_text())
     kept = T._selection(out)["kept"]
@@ -521,5 +521,12 @@ def test_published_start_and_stars_at_redshift_zero(tmp_path, monkeypatch):
     assert t["frozen+pub"].shape == t["learned+pub"].shape
     assert not np.allclose(t["frozen+pub"], t["learned+pub"], rtol=1e-3)
     assert t["learned+split"].shape[0] == 7
+    for arm in ("frozen+pub", "learned+split"):
+        ft, fp = np.load(out / f"fit_{arm}.npz"), rec["arms"][arm]["field_prior"]
+        p, held = ft["peak_probability"], ft["fitted_as_star"] | star
+        assert fp["n"] == np.isfinite(p).sum() > 0 and not np.isfinite(p[held]).any()
+        assert np.array_equal(ft["z_field_prior"][held], ft["z"][held])
+        assert fp["log_evidence"][-1] > fp["log_evidence"][0]
+        assert sum(v["n"] for v in fp["specz_by_ab"].values()) >= 4
     for arm in ("learned+pub", "learned+split"):
         assert "better_than_ref" in rec["arms"][arm]["by_source"]["all"]

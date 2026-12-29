@@ -475,5 +475,19 @@ def test_each_atom_keeps_to_its_own_latents(blended):
     assert np.allclose(prof["chi2_fit"], free["chi2_fit"])
     # atom 1 sits at a grid redshift, and its fitted dust is tried there too
     assert prof["chi2_best"][1] <= prof["chi2_fit"][1] * (1 - 1e-9)
+    # the cells hold the same chi2, and the weights that reach it
+    zg = np.linspace(0.0, 1.9, 39)
+    q, wc = sf.conditional_cells(model, sne, fit, z_grid=zg, tau_grid=cfg.tau_grid, use=use, **kw)  # fmt: skip
+    p0 = sf.redshift_profiles(model, sne, fit, z_grid=zg, tau_grid=cfg.tau_grid, use=use, include_fit_tau=False, **kw)  # fmt: skip
+    assert np.allclose(q.amin((1, 2)), p0["chi2_best"], rtol=1e-9)
+    assert not wc[~use[:, None, None].expand(wc.shape)].any()
+    n, gz, gt = 6, 8, 1
+    with torch.no_grad():
+        s1 = sf.spectra(model, torch.tensor([zg[gz]]), torch.tensor([cfg.tau_grid[gt]]), l0=sne.l0, L=sne.L, **kw)  # fmt: skip
+        x = torch.einsum("nk,nkl->nl", fit["w"], sf.spectra(model, fit["z"], fit["tau"], l0=sne.l0, L=sne.L, **kw))  # fmt: skip
+        h = (sne.matvec(x) - sne.diag_matvec(x) - sne.v)[n]
+        x[n] = wc[n, gz, gt].double() @ s1[0]
+        direct = x[n] @ (sne.diag_matvec(x)[n] + 2.0 * h)
+    assert abs(float(direct) / float(q[n, gz, gt]) - 1) < 1e-5
     with pytest.raises(ValueError):
         sf.fit_population(model, sne, cfg=cfg, use=torch.zeros(N, K, dtype=torch.bool), **kw)  # fmt: skip
