@@ -134,7 +134,7 @@ def test_a_learned_sky_through_an_unknown_detector_with_a_noise_that_counts():
         wavelength,
         torch.ones(2),
         throughput=through,
-        detector=Residual(1.0),
+        detector=torch.nn.ModuleList([Residual(1.0)]),
         oversample=2,
     )
     camera.requires_grad_(True)
@@ -147,7 +147,7 @@ def test_a_learned_sky_through_an_unknown_detector_with_a_noise_that_counts():
         )
 
     misfit(sky, camera, counts, [e]).backward()
-    reached = [through.log_change, camera.detector.operator.gate, *sky.parameters()]
+    reached = [through.log_change, camera.detector[0].operator.gate, *sky.parameters()]
     assert all(p.grad is not None and bool(p.grad.any()) for p in reached[:2])
     assert any(p.grad is not None and bool(p.grad.any()) for p in reached[2:])
 
@@ -161,6 +161,14 @@ def test_the_record_and_masked_values_go_through_the_same_misfit():
     data[3, 4] = math.nan
     got = misfit(flat, {"red": predict}, Gaussian(), [replace(e, data=data)])
     assert float(got) == pytest.approx(0.5 * math.log(2 * math.pi * 0.04), abs=2e-3)
+    # a law for the whole exposure at once gives one number
+    whole = misfit(
+        flat,
+        predict,
+        lambda *a: Gaussian()(*a)[a[2].keep].sum(),
+        [replace(e, data=data)],
+    )
+    assert float(whole) == pytest.approx(float(got))
     with pytest.raises(ValueError, match="can be compared"):
         misfit(flat, predict, Gaussian(), [])
 
@@ -190,3 +198,29 @@ def test_a_filter_that_changes_over_the_field_and_a_ghost_from_outside():
     assert torch.allclose(plain, want.expand(SIZE, SIZE), atol=2e-4)
     both = Camera(wavelength, torch.ones(2), throughput=through, stray=ghost)(star, e)
     assert 5 < float((both - plain).max()) < 11
+
+
+def test_light_that_the_air_shifts_by_colour_and_an_airglow_behind_the_filter():
+    wavelength = torch.tensor([0.8, 1.25], dtype=DOUBLE)
+
+    def air(x, y, wavelength, e):  # pixels up the detector
+        return torch.zeros_like(x), 2.0 + 0 * y if wavelength > 1 else -1.0 + 0 * y
+
+    def glow(ra, dec, wavelength, time):
+        return torch.full_like(ra, 5.0 if wavelength > 1 else 0.0)
+
+    def fringes(x, y, wavelength, e):
+        return 1 + 0.1 * torch.cos(x) * (wavelength > 1)
+
+    e = exposure(PSFModes.gaussian(1.0))
+    sky, half = Static(blobs), torch.ones(2, dtype=DOUBLE)
+    alone = [Camera(w[None], half[:1])(sky, e) for w in wavelength]
+    got = Camera(wavelength, half, geometry=air)(sky, e)
+    want = (
+        alone[0][1:-4] + alone[1][4:-1]
+    ) / 2  # rows 2 to 28 look at 1 to 27 and 4 to 30
+    assert torch.allclose(got[2:-3], want, atol=1e-6)
+    dark = Static(lambda ra, dec, wavelength: torch.zeros_like(ra))
+    seen = Camera(wavelength, half, foreground=glow, throughput=fringes, oversample=1)
+    x = torch.arange(SIZE, dtype=DOUBLE)
+    assert torch.allclose(seen(dark, e)[7], 2.5 * (1 + 0.1 * torch.cos(x)))

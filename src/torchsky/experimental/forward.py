@@ -9,15 +9,19 @@ the noise is the law of the values about them:
 .. math::
 
     \\ell_e(p) = \\int\\!\\mathrm d\\lambda\\; T_e(p, \\lambda) \\int\\!\\mathrm d^2u\\;
-        K_e(u;\\, p, \\lambda)\\, s\\big(x_e(p - u), \\lambda, t_e\\big) + (g_e\\,s)(p) + b_e(p),
-    \\qquad \\mu_e = f_e(\\ell_e), \\qquad d_e \\sim P(\\,\\cdot \\mid \\mu_e).
+        K_e(u;\\, p, \\lambda)\\, (s + f)\\big(G_e(p - u, \\lambda), \\lambda, t_e\\big)
+        + (F_e\\,s)(p) + b_e(p),
+    \\qquad \\mu_e = D_e(\\ell_e), \\qquad d_e \\sim P(\\,\\cdot \\mid \\mu_e).
 
-The sky ``s`` depends on place, wavelength and time. The throughput ``T`` and the blur ``K``
-depend on the place on the detector and on wavelength together: a filter whose edges move over
-the field, vignetting, an error of the flat field and fringes are all in ``T``. Stray light
-``g``, such as a ghost, may come from anywhere on the sky. The detector ``f`` may be any map of the whole image, so
-a value may depend on its neighbours and need not grow in proportion to the light. The noise
-``P`` need not be Gaussian, nor of a size that is known.
+The sky ``s`` depends on place, wavelength and time, and so does the foreground ``f``, such as
+airglow, which passes the same filter. The rest is the instrument. ``G`` is where a pixel
+looks, which refraction by the air changes with colour. The throughput ``T`` and the blur
+``K`` depend on the place on the detector and on wavelength together: a filter whose edges
+move over the field, vignetting, an error of the flat field and fringes are all in ``T``. Far
+light ``F``, such as a ghost, may come from anywhere on the sky. The instrument's own light is
+``b``. The detector ``D`` may be any map of the whole image, so a value may depend on its
+neighbours and need not grow in proportion to the light. The noise ``P`` need not be
+Gaussian, nor of a size that is known.
 
 **Three contracts.** Each is a call, so a function or any ``torch.nn.Module`` will do:
 
@@ -49,7 +53,7 @@ other instruments. Judge every release on exposures that were kept out.
 of some hundred pixels. A point source has no brightness at a point: add its light to
 :meth:`Camera.light` with :mod:`torchsky.experimental.render`, before
 :meth:`Camera.respond`. No part here remembers earlier exposures, as persistence would need,
-and none models polarization.
+follows a motion within an exposure, or models polarization.
 
 **Promotion needs**: a fit to real exposures in which releasing a part lowers the misfit of
 exposures that were kept out, for at least the blur, the detector and the noise, recorded in
@@ -124,7 +128,10 @@ class NoiseModel(Protocol):
     def __call__(self, data: Tensor, expected: Tensor, exposure: Exposure, /) -> Tensor:
         """Minus the log of the probability of each value, ``(H, W)``, with its norm, so that
         a noise that is learned cannot win by growing. What it says of a value that
-        ``exposure.keep`` leaves out does not count, but it has to be finite."""
+        ``exposure.keep`` leaves out does not count, but it has to be finite.
+
+        A noise that pixels share gives one number for the whole exposure instead. So does one
+        that reads more than ``keep`` allows, such as a saturated value as a lower limit."""
         ...
 
 
@@ -281,7 +288,9 @@ class Throughput(nn.Module):
             torch.zeros(colours + 1, count), requires_grad=False
         )
 
-    def forward(self, x: Tensor, y: Tensor, wavelength_um: Tensor) -> Tensor:
+    def forward(
+        self, x: Tensor, y: Tensor, wavelength_um: Tensor, exposure: Exposure
+    ) -> Tensor:
         height, width = self.shape
         # beyond the edge a polynomial would run away: the value at the edge holds there
         along = (2 * x / max(width - 1, 1) - 1).clamp(-1, 1)
@@ -323,7 +332,7 @@ class BrighterFatter(nn.Module):
         self.log_coupling = nn.Parameter(logs.float(), requires_grad=False)
         self.electrons_per_unit, self.steps = float(electrons_per_unit), int(steps)
 
-    def forward(self, light: Tensor) -> Tensor:
+    def forward(self, light: Tensor, exposure: Exposure) -> Tensor:
         row, column = self.log_coupling.exp().to(light)
         there = light.clamp(min=0)
         rate = (there * self.electrons_per_unit / self.steps).expand(
@@ -351,7 +360,7 @@ class Residual(nn.Module):
         self.operator = GatedResidualOperator(hidden_channels=hidden)
         self.requires_grad_(False)
 
-    def forward(self, light: Tensor) -> Tensor:
+    def forward(self, light: Tensor, exposure: Exposure) -> Tensor:
         seen = (light / self.scale)[None, None]
         weight = self.operator.gate
         return self.operator(seen.to(weight))[0, 0].to(light) * self.scale
@@ -365,16 +374,24 @@ class Camera(nn.Module):
         transmission: ``(Q,)`` the share of the light that each of them stands for: the
             transmission of the filter times the width of the step. Only the ratios count.
         blur: a :class:`Blur` on cells of ``1 / oversample`` pixel, or ``None``.
+        geometry: gives how far, in pixels along x and y, the pixels at ``(x, y)`` look away
+            from where the WCS of the exposure says, at a wavelength: refraction by the air,
+            or tree rings.
         throughput: gives the throughput over ``transmission`` at detector pixels ``(x, y)``
             and a wavelength, such as :class:`Throughput` or the fringes of a chip. It is
             relative to what the calibration of the exposure has taken out already. With one
             instrument alone, its colour cannot be told from that of the sky.
+        foreground: a sky of its own that adds to the other before the blur and the filter,
+            such as airglow, whose lines make fringes in ``throughput``.
         stray: light that does not come through the blur, ``(H, W)``, such as ghosts. It is
             an :class:`InstrumentModel` itself, so it may read the sky far from the exposure,
             or hold a list of bright stars.
         background: gives what adds to the light of an exposure, ``(H, W)`` or a number.
         detector: a map from the light on the pixels to the expected values, both
-            ``(H, W)``, or ``None`` if they are the same. ``nn.Sequential`` joins several.
+            ``(H, W)``, or ``None`` if they are the same. An ``nn.ModuleList`` applies several
+            in turn.
+            Geometry, throughput and detector are given the exposure last, for what depends
+            on its time or on a code that is learned for it.
         oversample: cells per pixel. A :class:`TableBlur` brings its own.
         pixel_integrated: whether the blur holds the pixel already, so that it is not
             counted twice. A :class:`TableBlur` does.
@@ -390,10 +407,13 @@ class Camera(nn.Module):
         transmission: Tensor,
         *,
         blur: Blur | None = None,
-        throughput: Callable[[Tensor, Tensor, Tensor], Tensor] | None = None,
+        geometry: Callable[[Tensor, Tensor, Tensor, Exposure], tuple[Tensor, Tensor]]
+        | None = None,
+        throughput: Callable[[Tensor, Tensor, Tensor, Exposure], Tensor] | None = None,
+        foreground: SkyModel | None = None,
         stray: InstrumentModel[SkyModel] | None = None,
         background: Callable[[Exposure], Tensor | float] | None = None,
-        detector: Callable[[Tensor], Tensor] | None = None,
+        detector: nn.ModuleList | Callable[[Tensor, Exposure], Tensor] | None = None,
         oversample: int | None = None,
         pixel_integrated: bool | None = None,
         margin: int | None = None,
@@ -414,7 +434,8 @@ class Camera(nn.Module):
         if self.oversample < 1:
             raise ValueError("oversample must be one or more")
         self.pixel_integrated, self.margin = bool(pixel_integrated), int(margin or 0)
-        self.blur, self.throughput, self.stray = blur, throughput, stray
+        self.geometry, self.blur, self.throughput = geometry, blur, throughput
+        self.foreground, self.stray = foreground, stray
         self.background, self.detector = background, detector
         self.register_buffer("wavelength_um", wavelength_um)
         self.register_buffer("share", transmission / transmission.sum())
@@ -432,15 +453,20 @@ class Camera(nn.Module):
             for n in like.shape
         )
         y, x = torch.meshgrid(v.double(), u.double(), indexing="ij")
-        ra, dec = _as_wcs(exposure.wcs).pixel_to_world(x, y)
+        wcs = _as_wcs(exposure.wcs)
+        ra, dec = wcs.pixel_to_world(x, y)
         fine = {"spatial_x": _to(x * s, like.device, like.dtype)}
         fine["spatial_y"] = _to(y * s, like.device, like.dtype)
         total = like.new_zeros(x.shape)
         px, py = (_to(m, like.device, like.dtype) for m in (x, y))
         for wavelength, share in zip(self.wavelength_um, self.share, strict=True):
-            seen = _to(
-                sky(ra, dec, wavelength, exposure.time_mjd), like.device, like.dtype
-            )
+            if self.geometry is not None:
+                dx, dy = self.geometry(x, y, wavelength, exposure)
+                ra, dec = wcs.pixel_to_world(x + dx, y + dy)
+            seen = sky(ra, dec, wavelength, exposure.time_mjd)
+            if self.foreground is not None:
+                seen = seen + self.foreground(ra, dec, wavelength, exposure.time_mjd)
+            seen = _to(seen, like.device, like.dtype)
             if seen.shape != x.shape:
                 raise ValueError(
                     "a sky must return the shape of the places it is given"
@@ -450,7 +476,7 @@ class Camera(nn.Module):
                     seen, wavelength=wavelength, time_mjd=exposure.time_mjd, **fine
                 )
             if self.throughput is not None:
-                seen = seen * self.throughput(px, py, wavelength)
+                seen = seen * self.throughput(px, py, wavelength, exposure)
             total = total + share.to(like) * seen
         if self.margin:
             cut = slice(self.margin * s, -self.margin * s)
@@ -470,7 +496,12 @@ class Camera(nn.Module):
         """The values that this light is expected to give, with the background."""
         if self.background is not None:
             light = light + self.background(exposure)
-        return light if self.detector is None else self.detector(light)
+        if self.detector is None:
+            return light
+        steps = self.detector
+        for step in steps if isinstance(steps, nn.ModuleList) else (steps,):
+            light = step(light, exposure)
+        return light
 
     def forward(self, sky: SkyModel, exposure: Exposure) -> Tensor:
         return self.respond(self.light(sky, exposure), exposure)
@@ -538,7 +569,7 @@ def misfit(
         expected = look(sky, e)
         keep = e.keep & torch.isfinite(expected)
         each = law(e.data, torch.where(keep, expected, 0.0), e)
-        part = each[keep].sum()
+        part = each[keep].sum() if each.ndim else each
         total = part if total is None else total + part
         count += int(keep.sum())
     if total is None or count == 0:

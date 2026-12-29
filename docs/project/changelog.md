@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   can each be known or learned, with no assumption that the instrument is linear or the noise
   Gaussian. `Camera` looks at any sky that is a function of place and wavelength, such as the
   models of `torchsky.field`, through a blur and a throughput that may learn to change over the
-  detector and with colour, with room for stray light, and through a detector such as
+  detector and with colour, with room for ghosts, airglow and refraction by the air, and through a detector such as
   `BrighterFatter`. `misfit` gives one number with
   gradients to all parts. Guide: [Sky, Instrument and
   Noise](../models/sky-instrument-noise.md), which also compares all approaches so far.

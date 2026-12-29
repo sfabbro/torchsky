@@ -32,26 +32,35 @@ Two things follow for new code:
 
 ## The General Model
 
-The sky \(s\) depends on place, wavelength and time. An instrument turns it into the
-values that it is expected to record, in two steps, and the noise is the law of the values
-about them:
+Light is collected, the detector responds to it, and the noise is the law of the values about
+the result:
 
 \[
 \ell_e(p) = \int\!\mathrm d\lambda\; T_e(p, \lambda) \int\!\mathrm d^2u\;
-    K_e(u;\, p, \lambda)\, s\big(x_e(p-u), \lambda, t_e\big) + (g_e\,s)(p) + b_e(p),
-\qquad \mu_e = f_e(\ell_e),
+    K_e(u;\, p, \lambda)\, (s + f)\big(G_e(p-u, \lambda), \lambda, t_e\big) + (F_e\,s)(p) + b_e(p),
+\qquad \mu_e = D_e(\ell_e),
 \qquad d_e \sim P_e(\,\cdot \mid \mu_e).
 \]
 
-| Part | What it can hold | Linear in the sky |
+| Part | What it holds | What teaches it |
 |---|---|---|
-| Light \(\ell_e\) | throughput \(T\) and blur \(K\) that change over the detector, with colour and from one exposure to the next, geometry \(x_e\), stray light \(g\) from anywhere on the sky, background \(b\) | yes |
-| Detector \(f_e\) | brighter-fatter, saturation, non-linearity, crosstalk, persistence, and what nobody has written down | no |
-| Noise \(P_e\) | photon counts, read noise, errors in proportion to the light, heavy tails, noise shared by pixels | |
+| \(s\), sky | brightness over place, wavelength and time | the exposures |
+| \(f\), foreground | airglow, zodiacal light, moonlight: through the same optics and filter | the same field at other times |
+| \(G\), geometry | distortion, tree rings, refraction by the air, which depends on colour | dithers, stars of many colours |
+| \(T\), throughput | filter, vignetting, flat field, atmosphere, fringes, over place and wavelength together | the same stars at many places |
+| \(K\), blur | core, wings and pixel, over place and wavelength | stars at many offsets within a pixel |
+| \(F\), far light | ghosts, reflections: from anywhere on the sky | bright stars moved over the field |
+| \(b\), the instrument's own light | thermal glow, offsets | darks, many different fields |
+| \(D\), detector | brighter-fatter, saturation, crosstalk, charge transfer, persistence, and what nobody has written down | ramps, flats at many levels, two exposure times |
+| \(P\), noise | photon counts, read noise, errors in proportion to the light, heavy tails | repeated exposures |
 
-Version 7 below writes \(f\) into \(P\), because a detector acts on the light before the
-noise is known. The two forms are the same. They are apart here so that a detector can be
-exchanged without the noise.
+All parts but \(D\) are linear in the sky. Every part is a known start plus a change. The change
+can be nothing (fixed), a few numbers (fitted) or a free function shared by all exposures
+(learned). Version 7 below writes \(D\) into \(P\), because a detector acts on the light before the
+noise is known. The two forms are the same.
+
+If \(D\) is a straight line and every part is fixed, chi-square needs a few sums only, and the
+[record](#record-and-learned) is exact and much faster. Any other case needs the pixels.
 
 ## The Interfaces
 
@@ -67,9 +76,10 @@ contracts. Each is a call, so a function or any `torch.nn.Module` will do.
 [`misfit`](../reference/experimental-forward.md#torchsky.experimental.forward.misfit) joins
 the three into one number, with gradients to every part. It does not say how a sky is found.
 
-These contracts are a first version. The corrections that papers on blurs, faint wide light
-and precise photometry describe are being gathered into one general formulation, and the
-contracts will be settled against it.
+`Camera` has a place for each part of the general model: `geometry`, `throughput`, `blur`,
+`foreground`, `stray` for the far light, `background` and `detector`. Each takes a function or a
+module, and most are given the exposure, so they may depend on its time or on a code that is
+learned for it. These contracts are a first version and may still change.
 
 Every part starts at what is known about the instrument, and is frozen. `requires_grad_`
 releases it. Below, the blur and the couplings of a CCD are unknown to the model. It
@@ -160,11 +170,11 @@ them has been measured here on a ground-based mosaic.
 | Effect | Handled so far | Place in `Camera` |
 |---|---|---|
 | **Filter that varies over the field** | Not in main: one passband for each exposure. Version 7 writes it down. Only the unmerged SPHEREx work splits a detector by wavelength | `throughput`, a function of place **and** wavelength. [`Throughput`](../reference/experimental-forward.md#torchsky.experimental.forward.Throughput) learns a smooth one |
-| **Distorted pixels** | Smooth distortion of the header (SIP, TPV) in [WCS](../coordinates/index.md); given pixel areas in maps. The look-up tables of Hubble ACS are not read, and tree rings and edges of a chip are not modelled. A record turns the blur as at one point of an exposure | The WCS: any object with `pixel_to_world`, also a learned one. Every fine cell is placed by it. An area that the flat field has taken for sensitivity belongs in `throughput` |
+| **Distorted pixels** | Smooth distortion of the header (SIP, TPV) in [WCS](../coordinates/index.md); given pixel areas in maps. The look-up tables of Hubble ACS are not read, and tree rings and edges of a chip are not modelled. A record turns the blur as at one point of an exposure | `geometry`, or any WCS object with `pixel_to_world`. Every fine cell is placed by both. An area that the flat field has taken for sensitivity belongs in `throughput` |
 | **Vignetting** | The archive's flat field and weights. `find_defects` follows the light to a dark rim, for its noise only | `throughput`, the terms without colour. A pupil that is cut also changes the blur, which `TableBlur` may learn over the place |
 | **Ghosts** | Nowhere. `find_defects` only avoids taking one for a trail | `stray`, which is given the whole sky, since the light lands far from its source, often from outside the exposure. No model of one exists yet |
 | **Errors of the flat field** | One gain for each exposure in [`calibrate`](../reference/experimental-record.md#torchsky.experimental.record.calibrate). The field operator learned a gain for each pixel: it found the pattern of the NIRCam flat (correlation 0.40 to 0.50, where noise allows 0.56 to 0.67), and made faint pixels worse with 4 to 6 exposures of each | `throughput`: `Throughput` for the smooth part, a function that reads a map for the pixels |
-| **Fringes in red bands** | Nowhere as a model. `learn_background_templates` can take a fixed pattern out of the background | Lines of the night sky make them in the light that `background` gives. For sources they are in `throughput`, with wavelengths close enough to follow them |
+| **Fringes in red bands** | Nowhere as a model. `learn_background_templates` can take a fixed pattern out of the background | Lines of the night sky go in `foreground`, and the ripples of the chip in `throughput`; together they make the fringes. The wavelengths have to be close enough to follow them |
 
 Seen in real files so far: the long-wave flats of NIRCam differ between filters (correlation
 0.85 to 0.90), so one gain map for each detector is not enough; the flat of one NIRCam detector
@@ -366,8 +376,12 @@ exact solve exists. Until that test, treat the solve as a fast choice for linear
 3. A learned instrument that gets better as telescopes are added.
 4. Points and a continuous field in one sky, behind one interface. `Camera.light` and
    `Camera.respond` are apart so that the light of both can be added before the detector.
-5. A learned state for each exposure behind these interfaces, as in the field operator.
+5. A learned state for each exposure behind these interfaces, as in the field operator. The
+   parts are given the exposure, but nothing here makes such codes, and a blur is told the time
+   only.
 6. A model of a ghost or of fringes, or a filter that varies over the field, on a wide camera.
-7. Persistence, polarization or an interferometer in a fit with the others.
-8. A cost that suits a survey. `Camera` reads the sky many times for each pixel, and is for
+7. Trails, drift and moving sources behind these interfaces: `Camera` reads the sky at one time
+   for each exposure.
+8. Persistence, polarization or an interferometer in a fit with the others.
+9. A cost that suits a survey. `Camera` reads the sky many times for each pixel, and is for
    cutouts.
