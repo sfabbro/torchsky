@@ -46,7 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Stars, From Space](../models/measure-psf.md#few-stars-from-space).
 - `StarField(wavelength=)` takes the mean wavelength of the light of each star, and
   `MeasuredPSF.response_of(wavelength)` gives the blur for a source of another colour, such
-  as a galaxy whose shape is measured. Guide: [Measure a PSF](../models/measure-psf.md).
+  as a galaxy whose shape is measured. Without `Optics` the change with colour starts from a
+  blur whose width goes with a power of the wavelength that the stars give, so a few dozen
+  stars are enough. Guide: [Measure a PSF](../models/measure-psf.md).
 - `torchsky.experimental.crowded` (experimental): `measure_crowded` measures the blur where
   stars overlap. It finds the faint stars that a list lacks, fits all of them together, and
   measures the blur again without their light. Guide: [Crowded

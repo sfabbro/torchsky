@@ -193,8 +193,9 @@ red = psf.response_of(0.78)  # `psf.response` is that of the mean star, `psf.wav
 
 It is the mean over the spectrum times the passband, counted in photons. The change with
 wavelength is one more table, the same over the whole detector. With `Optics` it starts from
-what diffraction says, and few stars are enough. With another start the stars alone tell it,
-which takes many of them, of different colours.
+what diffraction says. With another start it is that of a blur whose width goes with a power
+of the wavelength, about 1 behind a mirror in space and −0.2 in air. The stars give the power,
+and what the change has beyond it.
 
 In a simulated wide filter the size of the PSF for a source of a mean wavelength about 12% below the
 middle, at the middle and 12% above it is wrong by
@@ -207,7 +208,24 @@ middle, at the middle and 12% above it is wrong by
 On 260 images of stars in the visible camera of Euclid that the fits did not use, with
 wavelengths from Gaia's colours and about 15 stars per fit, a PSF without colour was too
 wide for blue stars and too narrow for red ones. With wavelengths and the optics that trend
-went away. With wavelengths and a round start it stayed: 15 faint stars are too few to tell it.
+went away. With wavelengths and a round start a half of it was left.
+
+What this means for weak lensing was simulated with a mirror of 1.2 m, a filter from 0.53 to
+0.92 micron, real spectra of stars and galaxies, and galaxies with a half-light radius of 0.25
+arcsec. The error of the measured shear, as a share of it, without noise in the galaxies (root
+mean square over three places in each of three fields where stars gave the PSF):
+
+| PSF | For a red galaxy (elliptical at redshift 0.8) | For galaxies of the stars' colour |
+|---|---|---|
+| Known, that of the mean star | 2.2% | up to 0.2% |
+| Known, for the wavelength of the galaxy | 0.01% | 0.01% |
+| From 60 stars, without wavelengths | 2.5% | 0.5% |
+| From 60 stars, with them, round start | 0.25% | 0.13% |
+| From 60 stars, with them, start from the optics | 0.19% | 0.09% |
+
+The mean wavelength is enough as long as a galaxy has one colour. Where a red centre and a blue
+disc share one PSF, 0.2 to 1.6% of the shear is lost. Fit the centre and the disc with a PSF
+each, `psf.response_of` of their own wavelengths, and less than 0.1% is left.
 
 ### Crowded Fields
 
