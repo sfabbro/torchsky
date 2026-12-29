@@ -13,6 +13,7 @@ import pytest
 import torch
 
 from torchsky.experimental import _spectra, learned
+from torchsky.experimental import record as rec
 from torchsky.experimental.learned import (
     FILTERS,
     Learned,
@@ -710,19 +711,22 @@ def test_a_second_gathering_serves_bright_stars():
     torch.testing.assert_close(*map(torch.tensor, errors), atol=0, rtol=0.1)
 
 
-def test_gradients_pass_through_everything(scene):
+def test_gradients_pass_through_everything(scene, monkeypatch):
     """The slope of the sky and of its error is that between two skies, for a change of the
     values, the variances or the photon noise of all exposures."""
+    # or the differences show where the solver stops, and how the network is rounded
+    monkeypatch.setattr(rec, "_SETTLED", 1e-5)
+    monkeypatch.setattr(learned, "short", lambda device: torch.float32)
     _, exposures, _, _ = scene
     exposures = exact(e for e in exposures if e.band != "F200W")
     small = Target(header(PITCH, 96))
     noise = NOISE * torch.randn(exposures[0].data.shape, generator=torch.Generator())
-    # with the reach over which the slopes are as good as straight
     ways = (
-        (0.1, lambda e, t: replace(e, data=e.data + t * noise)),
-        (0.2, lambda e, t: replace(e, variance=e.variance * (1 + t))),
-        (0.2, lambda e, t: replace(e, photon=PHOTON * (1 + t))),
+        lambda e, t: replace(e, data=e.data + t * noise),
+        lambda e, t: replace(e, variance=e.variance * (1 + t)),
+        lambda e, t: replace(e, photon=PHOTON * (1 + t)),
     )
+    reach = 0.002
 
     def look(change, t):
         sky = infer(gather([change(e, t) for e in exposures], small), Learned())
@@ -730,14 +734,14 @@ def test_gradients_pass_through_everything(scene):
         assert sky.variance is not None
         return torch.stack([light, 10 * sky.variance[:, 40:50, 40:50].sqrt().sum()])
 
-    for reach, change in ways:
+    for change in ways:
         t = torch.zeros((), dtype=torch.float64, requires_grad=True)
         found = [
             torch.autograd.grad(v, t, retain_graph=True)[0] for v in look(change, t)
         ]
         ends = (look(change, t) for t in (reach, -reach))
         apart = (next(ends) - next(ends)) / (2 * reach)
-        torch.testing.assert_close(torch.stack(found), apart, atol=0.1, rtol=0.1)
+        torch.testing.assert_close(torch.stack(found), apart, atol=0.04, rtol=0.02)
 
 
 def test_a_filter_of_any_name_counts_by_its_wavelength(scene):
