@@ -209,6 +209,46 @@ wavelengths from Gaia's colours and about 15 stars per fit, a PSF without colour
 wide for blue stars and too narrow for red ones. With wavelengths and the optics that trend
 went away. With wavelengths and a round start it stayed: 15 faint stars are too few to tell it.
 
+### Crowded Fields
+
+Where stars overlap, a list of the bright ones is not enough: the faint ones among them end
+up in the PSF. [`measure_crowded`](../reference/experimental-crowded.md) finds the stars that
+the list lacks, fits all of them together, and measures the PSF again without the light of
+the faint ones, a few times in turn:
+
+```python
+# fragment: `field` is a crowded exposure and a list of its bright stars
+from torchsky.experimental.crowded import measure_crowded
+
+psf, (stars,) = measure_crowded(field, radius=12)
+stars.x, stars.y, stars.flux, stars.flux_error
+```
+
+`stars.listed` tells which of them were in the list, and `stars.residual` is what nothing
+explains: look at it. Errors, median over the detector, on simulated fields of 300 by 300
+pixels with about 900 or 3700 stars:
+
+| Exposure | Stars per 100 pixels | `measure_psf` with all peaks listed | `measure_crowded` |
+|---|---|---|---|
+| From the ground | 1 | 1.3% | 0.8% |
+| From the ground | 4 | 2.3% | 1.0% |
+| From space | 4 | 1.8% | 1.0% |
+
+A list of the true places gave 0.9% and 1.0% for the two from the ground. In the globular
+cluster M92 with NIRCam in F277W, each of two exposures was measured with the PSF of the
+other one. The fluxes of its 50 brightest stars, in a field of 400 by 400 pixels, then
+differed by 2.6% from one exposure to the other, and by 4.7% with that of
+`measure_psf`.
+
+`psf.error` comes out too small here, because false stars can take up what a wrong PSF leaves.
+Keep `max_order` at 2 or more unless you know that the PSF does not change, and compare
+`stars.residual` around the brightest stars with the noise.
+
+It is not for few stars with wide, uneven halos, as behind adaptive optics. On two exposures
+of the center of M92 with NIRC2 at Keck it listed four to six times the known stars, most of
+them in halos, and left more of a known star than `measure_psf` with the 60 brightest: 4.0 and
+5.8%, against 2.9 and 4.9%, with the two saturated stars masked.
+
 ### Behind Adaptive Optics
 
 The PSF changes from one exposure to the next, and it grows longer with the distance from
@@ -278,6 +318,7 @@ CPU, or more in a crowded field. The numbers are in
 
 - **List the neighbours.** A listed neighbour is fitted along with the star. One that is
   not listed makes the star look odd, and in crowded places too few normal ones remain.
+  There, take [`measure_crowded`](#crowded-fields).
 - **Choose `radius` for the wings.** Light beyond it is not counted, so fluxes are those
   within it. With a free level under every star, a faint flat wing cannot be told from
   background. Give `background=False` if the background was subtracted well.

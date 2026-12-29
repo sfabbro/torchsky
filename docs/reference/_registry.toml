@@ -406,6 +406,13 @@ related = ["models/records.md"]
 intro = "Work under test, outside the stable API. Names may change or disappear without a deprecation period; a module is promoted once it has been tested on real data."
 
 [[module]]
+name = "torchsky.experimental.crowded"
+slug = "experimental-crowded"
+tier = "experimental"
+related = ["models/measure-psf.md"]
+intro = "The blur of a crowded field and all of its stars, measured in turn: the faint neighbours that a list lacks are found and taken off, and the blur is measured again without their light."
+
+[[module]]
 name = "torchsky.experimental.defects"
 slug = "experimental-defects"
 tier = "experimental"

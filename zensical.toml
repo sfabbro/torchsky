@@ -117,6 +117,7 @@ nav = [
       "reference/transforms.md",
       "reference/encoders.md",
       "reference/experimental.md",
+      "reference/experimental-crowded.md",
       "reference/experimental-defects.md",
       "reference/experimental-galaxies.md",
       "reference/experimental-learned.md",

@@ -93,6 +93,7 @@ reference pages carry the contracts.
 | `torchsky.map.operators.background` | experimental | [reference](map-operators-background.md) |
 | `torchsky.map.operators.stellar_photometry` | experimental | [reference](map-operators-stellar-photometry.md) |
 | `torchsky.map.operators.noise` | experimental | [reference](map-operators-noise.md) |
+| `torchsky.experimental.crowded` | experimental | [reference](experimental-crowded.md) |
 | `torchsky.experimental.defects` | experimental | [reference](experimental-defects.md) |
 | `torchsky.experimental.galaxies` | experimental | [reference](experimental-galaxies.md) |
 | `torchsky.experimental.learned` | experimental | [reference](experimental-learned.md) |
