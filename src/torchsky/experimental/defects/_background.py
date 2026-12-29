@@ -19,7 +19,7 @@ from ...device import _to
 Amplifiers = tuple[tuple[int, int], ...]
 
 # Side of a cell, and the step between the samples that are read, in pixels.
-_CELL, _STRIDE = 128, 4
+CELL, _STRIDE = 128, 4
 # Rounds of clipping in a cell. The noise is measured below the median, where sources add
 # nothing, so the clip is tighter above it than below.
 _ROUNDS, _ABOVE, _BELOW = 4, 2.5, 4.0
@@ -55,6 +55,11 @@ class Background:
         measured: whether each amplifier shows a sky. If not, its level is given as zero and
             its noise as one.
         cell: side of a cell in pixels.
+        grain: the same for the grid of the noise. It is finer if a flat is known, so that the
+            noise follows the edge of the light.
+        uneven: ``None``, or the pixels whose sky the grids do not tell, because the light
+            falls off there, towards a border or into a shadow: their places in the flattened
+            image, with the level and the noise at each.
     """
 
     shape: tuple[int, int]
@@ -62,15 +67,23 @@ class Background:
     levels: tuple[Tensor, ...]
     noises: tuple[Tensor, ...]
     measured: tuple[bool, ...]
-    cell: int = _CELL
+    cell: int = CELL
+    uneven: tuple[Tensor, Tensor, Tensor] | None = None
+    grain: int = CELL
 
     def level(self) -> Tensor:
         """The level at every pixel, ``(H, W)``."""
-        return self._map(self.levels, smooth=True)
+        level = self._map(self.levels, self.cell)
+        if self.uneven is not None:
+            level.view(-1)[self.uneven[0]] = self.uneven[1]
+        return level
 
     def noise(self) -> Tensor:
         """The standard deviation of the noise at every pixel, ``(H, W)``."""
-        return self._map(self.noises, smooth=False)
+        noise = self._map(self.noises, self.grain)
+        if self.uneven is not None:
+            noise.view(-1)[self.uneven[0]] = self.uneven[2]
+        return noise
 
     def typical_noise(self) -> float:
         """Median noise of the cells, averaged over the amplifiers that show a sky."""
@@ -78,24 +91,22 @@ class Background:
         medians = torch.stack([grid.median() for grid in grids]).tolist()
         return sum(medians) / len(medians)
 
-    def _map(self, grids: tuple[Tensor, ...], smooth: bool) -> Tensor:
+    def _map(self, grids: tuple[Tensor, ...], cell: int) -> Tensor:
+        """The grids at every pixel, on straight lines between the middles of the cells."""
         parts = []
         for (first, last), grid in zip(self.amplifiers, grids, strict=True):
-            size = (grid.shape[0] * self.cell, grid.shape[1] * self.cell)
-            if smooth:
-                full = F.interpolate(
-                    grid[None, None], size=size, mode="bilinear", align_corners=False
-                )
-            else:
-                full = F.interpolate(grid[None, None], size=size, mode="nearest")
+            size = (grid.shape[0] * cell, grid.shape[1] * cell)
+            full = F.interpolate(
+                grid[None, None], size=size, mode="bilinear", align_corners=False
+            )
             parts.append(full[0, 0, : self.shape[0], : last - first])
         return torch.cat(parts, 1) if len(parts) > 1 else parts[0].contiguous()
 
 
 def check_image(image: Tensor, mask: Tensor | None) -> None:
     """Raise an error for an image without a sky to measure, or for a mask of another one."""
-    if image.ndim != 2 or min(image.shape) < _CELL:
-        raise ValueError(f"image must be (H, W) with at least {_CELL} of each")
+    if image.ndim != 2 or min(image.shape) < CELL:
+        raise ValueError(f"image must be (H, W) with at least {CELL} of each")
     if mask is not None:
         if mask.shape != image.shape:
             raise ValueError("mask must have the shape of image")
@@ -109,6 +120,7 @@ def usable_pixels(
     amplifiers: Amplifiers,
     gain: float,
     full: float,
+    response: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """The values of an image that can be used, and those of them that are full wells.
 
@@ -118,6 +130,8 @@ def usable_pixels(
         amplifiers: columns of each amplifier.
         gain: electrons per unit of the data.
         full: value from which a well counts as full, if none is seen to be full below it.
+        response: ``(H, W)`` how much of the light each pixel records, by which the values were
+            divided. A well is full by what it records.
 
     Returns:
         Two ``(H, W)`` Boolean maps.
@@ -126,6 +140,8 @@ def usable_pixels(
     if mask is not None:
         good = good & mask
     varied = good & ~blank_pixels(data)
+    if response is not None:
+        data = data * response
     known = data.masked_fill(~varied, -math.inf)
     limits = torch.full((data.shape[1],), full, dtype=torch.float64)
     for first, last in amplifiers:
@@ -209,30 +225,6 @@ def _any(marked: Tensor, side: int) -> Tensor:
     return marked
 
 
-def measure_sky(
-    data: Tensor, good: Tensor, wells: Tensor, amplifiers: Amplifiers
-) -> tuple[Background, Tensor]:
-    """The sky of an image, and which of its values can be compared with it.
-
-    Args:
-        data: ``(H, W)`` values.
-        good: ``(H, W)`` Boolean, ``True`` for the values to use.
-        wells: ``(H, W)`` Boolean, the full wells. They are no sky, and those of a very bright
-            star fill several cells.
-        amplifiers: columns of each amplifier.
-
-    Returns:
-        The sky, and ``good`` without the amplifiers that show none, but with their full wells.
-    """
-    background = measure_background(data, good & ~wells, amplifiers)
-    if not all(background.measured):
-        good = good.clone()
-        for (first, last), measured in zip(amplifiers, background.measured):
-            if not measured:
-                good[:, first:last] &= wells[:, first:last]
-    return background, good
-
-
 def measure_background(
     data: Tensor, good: Tensor, amplifiers: Amplifiers
 ) -> Background:
@@ -246,41 +238,41 @@ def measure_background(
     Returns:
         The grids of both.
     """
-    cells = [_cells(data[:, a:b], good[:, a:b]) for a, b in amplifiers]
+    cells = [cells_of(data[:, a:b], good[:, a:b]) for a, b in amplifiers]
     values = torch.cat([some.flatten(0, 1) for some in cells])
     # The sort is the only large step. What follows are many small ones on few numbers, and a
     # GPU would take longer for them.
-    found = _clipped(values.sort(1).values.cpu())
+    found = clipped(values.sort(1).values.cpu())
     levels, noises, measured = [], [], []
     sizes = [(some.shape[0], some.shape[1]) for some in cells]
     for size, own in zip(sizes, found.split([y * x for y, x in sizes], 1), strict=True):
         level, noise = own.view(2, *size)
         measured.append(bool(level.isfinite().any()))
-        levels.append(_filled(level, 0.0).to(data.device))
-        noises.append(_filled(noise, 1.0).to(data.device))
+        levels.append(filled(level, 0.0).to(data.device))
+        noises.append(filled(noise, 1.0).to(data.device))
     shape = (data.shape[0], data.shape[1])
     return Background(shape, amplifiers, tuple(levels), tuple(noises), tuple(measured))
 
 
-def _cells(data: Tensor, good: Tensor) -> Tensor:
+def cells_of(data: Tensor, good: Tensor, cell: int = CELL) -> Tensor:
     """Samples of every cell of one amplifier, ``(GY, GX, M)``, infinite where there is no
     value to use."""
-    side = _CELL // _STRIDE
+    side = cell // _STRIDE
     sample = slice(_STRIDE // 2, None, _STRIDE)
     values = torch.where(good[sample, sample], data[sample, sample], torch.inf)
     # The last cells may hold no sample at all, yet they must cover the last pixels.
-    gy, gx = (math.ceil(size / _CELL) for size in data.shape)
+    gy, gx = (math.ceil(size / cell) for size in data.shape)
     room = (0, gx * side - values.shape[1], 0, gy * side - values.shape[0])
     values = F.pad(values, room, value=torch.inf)
     return values.view(gy, side, gx, side).permute(0, 2, 1, 3).flatten(2)
 
 
-def _clipped(ranked: Tensor) -> Tensor:
+def clipped(ranked: Tensor, least: float = _ENOUGH) -> Tensor:
     """Level and noise of cells whose samples are sorted, ``(2, N)``, NaN for a cell that
-    shows no sky. One sort serves all rounds."""
+    shows no sky or has less than a share of its samples. One sort serves all rounds."""
     high = torch.isfinite(ranked).sum(1)
     low = torch.zeros_like(high)
-    enough = high > int(ranked.shape[1] * _ENOUGH)
+    enough = high > int(ranked.shape[1] * least)
 
     def quantile(share: float) -> Tensor:
         place = low + (high - low - 1).clamp_min(0) * share
@@ -300,21 +292,27 @@ def _clipped(ranked: Tensor) -> Tensor:
     return torch.where(known, torch.stack((middle, spread)), torch.nan)
 
 
-def _filled(grid: Tensor, nothing: float) -> Tensor:
+def filled(grid: Tensor, nothing: float) -> Tensor:
     """The grid without gaps, and without cells that stand out from all their neighbours.
 
     A cell with no value takes the mean of those around it; ``nothing`` is for a grid that
     has none at all."""
-    for _ in range(max(grid.shape)):
+    grid = torch.nan_to_num(spread(grid), nan=nothing)
+    return nine(F.pad(grid[None, None], (1,) * 4, mode="replicate")).median(-1).values
+
+
+def spread(grid: Tensor, rounds: int | None = None) -> Tensor:
+    """The grid with its gaps, which are NaN, filled by the mean of what lies round them, up to
+    so many cells deep."""
+    for _ in range(rounds or max(grid.shape)):
         if not torch.isnan(grid).any():
             break
         padded = F.pad(grid[None, None], (1,) * 4, value=torch.nan)
-        grid = torch.where(torch.isnan(grid), _nine(padded).nanmean(-1), grid)
-    grid = torch.nan_to_num(grid, nan=nothing)
-    return _nine(F.pad(grid[None, None], (1,) * 4, mode="replicate")).median(-1).values
+        grid = torch.where(torch.isnan(grid), nine(padded).nanmean(-1), grid)
+    return grid
 
 
-def _nine(padded: Tensor) -> Tensor:
+def nine(padded: Tensor) -> Tensor:
     """Every cell of a grid with a margin of one, and its eight neighbours, ``(GY, GX, 9)``."""
     return padded.unfold(2, 3, 1).unfold(3, 3, 1).flatten(-2)[0, 0]
 
@@ -564,7 +562,7 @@ def source_free_variance(
     *,
     mask: Tensor | None = None,
     amplifiers: Amplifiers | None = None,
-    cell: int = _CELL,
+    cell: int = CELL,
     stride: int = 2,
     smooth: bool = True,
 ) -> Tensor:
@@ -629,7 +627,7 @@ def source_free_variance(
         cells = vals.view(gy, side, gx, side).permute(0, 2, 1, 3).flatten(2)
         ranked = cells.flatten(0, 1).sort(1).values.cpu()
         meds = _clipped_variance_cells(ranked).view(gy, gx)
-        grid = _filled(meds, fallback_val).clamp_min(1e-12).to(variance.device)
+        grid = filled(meds, fallback_val).clamp_min(1e-12).to(variance.device)
         grids.append(grid)
 
     parts: list[Tensor] = []

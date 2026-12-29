@@ -21,10 +21,11 @@ from torch import Tensor
 from ..._robust import MAD_TO_SIGMA
 from ._background import Amplifiers
 from ._detector import FWHM, SAMPLED, best_run, bounded, narrower_than_stars
-from ._fit import NARROW, Line, Point, Start, fit_bright, fit_lines, lit_line, strip
+from ._fit import NARROW, Line, Point, Start, fit_bright, fit_lines, strip
 from ._trails import (
     SHORTEST,
     VOTE,
+    at_its_ends,
     beside_wells,
     follows_step,
     hugs_border,
@@ -64,6 +65,8 @@ _PIECE, _RATIO, _VOTES, _SCORE = 64, 2.0, 2.0, 8.0
 _SEEN, _READ, _GROUPS = 60, 608, 8
 # A part of a trail has at least this share of the light of another one.
 _DIM = 0.4
+# The sides of a line along the columns are looked at in so many parts of its length.
+_QUARTERS = 4
 
 
 def find_cut_trails(
@@ -76,7 +79,8 @@ def find_cut_trails(
     stars: float | None = None,
     wells: Tensor | None = None,
 ) -> list[Line]:
-    """Trails along the rows, or along the columns, that begin or end on the detector.
+    """Trails along the rows, or along the columns, that begin or end on the detector, and
+    those along the columns from border to border.
 
     A geostationary satellite moves by 15 arcseconds per second against the stars, so on a
     short exposure both ends are there. Bad columns and rows have sharp sides, and what comes
@@ -130,11 +134,11 @@ def find_cut_trails(
         if line is None:
             continue
         line = fit_bright(residual, weight, line) or line
-        core = _at_its_ends(line, across)
+        core = at_its_ends(line, across)
         if core is None or any(same_line(core, other) for other in found):
             continue
         if _is_cut(residual, weight, core, amplifiers, stars, wells):
-            whole = _at_its_ends(line, across, partly=True) or core
+            whole = at_its_ends(line, across, partly=True) or core
             found.append(with_light(residual, weight, replace(whole, kind="trail")))
     return found
 
@@ -173,7 +177,8 @@ def find_column_trails(
     wells: Tensor | None = None,
 ) -> list[Line]:
     """Trails that follow the columns, but not exactly: they climb by more than their width,
-    and by less than 3 percent of the detector. Those that climb less look like bad columns.
+    and by less than 3 percent of the detector. :func:`find_cut_trails` looks closer, and finds
+    those that climb less as well.
 
     Args:
         residual: ``(H, W)`` data minus sky, in units of the noise.
@@ -409,10 +414,7 @@ def _followed(
     near = torch.nonzero(_narrow(profiles, noise[:, 0], box))[:, 0].tolist()
     if not near:
         return []
-    sigma = 0.75 * stars / FWHM
-    x = torch.linspace(0, 2 * sigma, 41)
-    star = torch.exp(-0.5 * (torch.stack((x, x + 1)) / sigma) ** 2)
-    steepest = float((star[0] - star[1]).max())
+    steepest = _steepest(stars)
     offset, found = torch.arange(-reach, reach + 1), []
     for n, table in zip(near, read(near, wide).cpu(), strict=True):
         rows = int(count[n])
@@ -503,26 +505,6 @@ def _profiles(levels: Tensor, known: Tensor, box: int) -> Tensor:
     return found - sides.median(1, keepdim=True).values
 
 
-def _at_its_ends(line: Line, across: int, partly: bool = False) -> Line | None:
-    """The line without the faint light and the stars beyond its ends, which a fit counts too:
-    the run of segments with its light. One that has less than half of it counts twice.
-    With ``partly`` the segment beside each end is kept if the light reaches into it."""
-    light, error, path, peak = line.brightness, line.error, line.path, line.peak
-    first, last = 0, len(light)
-    for _ in range(2):
-        ratio = (4 * light / peak - 2).clamp(-2, 1)
-        first, last = (int(v) for v in best_run(ratio[None, :, None])[1:])
-        peak = float(light[first:last].median())
-    if partly:
-        some = light > torch.clamp(4 * error, min=0.1 * peak)
-        first -= int(first > 0 and bool(some[first - 1]))
-        last += int(last < len(light) and bool(some[last]))
-    places = line.places[first:last] / path.segment
-    lit = round(float(places[0]) - 0.5), round(float(places[-1]) + 0.5)
-    light, error, places = (q[first:last] for q in (light, error, line.places))
-    return lit_line(path, line.fwhm, light, error, places, lit, across)
-
-
 def _is_cut(
     residual: Tensor,
     weight: Tensor,
@@ -531,10 +513,12 @@ def _is_cut(
     stars: float | None,
     wells: Tensor | None,
 ) -> bool:
-    """Even light as wide as a star that stops at once, and nothing that a detector or a star
-    does along its rows and columns."""
+    """Even light as wide as a star that stops at once, or that follows the columns from border
+    to border, and nothing that a detector or a star does along its rows and columns."""
     shape = (residual.shape[0], residual.shape[1])
-    if not line.stops or line.length < SHORTEST or line.snr < 25:
+    if line.stops == 0 and not (line.path.steep and stars):
+        return False
+    if line.length < SHORTEST or line.snr < 25:
         return False
     # A line whose light ends near a border is drawn up to the border. That does not count.
     if float(line.places[-1] - line.places[0]) + line.path.segment < SHORTEST:
@@ -549,9 +533,43 @@ def _is_cut(
         return False
     if not _stops_at_once(residual, weight, line, amplifiers):
         return False
+    if line.stops == 0 and stars and _is_block(residual, weight, line, stars):
+        return False
     if solid(residual, weight, line) < (0.5 if line.fwhm > NARROW else 0.35):
         return False
     return prominence(residual, weight, line) > 8
+
+
+def _is_block(residual: Tensor, weight: Tensor, line: Line, stars: float) -> bool:
+    """Whether the light has the sharp sides of a block of bad columns, on most parts of the
+    length. Such a block may be wide at one end and narrow at the other."""
+    reach = 3 * math.ceil(line.fwhm)
+    (before, first), (after, last) = sorted((line.start, line.end), key=lambda p: p[1])
+    if abs(after - before) > 2 * line.fwhm:  # no block climbs so much
+        return False
+    size = (last - first) / _QUARTERS
+    sharp = 0
+    for part in range(_QUARTERS):
+        middle = round(before + (after - before) * (part + 0.5) / _QUARTERS)
+        rows = slice(round(first + part * size), round(first + (part + 1) * size))
+        columns = slice(max(middle - reach, 0), middle + reach + 1)
+        values = residual[rows, columns]
+        known = weight[rows, columns] > 0
+        table = torch.where(known, values, torch.nan).nanmedian(0).values[None].cpu()
+        level = _profiles(table, 2 * known.sum(0)[None].cpu() > len(values), 3)[0]
+        noise = 3.5 / math.sqrt(len(values))
+        jump = float(level.diff().abs().max())
+        sharp += jump > _steepest(stars) * float(level.max()) + noise
+    return sharp > _QUARTERS // 2
+
+
+def _steepest(stars: float) -> float:
+    """The largest share of its light by which a star of three quarters of the width falls from
+    one pixel to the next."""
+    sigma = 0.75 * stars / FWHM
+    x = torch.linspace(0, 2 * sigma, 41)
+    star = torch.exp(-0.5 * (torch.stack((x, x + 1)) / sigma) ** 2)
+    return float((star[0] - star[1]).max())
 
 
 def _stops_at_once(

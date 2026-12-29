@@ -460,14 +460,14 @@ class MatchedSummary:
         """Return a new summary with one exposure's ``values`` removed from ``group``."""
         ok = values.valid.to(device=self.sum_psi.device)
         psi64 = torch.where(
-            ok, values.psi.to(device=self.sum_psi.device, dtype=torch.float64), 0.0
+            ok, _to(values.psi, self.sum_psi.device, torch.float64), 0.0
         )
         phi64 = torch.where(
-            ok, values.phi.to(device=self.sum_psi.device, dtype=torch.float64), 0.0
+            ok, _to(values.phi, self.sum_psi.device, torch.float64), 0.0
         )
         z2_64 = torch.where(
             ok,
-            values.snr.to(device=self.sum_psi.device, dtype=torch.float64).square(),
+            _to(values.snr, self.sum_psi.device, torch.float64).square(),
             0.0,
         )
         cnt = ok.to(torch.int64)
@@ -576,10 +576,11 @@ def _solve_sym_small(mat: Tensor, rhs: Tensor) -> Tensor:
     d = int(rhs.shape[-1])
     if d == 1:
         return rhs / mat[..., 0, 0:1].clamp(min=_PHI_EPS)
-    # Normalize by max diagonal so det stays O(1) across arbitrary flux units (ADU, nJy, Jy)
-    scale = mat.diagonal(dim1=-2, dim2=-1).amax(dim=-1).clamp(min=_PHI_EPS)
-    m = mat / scale[..., None, None]
-    r = rhs / scale[..., None]
+    # Bring the diagonal to one, so that det depends neither on the units of the fluxes
+    # (ADU, nJy, Jy) nor on those of the covariates (airmass beside a date in days)
+    scale = mat.diagonal(dim1=-2, dim2=-1).clamp(min=_PHI_EPS).sqrt()
+    m = mat / (scale[..., :, None] * scale[..., None, :])
+    r = rhs / scale
     if d == 2:
         a00 = m[..., 0, 0]
         a01 = m[..., 0, 1]
@@ -587,10 +588,10 @@ def _solve_sym_small(mat: Tensor, rhs: Tensor) -> Tensor:
         det = (a00 * a11 - a01 * a01).clamp(min=1e-18)
         r0 = r[..., 0]
         r1 = r[..., 1]
-        return torch.stack(
+        x = torch.stack(
             [(a11 * r0 - a01 * r1) / det, (-a01 * r0 + a00 * r1) / det], dim=-1
         )
-    if d == 3:
+    elif d == 3:
         a00 = m[..., 0, 0]
         a01 = m[..., 0, 1]
         a02 = m[..., 0, 2]
@@ -607,7 +608,7 @@ def _solve_sym_small(mat: Tensor, rhs: Tensor) -> Tensor:
         r0 = r[..., 0]
         r1 = r[..., 1]
         r2 = r[..., 2]
-        return torch.stack(
+        x = torch.stack(
             [
                 (c00 * r0 + c01 * r1 + c02 * r2) / det,
                 (c01 * r0 + c11 * r1 + c12 * r2) / det,
@@ -615,7 +616,9 @@ def _solve_sym_small(mat: Tensor, rhs: Tensor) -> Tensor:
             ],
             dim=-1,
         )
-    return torch.linalg.solve(m, r[..., None]).squeeze(-1)
+    else:
+        x = torch.linalg.solve(m, r[..., None]).squeeze(-1)
+    return x / scale
 
 
 def _regression_solve_and_rss(

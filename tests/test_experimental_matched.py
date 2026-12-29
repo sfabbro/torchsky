@@ -727,3 +727,22 @@ def test_psf_shape_metrics_exactness_and_artifact_rejection():
         pt[:, 0], pt[:, 1], half_size=5
     )
     assert 0.5 < float(m_noisy.chi2_red[0]) < 1.7
+
+
+@pytest.mark.parametrize("d", [1, 2, 3, 4])
+def test_small_symmetric_solve_does_not_depend_on_units(d: int):
+    # A 3 x 3 determinant is the product of three variances, so a floor on it must not
+    # act on fluxes in large units, or on one covariate that is far larger than the others.
+    gen = torch.Generator().manual_seed(3)
+    x = torch.randn(40, d, dtype=torch.float64, generator=gen)
+    rhs = torch.randn(d, dtype=torch.float64, generator=gen)
+    cov = x.T @ x
+    want = torch.linalg.solve(cov, rhs)
+    flux = torch.tensor([1.0, 1e-13, 1e-20, 1e12], dtype=torch.float64)
+    first = torch.tensor([1.0, 1e3, 1e6], dtype=torch.float64)
+    unit = torch.ones(4, 3, d, dtype=torch.float64)
+    unit[..., 0] = first
+    phi = flux[:, None, None]
+    mat = phi[..., None] * unit[..., :, None] * cov * unit[..., None, :]
+    got = M._solve_sym_small(mat, phi * unit * rhs) * unit
+    torch.testing.assert_close(got, want.expand_as(got), rtol=1e-10, atol=0.0)

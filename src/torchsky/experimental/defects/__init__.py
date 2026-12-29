@@ -9,7 +9,9 @@ pixels under them. :func:`find_defects_many` takes several images, and searches 
 side if they are on a GPU. :func:`link_trails` follows the trails across the detectors of a
 camera. :func:`measure_crosstalk` finds the amplifiers that show copies of the bright stars
 of others, and :func:`crosstalk_light` tells :func:`find_defects` what that adds to each
-detector.
+detector. The flat field that the image was divided by may be given as well. It shows bad
+pixels, and how noisy each pixel is where the field is shaded. :func:`calibration_files`
+reads its name in the header.
 
 **The image is never changed.** A pixel that is flagged for nothing is lost, and one that is
 filled in pretends to be a measurement. So a fit gets three choices: leave the flagged
@@ -58,6 +60,7 @@ from ._crosstalk import (
 )
 from ._defects import Defects, Detector, find_defects, find_defects_many
 from ._detector import Column
+from ._files import CalibrationFile, calibration_files
 from ._fit import Line, LineKind, Path
 from ._light import Light, trail_light
 from ._mosaic import link_trails
@@ -66,6 +69,7 @@ from ._network import CompiledNetwork, DefectNetwork
 __all__ = [
     "Amplifiers",
     "Background",
+    "CalibrationFile",
     "Column",
     "CompiledNetwork",
     "Crosstalk",
@@ -77,6 +81,7 @@ __all__ = [
     "Line",
     "LineKind",
     "Path",
+    "calibration_files",
     "crosstalk_light",
     "find_defects",
     "find_defects_many",

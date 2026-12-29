@@ -22,7 +22,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from ._background import Background, check_image, measure_sky, usable_pixels
+from ._background import Background, check_image, usable_pixels
+from ._sky import measure_sky
 
 if TYPE_CHECKING:
     from ._defects import Detector
