@@ -443,15 +443,16 @@ def parse_datasec_mask(
         mask = torch.ones((h, w), dtype=torch.bool, device=dev)
 
     if guard > 0:
-        # Erode mask by `guard` pixels from every False pixel AND outer detector border
-        # using exact separable box erosion: a pixel stays True iff every pixel within
-        # Chebyshev distance `guard` inside [0, H) x [0, W) is True and not on outer edge.
+        # Exact O(H * W) separable Chebyshev box erosion via 1D prefix sums: a pixel stays
+        # True iff every pixel within Chebyshev distance `guard` (treating out-of-bounds as
+        # False) is True. Bit-exact to 2D (2*guard+1)^2 box erosion in O(1) ops per pixel.
         k = 2 * guard + 1
-        padded = F.pad(
-            mask.to(torch.float32)[None, None], (guard, guard, guard, guard), value=0.0
-        )
-        eroded = -F.max_pool2d(-padded, kernel_size=k, stride=1)[0, 0]
-        mask = eroded > 0.5
+        bad_h = F.pad((~mask).to(torch.int32), (guard, guard), value=1)
+        cs_h = F.pad(bad_h.cumsum(dim=1), (1, 0), value=0)
+        ok_h = (cs_h[:, k:] - cs_h[:, :-k]) == 0
+        bad_v = F.pad((~ok_h).to(torch.int32), (0, 0, guard, guard), value=1)
+        cs_v = F.pad(bad_v.cumsum(dim=0), (0, 0, 1, 0), value=0)
+        mask = (cs_v[k:, :] - cs_v[:-k, :]) == 0
     return mask
 
 

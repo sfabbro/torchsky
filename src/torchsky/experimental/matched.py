@@ -572,37 +572,41 @@ class MatchedRegressionPrediction:
 
 
 def _solve_sym_small(mat: Tensor, rhs: Tensor) -> Tensor:
-    """Fast vectorized solve ``mat @ x = rhs`` for symmetric PD ``mat`` of size ``d <= 3``."""
+    """Fast scale-invariant vectorized solve ``mat @ x = rhs`` for symmetric PD ``mat`` (``d <= 3``)."""
     d = int(rhs.shape[-1])
     if d == 1:
         return rhs / mat[..., 0, 0:1].clamp(min=_PHI_EPS)
+    # Normalize by max diagonal so det stays O(1) across arbitrary flux units (ADU, nJy, Jy)
+    scale = mat.diagonal(dim1=-2, dim2=-1).amax(dim=-1).clamp(min=_PHI_EPS)
+    m = mat / scale[..., None, None]
+    r = rhs / scale[..., None]
     if d == 2:
-        a00 = mat[..., 0, 0]
-        a01 = mat[..., 0, 1]
-        a11 = mat[..., 1, 1]
-        det = (a00 * a11 - a01 * a01).clamp(min=_PHI_EPS)
-        r0 = rhs[..., 0]
-        r1 = rhs[..., 1]
+        a00 = m[..., 0, 0]
+        a01 = m[..., 0, 1]
+        a11 = m[..., 1, 1]
+        det = (a00 * a11 - a01 * a01).clamp(min=1e-18)
+        r0 = r[..., 0]
+        r1 = r[..., 1]
         return torch.stack(
             [(a11 * r0 - a01 * r1) / det, (-a01 * r0 + a00 * r1) / det], dim=-1
         )
     if d == 3:
-        a00 = mat[..., 0, 0]
-        a01 = mat[..., 0, 1]
-        a02 = mat[..., 0, 2]
-        a11 = mat[..., 1, 1]
-        a12 = mat[..., 1, 2]
-        a22 = mat[..., 2, 2]
+        a00 = m[..., 0, 0]
+        a01 = m[..., 0, 1]
+        a02 = m[..., 0, 2]
+        a11 = m[..., 1, 1]
+        a12 = m[..., 1, 2]
+        a22 = m[..., 2, 2]
         c00 = a11 * a22 - a12 * a12
         c01 = a02 * a12 - a01 * a22
         c02 = a01 * a12 - a02 * a11
         c11 = a00 * a22 - a02 * a02
         c12 = a01 * a02 - a00 * a12
         c22 = a00 * a11 - a01 * a01
-        det = (a00 * c00 + a01 * c01 + a02 * c02).clamp(min=_PHI_EPS)
-        r0 = rhs[..., 0]
-        r1 = rhs[..., 1]
-        r2 = rhs[..., 2]
+        det = (a00 * c00 + a01 * c01 + a02 * c02).clamp(min=1e-18)
+        r0 = r[..., 0]
+        r1 = r[..., 1]
+        r2 = r[..., 2]
         return torch.stack(
             [
                 (c00 * r0 + c01 * r1 + c02 * r2) / det,
@@ -611,7 +615,7 @@ def _solve_sym_small(mat: Tensor, rhs: Tensor) -> Tensor:
             ],
             dim=-1,
         )
-    return torch.linalg.solve(mat, rhs[..., None]).squeeze(-1)
+    return torch.linalg.solve(m, r[..., None]).squeeze(-1)
 
 
 def _regression_solve_and_rss(
@@ -654,7 +658,7 @@ def _regression_solve_and_rss(
 
     diag_reg = (ridge_t * sphi[..., None] * (scales * scales)).clamp(min=_PHI_EPS)
     mat = cov_xx.clone()
-    mat.diagonal(dim1=-2, dim2=-1).add_(diag_reg)
+    mat.diagonal(dim1=-2, dim2=-1).clamp_(min=0.0).add_(diag_reg)
 
     has_slopes = has & (count >= int(min_count_for_slopes))
     eye = torch.eye(d_cov, dtype=torch.float64, device=dev).expand_as(mat)
