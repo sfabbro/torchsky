@@ -2271,6 +2271,9 @@ def test_parse_datasec_mask_and_amplifiers():
     mask_trim = parse_datasec_mask((200, 300), {}, border_px=5)
     assert not bool(mask_trim[:5, :].any()) and not bool(mask_trim[:, -5:].any())
     assert bool(mask_trim[5:195, 5:295].all())
+    # Real MegaCam/NOAO empty-section sentinel '[0:0,0:0]' in BSECA/BSECB is ignored cleanly
+    hdr_zero = {**hdr, "BSECA": "[0:0,0:0]", "BSECB": "[0:0,0:0]"}
+    assert torch.equal(parse_datasec_mask(shape, hdr_zero), mask_raw)
 
 
 def test_source_free_variance_invariant_to_1000_sigma_star():

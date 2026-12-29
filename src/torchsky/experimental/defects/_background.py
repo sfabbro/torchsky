@@ -349,15 +349,26 @@ def parse_fits_section(
     return y0, y_end, x0, x_end
 
 
+def _is_nonempty_section(section: Any) -> bool:
+    """Return True if ``section`` is a syntactically valid 1-indexed FITS section (ignoring ``[0:0,0:0]`` sentinels)."""
+    if not isinstance(section, str):
+        return False
+    m = _SECTION_RE.fullmatch(section.strip())
+    if m is None:
+        return False
+    return all(int(g) >= 1 for g in m.groups())
+
+
 def _matching_sections(
     header: Mapping[str, Any], prefixes: tuple[str, ...]
 ) -> list[str]:
     found: list[tuple[str, str]] = []
     for k, v in header.items():
         ku = str(k).strip().upper()
-        if any(ku == p or ku.startswith(p) for p in prefixes) and isinstance(v, str):
-            if _SECTION_RE.fullmatch(v.strip()) is not None:
-                found.append((ku, v))
+        if any(ku == p or ku.startswith(p) for p in prefixes) and _is_nonempty_section(
+            v
+        ):
+            found.append((ku, str(v)))
     found.sort(key=lambda item: item[0])
     return [v for _, v in found]
 
@@ -406,8 +417,8 @@ def parse_datasec_mask(
         primary_boxes: list[tuple[int, int, int, int]] = []
         for key in ("DATASEC", "TRIMSEC"):
             val = upper.get(key)
-            if isinstance(val, str) and _SECTION_RE.fullmatch(val.strip()) is not None:
-                primary_boxes.append(parse_fits_section(val, (h, w)))
+            if _is_nonempty_section(val):
+                primary_boxes.append(parse_fits_section(str(val), (h, w)))
         if primary_boxes:
             y0 = max(b[0] for b in primary_boxes)
             y1 = min(b[1] for b in primary_boxes)
