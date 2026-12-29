@@ -70,7 +70,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from ..device import _to, _work_device
+from ..device import _as_tensor, _to, _work_device
 from ..map.operators.brighter_fatter import (
     BrighterFatterCalibration,
     ccd_brighter_fatter,
@@ -97,6 +97,10 @@ __all__ = [
 ]
 
 _Sky = TypeVar("_Sky", contravariant=True)
+
+
+def _like(tensor: Tensor, other: Tensor) -> Tensor:
+    return _to(tensor, other.device, other.dtype)
 
 
 # ------------------------------------------------------------------ contracts
@@ -227,13 +231,13 @@ class TableBlur(nn.Module):
         time_mjd: Tensor | float | None = None,
     ) -> Tensor:
         x, y = spatial_x / self.oversample, spatial_y / self.oversample
-        tables = self.tables.to(image)
+        tables = _like(self.tables, image)
         if self.weights is None:
             given = torch.ones_like(image)[None]
         else:
-            given = self.weights(x, y).movedim(-1, 0).to(image)
+            given = _like(self.weights(x, y).movedim(-1, 0), image)
         height, width = self.shape
-        colour = torch.as_tensor(wavelength, dtype=image.dtype, device=image.device)
+        colour = _as_tensor(wavelength, dtype=image.dtype, device=image.device)
         ways = (
             torch.ones_like(image),
             2 * x / max(width - 1, 1) - 1,
@@ -245,8 +249,8 @@ class TableBlur(nn.Module):
         )
         if self.change.requires_grad or bool(self.change.any()):
             change = self.change - self.change.mean((-2, -1), keepdim=True)
-            for way, table in zip(ways, change.to(image), strict=True):
-                out = out + way.to(image) * _fft_convolve_same(image, table)
+            for way, table in zip(ways, _like(change, image), strict=True):
+                out = out + _like(way, image) * _fft_convolve_same(image, table)
         assert isinstance(out, Tensor)
         return out
 
@@ -296,9 +300,9 @@ class Throughput(nn.Module):
         along = (2 * x / max(width - 1, 1) - 1).clamp(-1, 1)
         up = (2 * y / max(height - 1, 1) - 1).clamp(-1, 1)
         px, py = (_legendre_basis(v, self.degree) for v in (along, up))
-        colour = torch.log(wavelength_um.to(x) / self.pivot_um)
+        colour = torch.log(_like(wavelength_um, x) / self.pivot_um)
         power = colour ** torch.arange(len(self.log_change), device=x.device)
-        weight = iter(power.to(x) @ self.log_change.to(x))
+        weight = iter(_like(power, x) @ _like(self.log_change, x))
         total = torch.zeros_like(x)
         for i in range(self.degree + 1):
             for j in range(self.degree + 1 - i):
@@ -333,7 +337,7 @@ class BrighterFatter(nn.Module):
         self.electrons_per_unit, self.steps = float(electrons_per_unit), int(steps)
 
     def forward(self, light: Tensor, exposure: Exposure) -> Tensor:
-        row, column = self.log_coupling.exp().to(light)
+        row, column = _like(self.log_coupling.exp(), light)
         there = light.clamp(min=0)
         rate = (there * self.electrons_per_unit / self.steps).expand(
             self.steps, *light.shape
@@ -363,7 +367,7 @@ class Residual(nn.Module):
     def forward(self, light: Tensor, exposure: Exposure) -> Tensor:
         seen = (light / self.scale)[None, None]
         weight = self.operator.gate
-        return self.operator(seen.to(weight))[0, 0].to(light) * self.scale
+        return _like(self.operator(_like(seen, weight))[0, 0], light) * self.scale
 
 
 class Camera(nn.Module):
@@ -477,7 +481,7 @@ class Camera(nn.Module):
                 )
             if self.throughput is not None:
                 seen = seen * self.throughput(px, py, wavelength, exposure)
-            total = total + share.to(like) * seen
+            total = total + _like(share, like) * seen
         if self.margin:
             cut = slice(self.margin * s, -self.margin * s)
             total = total[cut, cut]
@@ -530,14 +534,14 @@ class Gaussian(nn.Module):
 
     def forward(self, data: Tensor, expected: Tensor, exposure: Exposure) -> Tensor:
         keep, one = exposure.keep, expected.new_ones(())
-        photon = torch.as_tensor(exposure.photon).to(expected)
-        variance = torch.where(keep, exposure.variance.to(expected), one)
+        photon = _like(torch.as_tensor(exposure.photon), expected)
+        variance = torch.where(keep, _like(exposure.variance, expected), one)
         variance = (
-            variance * (2 * self.log_scale).exp().to(expected)
+            variance * _like((2 * self.log_scale).exp(), expected)
             + photon * expected.clamp(min=0)
-            + (2 * self.log_floor).exp().to(expected) * expected**2
+            + _like((2 * self.log_floor).exp(), expected) * expected**2
         )
-        data = torch.where(keep, data.to(expected), one)
+        data = torch.where(keep, _like(data, expected), one)
         return gaussian_nll(data, expected, variance, reduction="none")
 
 
