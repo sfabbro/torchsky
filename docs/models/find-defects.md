@@ -401,14 +401,14 @@ memory for more, set `together` to a larger number. This is what it takes for an
 
 | Images searched side by side | Time to find | Memory beside the images |
 |---|---|---|
-| 1 | 10.3 s | 1.9 GB |
-| 4 | 7.9 s | 3.5 GB |
-| 8, the default | 5.9 s | 5.5 GB |
-| 16 | 5.2 s | 9.5 GB |
-| 40 | 5.4 s | 19 GB |
+| 1 | 10.7 s | 2.0 GB |
+| 4 | 7.8 s | 3.5 GB |
+| 8, the default | 6.7 s | 5.5 GB |
+| 16 | 6.1 s | 9.6 GB |
+| 40 | 5.8 s | 19 GB |
 
-With reading and linking, a process with one CPU thread takes 7.4 s for the exposure. Two
-processes on the same GPU take 4.9 s for each exposure, and more of them gain little.
+With reading and linking, a process with one CPU thread takes 10.8 s for the exposure. Two
+processes on the same GPU take 5.9 s for each exposure, and more of them gain little.
 
 ## Accuracy
 
