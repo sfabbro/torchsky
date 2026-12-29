@@ -20,6 +20,7 @@ on which atoms share its chunk.
 from __future__ import annotations
 
 import copy
+import itertools
 import math
 from typing import Any
 
@@ -117,6 +118,17 @@ def _cond_quadratic(
     return w.reshape(n, G, K), q.reshape(n, G)
 
 
+def _latent_groups(use: torch.Tensor | None, n: int, K: int, dev: torch.device) -> list[tuple[torch.Tensor, torch.Tensor]]:  # fmt: skip
+    """[(atoms as an (N,) mask, the latents they may use)] from `use` (N, K) bool; None: every atom, every latent."""
+    if use is None:
+        return [(torch.ones(n, dtype=torch.bool, device=dev), torch.arange(K, device=dev))]  # fmt: skip
+    use = use.to(dev)
+    if use.shape != (n, K) or use.dtype != torch.bool or not bool(use.any(1).all()):
+        raise ValueError("use must be (atoms, latents) bool with a latent for every atom")  # fmt: skip
+    rows, which = torch.unique(use, dim=0, return_inverse=True)
+    return [(which == i, torch.nonzero(r).flatten()) for i, r in enumerate(rows)]
+
+
 def _batch_size(G: int, K: int, L: int, budget: int) -> int:
     return max(1, budget // max(G * K * L + L * L, 1))
 
@@ -145,11 +157,13 @@ def sweep(
     anchors: dict[int, float] | None = None,
     rng: np.random.Generator | None = None,
     colours: list[np.ndarray] | None = None,
+    use: torch.Tensor | None = None,
     budget: int = 1 << 26,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
     """One Gauss-Seidel pass by colour: every atom moves to the exact conditional optimum over the (z, tau)
     grid x (w >= 0) when that strictly lowers chi2 (`learned_rest_frame.grid_sweep`). Anchored atoms keep
-    their redshift and search tau. Returns (z, tau, w, number of atoms that moved)."""
+    their redshift and search tau. `use` (N, K) bool: the latents each atom may use (None: all). Returns (z, tau,
+    w, number of atoms that moved)."""
     anchors = anchors or {}
     dev, dt = sne.v.device, sne.v.dtype
     kw = dict(ln_lam=ln_lam, d_ln_lam=d_ln_lam, ref_rest=ref_rest)
@@ -165,6 +179,7 @@ def sweep(
     cols = colours if colours is not None else sne.colours()
     if rng is not None:
         cols = [cols[i] for i in rng.permutation(len(cols))]
+    groups = _latent_groups(use, sne.n_atoms, K, dev)
     moved = 0
     with torch.no_grad():
         s_grid = spectra(model, zg, tg, l0=l0, L=L, **kw)  # (G, K, L)
@@ -174,8 +189,8 @@ def sweep(
             col_t = torch.as_tensor(col, dtype=torch.int64, device=dev)
             Mx, Dx = sne.matvec(x), sne.diag_matvec(x)
             h_all = Mx - Dx - sne.v
-            for anchored in (False, True):
-                sel = col_t[is_anchor[col_t] == anchored]
+            for anchored, (mine, ks) in itertools.product((False, True), groups):
+                sel = col_t[(is_anchor[col_t] == anchored) & mine[col_t]]
                 if sel.numel() == 0:
                     continue
                 G = tu.numel() if anchored else zg.numel()
@@ -187,7 +202,7 @@ def sweep(
                         cand = _anchored_candidates(model, za_all[a], tu, kw, l0, L)
                     else:
                         cand = s_grid
-                    wg, qg = _cond_quadratic(sne, a, h, cand)
+                    wg, qg = _cond_quadratic(sne, a, h, cand[..., ks, :])
                     qc = (x[a] * (Dx[a] + 2.0 * h)).sum(1)
                     gi = qg.argmin(1)
                     ar = torch.arange(a.numel(), device=dev)
@@ -204,16 +219,20 @@ def sweep(
                         z[ab] = zg[gb]
                         tau[ab] = tg[gb]
                         s[ab] = s_grid[gb]
-                    w[ab] = wg[ar[better], gb]
+                    w[ab] = torch.zeros_like(w[ab]).index_copy(1, ks, wg[ar[better], gb])  # fmt: skip
                     x[ab] = torch.einsum("nk,nkl->nl", w[ab], s[ab])
                     moved += int(better.sum())
     return z, tau, w, moved
 
 
-def flux_scale(sne: SpectralNormalEq, s: torch.Tensor) -> torch.Tensor:
+def flux_scale(sne: SpectralNormalEq, s: torch.Tensor, use: torch.Tensor | None = None) -> torch.Tensor:  # fmt: skip
     """sigma_n of `learned_rest_frame.flux_scale`: sum over the atom's pairs of G_pp (t_p . sbar_n)^2 =
-    sbar_n^T M_nn sbar_n, sbar_n the mean of its K spectra."""
-    sbar = s.mean(1)
+    sbar_n^T M_nn sbar_n, sbar_n the mean of its K spectra (of those in `use`)."""
+    if use is None:
+        sbar = s.mean(1)
+    else:
+        u = use.to(s.device, s.dtype)
+        sbar = torch.einsum("nk,nkl->nl", u / u.sum(1, keepdim=True), s)
     info = (sbar * sne.diag_matvec(sbar)).sum(1)
     return info.clamp(min=1e-300).rsqrt()
 
@@ -233,10 +252,11 @@ def polish(
     gauge: ShiftGauge | None,
     anchors: dict[int, float] | None = None,
     anchors_only: bool = False,
+    use: torch.Tensor | None = None,
     chunk: int = 256,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, float]]:
     """`learned_rest_frame.polish` on the spectral normal equations: projected Adam on (templates, z, tau, w)
-    of chi2 / n_rows + roughness + gauge penalty, cosine-decayed rates, best state kept."""
+    of chi2 / n_rows + roughness + gauge penalty, cosine-decayed rates, best state kept. `use` as in `sweep`."""
     anchors = anchors or {}
     dev = z.device
     kw = dict(
@@ -259,10 +279,13 @@ def polish(
         )
     with torch.no_grad():
         s0 = spectra(model, z0, tau, **kw)
-        scale = torch.maximum(w.sum(1), flux_scale(sne, s0))[:, None]
+        scale = torch.maximum(w.sum(1), flux_scale(sne, s0, use))[:, None]
     zp = torch.nn.Parameter(z0.clamp(lo, hi))
     tp = torch.nn.Parameter(tau.clone().clamp(min=0.0, max=cfg.tau_max))
     wp = torch.nn.Parameter((w / scale).clamp(min=0.0))
+    barred = None if use is None else ~use.to(dev)
+    if barred is not None and bool((wp[barred] != 0).any()):
+        raise ValueError("an atom starts with weight on a latent it may not use")
     groups: list[dict[str, Any]] = [{"params": [zp, tp, wp], "lr": cfg.lr_atoms}]
     learn = learn_templates and isinstance(model, LearnedRestFrameSpectra)
     if learn:
@@ -325,6 +348,8 @@ def polish(
         loss.backward()
         if bool(fixed.any()):
             zp.grad[fixed] = 0.0
+        if barred is not None:
+            wp.grad[barred] = 0.0
         opt.step()
         sched.step()
         with torch.no_grad():
@@ -407,11 +432,12 @@ def redshift_profiles(
     tau_grid: np.ndarray,
     levels: tuple[float, ...] = (0.025, 0.16, 0.5, 0.84, 0.975),
     include_fit_tau: bool = True,
+    use: torch.Tensor | None = None,
     budget: int = 1 << 26,
 ) -> dict[str, np.ndarray]:
     """`learned_rest_frame.redshift_profiles`: each atom's chi2 over `z_grid` with its own (tau, w >= 0)
     profiled exactly and every other atom held at the fit; the fitted tau joins the tau grid when
-    `include_fit_tau`. Returns z_grid, dchi2 (N, Z), quantiles (N, levels) of the flat-prior posterior."""
+    `include_fit_tau`; `use` as in `sweep`. Returns z_grid, dchi2 (N, Z), quantiles (N, levels) of the flat-prior posterior."""
     dev, dt = sne.v.device, sne.v.dtype
     kw = dict(ln_lam=ln_lam, d_ln_lam=d_ln_lam, ref_rest=ref_rest)
     l0, L, K, N = sne.l0, sne.L, model.K, sne.n_atoms
@@ -427,9 +453,12 @@ def redshift_profiles(
         x = torch.einsum("nk,nkl->nl", fit["w"], s)
         h_all = sne.matvec(x) - sne.diag_matvec(x) - sne.v
         nb = _batch_size(Z * (T + 1), K, L, budget)
-        for i in range(0, N, nb):
-            a = torch.arange(i, min(i + nb, N), device=dev)
-            _, q = _cond_quadratic(sne, a, h_all[a], s_grid)
+        for a, ks in (
+            (part, ks)
+            for mine, ks in _latent_groups(use, N, K, dev)
+            for part in torch.nonzero(mine).flatten().split(nb)
+        ):
+            _, q = _cond_quadratic(sne, a, h_all[a], s_grid[:, ks])
             q = q.reshape(a.numel(), Z, T)
             if include_fit_tau:
                 t_own = fit["tau"][a]
@@ -442,11 +471,11 @@ def redshift_profiles(
                     **kw,
                 )
                 _, qo = _cond_quadratic(
-                    sne, a, h_all[a], s_own.reshape(a.numel(), Z, K, L)
+                    sne, a, h_all[a], s_own.reshape(a.numel(), Z, K, L)[:, :, ks]
                 )
                 q = torch.cat([q, qo[:, :, None]], 2)
             qm = q.amin(2).cpu().numpy()
-            dchi2[i : i + a.numel()] = qm - qm.min(1, keepdims=True)
+            dchi2[a.cpu().numpy()] = qm - qm.min(1, keepdims=True)
     p = np.exp(-0.5 * dchi2)
     cdf = (np.cumsum(p, 1) - 0.5 * p) / p.sum(1, keepdims=True)
     quant = np.stack(
@@ -473,6 +502,7 @@ def fit_population(
     init: dict[str, torch.Tensor] | None = None,
     start_sne: SpectralNormalEq | None = None,
     gauge_ref: Any = None,
+    use: torch.Tensor | None = None,
     log=print,
 ) -> dict[str, Any]:
     """`learned_rest_frame.fit_population` on spectral normal equations: rounds of grid sweep + polish (the
@@ -480,12 +510,12 @@ def fit_population(
     templates frozen. `cfg.start == 'deblended'` needs `start_sne` (`spectral_normal_eq.deblended_normal_eq`):
     every atom starts at its optimum with every neighbour free. The shift gauge is registered on
     `gauge_ref` (default: `model` as it starts), so a fit started from perturbed templates keeps the reference
-    of the unperturbed ones."""
+    of the unperturbed ones. `use` (N, K) bool: the latents each atom may use, e.g. stars and galaxies apart."""
     cfg = cfg or PopulationFitConfig()
     dev, dt = sne.v.device, sne.v.dtype
     N, K = sne.n_atoms, model.K
     kw = dict(ln_lam=ln_lam, d_ln_lam=d_ln_lam, ref_rest=ref_rest)
-    grid = dict(z_grid=cfg.z_grid, tau_grid=cfg.tau_grid, anchors=anchors)
+    grid = dict(z_grid=cfg.z_grid, tau_grid=cfg.tau_grid, anchors=anchors, use=use)
     zero = (
         torch.zeros(N, dtype=dt, device=dev),
         torch.zeros(N, dtype=dt, device=dev),
@@ -534,6 +564,7 @@ def fit_population(
             gauge=gauge,
             anchors=anchors,
             anchors_only=bool(anchors) and rd < cfg.anchor_warmup,
+            use=use,
             **kw,
         )
         h = {"round": rd, "moved": moved, "chi2_after_sweep": chi_sweep, **prec}
@@ -564,6 +595,7 @@ def fit_population(
             learn_templates=False,
             gauge=None,
             anchors=anchors,
+            use=use,
             **kw,
         )
         hist.append({"round": "final", "moved": moved, **prec})
@@ -590,13 +622,12 @@ def cross_fit_anchored(
     seed: int = 0,
     start_sne: SpectralNormalEq | None = None,
     fixed_z: dict[int, float] | None = None,
+    use: torch.Tensor | None = None,
     log=print,
 ) -> dict[str, Any]:
     """`learned_rest_frame.cross_fit_anchored`: fold f learns the templates with the spec-z of the other
     folds as anchors and reports the redshifts of fold f, which it never saw; atoms without a spec-z take the
     median over the fits. `fixed_z`: atoms held at a redshift in every fold and never scored (stars at 0)."""
-    import itertools
-
     cfg = cfg or PopulationFitConfig()
     idx = np.array(sorted(known_z), dtype=np.int64)
     rng = np.random.default_rng(seed)
@@ -625,6 +656,7 @@ def cross_fit_anchored(
             cfg=cfg,
             anchors=anchors,
             start_sne=start_sne,
+            use=use,
             log=log,
         )
         fit["model"] = model

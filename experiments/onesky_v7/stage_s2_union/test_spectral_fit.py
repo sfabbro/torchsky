@@ -440,3 +440,34 @@ def test_batched_eigh_matches_eigh_in_chunks():
         assert torch.allclose(ev, torch.linalg.eigvalsh(A), rtol=1e-10, atol=1e-10)
     e0, q0 = sn.batched_eigh(torch.zeros((0, 3, 3), dtype=torch.float64))
     assert e0.shape == (0, 3) and q0.shape == (0, 3, 3)
+
+
+def test_each_atom_keeps_to_its_own_latents(blended):
+    f = blended
+    sne, model, kw, N, K = f["sne"], f["model"], f["kw"], f["N"], f["model"].K
+    cfg = lrf.PopulationFitConfig(rounds=2, learn_templates=False, polish_steps=20, start="zero",
+                                  z_grid=np.linspace(0.0, 1.9, 39), verbose=False)  # fmt: skip
+    ref = sf.fit_population(model, sne, cfg=cfg, **kw)
+    same = sf.fit_population(model, sne, cfg=cfg, use=torch.ones(N, K, dtype=torch.bool), **kw)  # fmt: skip
+    for k in ("z", "tau", "w"):
+        assert torch.equal(ref[k], same[k])
+
+    # atoms 1 and 6 may use latents 1 and 3 only, the others 0 and 2; two kinds share blends
+    use = torch.zeros(N, K, dtype=torch.bool)
+    use[:, [0, 2]] = True
+    use[[1, 6]] = torch.tensor([False, True, False, True])
+    fit = sf.fit_population(model, sne, cfg=cfg, use=use, anchors={1: 0.4}, **kw)
+    assert bool((fit["w"][~use] == 0).all()) and bool((fit["w"].sum(1) > 0).all())
+    assert float(fit["z"][1]) == 0.4
+    assert fit["chi2_train_total"] >= ref["chi2_train_total"] * (1 - 1e-9)
+    # nothing is left for an unrestricted-by-mistake or a badly restricted solve to gain
+    z, tau, w, moved = sf.sweep(model, sne, fit["z"], fit["tau"], fit["w"], z_grid=np.linspace(0.0, 1.9, 39),
+                                tau_grid=cfg.tau_grid, anchors={1: 0.4}, use=use, **kw)  # fmt: skip
+    assert bool((w[~use] == 0).all())
+    prof = sf.redshift_profiles(model, sne, fit, z_grid=np.linspace(0.0, 1.9, 39), tau_grid=cfg.tau_grid, use=use, **kw)  # fmt: skip
+    one = sf.redshift_profiles(model, sne, fit, z_grid=np.linspace(0.0, 1.9, 39), tau_grid=cfg.tau_grid,
+                               use=use[1].expand(N, K), **kw)  # fmt: skip
+    assert np.allclose(prof["dchi2"][[1, 6]], one["dchi2"][[1, 6]], atol=1e-6)
+    assert not np.allclose(prof["dchi2"][0], one["dchi2"][0], atol=1e-3)
+    with pytest.raises(ValueError):
+        sf.fit_population(model, sne, cfg=cfg, use=torch.zeros(N, K, dtype=torch.bool), **kw)  # fmt: skip
