@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import torch
 import pytest
 
 _HERE = Path(__file__).resolve().parent
@@ -408,6 +409,13 @@ def test_a_shared_redshift_offset_is_scored_apart_from_failures():
         r["ab_below_19"]["n"] == 150 and abs(r["ab_below_19"]["outliers"] - 0.2) < 0.03
     )
     assert T.offset_removed_scores(p[:2], ab)["all"] == {"n": 2}
+
+
+def test_a_source_without_data_is_not_a_failed_redshift():
+    v = torch.zeros(3, 5)
+    v[0, 2], v[2, 4] = 1.0, -1.0
+    m = {i: {"z_spec": 0.1 * (i + 1)} for i in range(3)}
+    assert set(T.matched_with_data(m, v)) == {0, 2}
 
 
 def test_published_start_and_stars_at_redshift_zero(tmp_path, monkeypatch):

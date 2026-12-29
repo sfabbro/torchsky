@@ -860,6 +860,13 @@ def source_summary(chi2, null, rows, ab, star, ref=None) -> dict[str, Any]:
     }  # fmt: skip
 
 
+def matched_with_data(matches: dict[int, dict[str, float]], v: torch.Tensor) -> dict[int, dict[str, float]]:  # fmt: skip
+    """The spec-z matches whose atom has training light at all (`v`, the normal equations' right-hand sides): a
+    fit leaves the others at their starting redshift, which says nothing about any arm."""
+    has = (v != 0).any(1).cpu().numpy()
+    return {i: m for i, m in matches.items() if has[i]}
+
+
 def specz_by_ab(per_atom: list[dict[str, Any]], ab: np.ndarray) -> dict[str, Any]:
     """Spec-z bias, NMAD and outlier fraction (|dz| > 0.15) of the matched galaxies (z > 0.05) by AB."""
     p = [q for q in per_atom if q["z_spec"] > 0.05]
@@ -981,10 +988,10 @@ def run_fit(a: argparse.Namespace) -> None:
     truth = specz_truth(a, scene)
     matches = match_atoms_to_specz(scene.xy_arcsec[kept], truth, ra0_deg=scene.ra0, dec0_deg=scene.dec0,
                                    radius_arcsec=a.match_radius) if truth["objects"] else {}  # fmt: skip
+    n_all, matches = len(matches), matched_with_data(matches, sne.v)
     known = {i: m["z_spec"] for i, m in matches.items() if m["z_spec"] > 0.05}
-    log(
-        f"spec-z: {len(truth['objects'])} objects, {len(matches)} matched to atoms ({len(known)} at z > 0.05)"
-    )
+    log(f"spec-z: {len(truth['objects'])} objects, {n_all} matched to atoms, {n_all - len(matches)} of them without "
+        f"training data and left out, {len(known)} of the rest at z > 0.05")  # fmt: skip
 
     # a Gaia astrometric star is in the Galaxy: its redshift is known without a spectrum
     stars_z0 = {int(i): 0.0 for i in np.flatnonzero(star)} if a.star_z0 else {}
