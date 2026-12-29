@@ -150,6 +150,12 @@ def fit_galaxies(
         p if isinstance(p, Tensor) else torch.as_tensor(p, dtype=torch.float64)
         for p in (ra_deg, dec_deg)
     )
+    homes = [record._home(b) for b in bands]
+    if any(home.target != homes[0].target for home in homes):
+        raise ValueError(
+            "these bands have cells of different width; gather them with wider=False"
+        )
+    record = homes[0]
     fields = [record._field(b, ra, dec, sky) for b in bands]
     x, y, pitch = fields[0].x, fields[0].y, _pitch(record.target)
     ra, dec = (_to(p, x.device, x.dtype) for p in (ra, dec))

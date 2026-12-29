@@ -27,8 +27,23 @@ theta = torch.linspace(0.1, torch.pi - 0.1, 15, dtype=torch.float64)
 out = torch.ops.torchsky.spectral_spin_interpolate_recurrence(
     alms, theta, lmax, lmax, 2
 )
+spectra = []
+if hasattr(torch.ops.torchsky, "spectra_hear"):  # built with GCC or Clang
+    shapes = torch.randn(37, 3, 5)
+    shapes[..., 0] = 2.0
+    given = (
+        torch.randn(9, 3, 3), torch.rand(9, 3), torch.randn(37, 3), shapes,
+        torch.rand(2, 3), torch.randn(37), torch.tensor([36, 1]), torch.arange(37),
+        torch.randn(9, 37),
+    )
+    told = torch.ops.torchsky.spectra_hear(*given)
+    steps = torch.ops.torchsky.spectra_hear_backward(*given, *told, True)
+    # single precision: each of them by its largest number
+    spectra = [x.flatten() / x.abs().max() for x in (*told, *steps)]
+    spectra = torch.cat(spectra).tolist()
 print(json.dumps({
     "isa": _cpp.selected_cpu_isa(),
+    "spectra": spectra,
     "real": out.real.reshape(-1).tolist(),
     "imag": out.imag.reshape(-1).tolist(),
 }))
@@ -45,7 +60,7 @@ def _run(isa: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_forced_scalar_and_native_ishioka_parity() -> None:
+def test_forced_scalar_and_native_parity() -> None:
     scalar = _run("scalar")
     native = _run("native")
     assert scalar.returncode == 0, scalar.stderr
@@ -59,6 +74,9 @@ def test_forced_scalar_and_native_ishioka_parity() -> None:
     )
     assert native_payload["imag"] == pytest.approx(
         scalar_payload["imag"], rel=5e-13, abs=5e-14
+    )
+    assert native_payload["spectra"] == pytest.approx(
+        scalar_payload["spectra"], rel=1e-3, abs=1e-5
     )
 
 

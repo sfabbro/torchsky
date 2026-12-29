@@ -73,16 +73,18 @@ real exposures of five telescopes.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import partial
-from typing import Any, NamedTuple
+from functools import partial, wraps
+from typing import Any, Concatenate, NamedTuple, Self
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 from torch.autograd.function import once_differentiable
 
+from .._instruments import passbands
 from ..device import _to, _work_device
 from ..map.image_plane_common import _convert_world_between_wcs
 from ..map.observation import ImageObservation, Target
@@ -115,8 +117,11 @@ _CHUNK = 1 << 20
 _AT_ONCE = 1 << 16
 # Pitch, in detector pixels, of the lattice that finds the part of an exposure on a target.
 _LATTICE = 64
+_Box = tuple[slice, slice]  # rows and columns
 # Nodes per axis of the splines that read a sky between cells.
 _NODES = 6
+# A band gets wider cells as long as so many of them lie across its blur, and along the map.
+_ACROSS, _ALONG = 8, 32
 # Their weights at a position ``t`` past a node, times 120: one row for each power of ``t``.
 _QUINTIC = (
     (1, 26, 66, 26, 1, 0),
@@ -749,6 +754,51 @@ def _pitch(target: Target) -> float:
     return math.sqrt(target.wcs.pixel_area()) * 3600.0
 
 
+def _doubled(target: Target, times: int) -> Target:
+    """The same place in cells that hold ``times`` by ``times`` of those of ``target``."""
+    header, shape = dict(target.header), [-(-n // times) for n in target.shape]
+    turned = [k for k in header if k.startswith("CD") and k[2:3].isdigit()]
+    for card in turned or ("CDELT1", "CDELT2"):
+        header[card] = header.get(card, 1.0) * times
+    for card in ("CRPIX1", "CRPIX2"):
+        header[card] = (header.get(card, 0.0) - 0.5) / times + 0.5
+    # a distortion (SIP) is a polynomial in cells, which gives cells
+    for card in header:
+        if term := re.fullmatch(r"[AB]P?_(\d)_(\d)", card):
+            header[card] *= float(times) ** (int(term[1]) + int(term[2]) - 1)
+    return Target(header, (shape[0], shape[1]))
+
+
+def _doublings(wide: Target, target: Target) -> int:
+    """How often the cells of ``target`` double to give those of ``wide``."""
+    return round(math.log2(_pitch(wide) / _pitch(target)))
+
+
+def _finer(maps: Tensor, times: int, box: _Box, smooth: bool = False) -> Tensor:
+    """What maps ``(M, H, W)`` have on cells ``times`` narrower, in a box of these: on
+    straight lines between their cells, or on the splines of a map that a blur has made
+    ``smooth``."""
+    if times == 1:
+        return maps[..., box[0], box[1]]
+    if smooth:
+        maps = _knots(maps)
+    for axis, side in zip((-2, -1), box, strict=True):
+        cells = torch.arange(side.start, side.stop, device=maps.device)
+        place = _to(cells + 0.5, None, maps.dtype) / times - 0.5
+        first = torch.floor(place)
+        t = place - first
+        share = _spline(t) if smooth else torch.stack([1 - t, t], -1)
+        shape = [1] * maps.ndim
+        shape[axis] = -1
+        node = first.long() + 1 - share.shape[1] // 2
+        last, total = maps.shape[axis] - 1, maps.new_zeros(())
+        for j in range(share.shape[1]):
+            near = maps.index_select(axis, (node + j).clamp(0, last))
+            total = total + share[:, j].view(shape) * near
+        maps = total
+    return maps
+
+
 def _as_wcs(wcs: Any) -> Any:
     return WCS(dict(wcs)) if isinstance(wcs, Mapping) else wcs
 
@@ -1168,13 +1218,56 @@ class Exposure:
         )
 
 
+def _index(bands: Sequence[str], band: str) -> int:
+    if band not in bands:
+        raise KeyError(f"no band {band!r}; there are {', '.join(bands)}")
+    return list(bands).index(band)
+
+
+class _Bands:
+    """What a record and a sky have in common: a band whose blur is wide has cells of its
+    own, 2, 4, 8 ... times as wide as those of the target. It is in a record, or a sky, of
+    its own then, which is the one that is ``wider``."""
+
+    own: tuple[str, ...]
+    wider: Self | None
+
+    def _parts(self) -> list[Self]:
+        """This one and all wider ones."""
+        return [self, *(self.wider._parts() if self.wider else [])]
+
+    @property
+    def bands(self) -> tuple[str, ...]:
+        """The names of all bands."""
+        return tuple(b for part in self._parts() for b in part.own)
+
+    def _home(self, band: str) -> Self:
+        """The part that holds this band."""
+        for part in self._parts():
+            if band in part.own:
+                return part
+        raise KeyError(f"no band {band!r}; there are {', '.join(self.bands)}")
+
+
+def _at_home[S: _Bands, **P, R](
+    read: Callable[Concatenate[S, str, P], R],
+) -> Callable[Concatenate[S, str, P], R]:
+    """A read of one band, on the cells that this band has."""
+
+    @wraps(read)
+    def there(self: S, band: str, *args: P.args, **kwargs: P.kwargs) -> R:
+        return read(self._home(band), band, *args, **kwargs)
+
+    return there
+
+
 @dataclass(frozen=True, eq=False)
-class Sky:
+class Sky(_Bands):
     """The sky as the telescope of each band passes it, before pixels sample it.
 
     Args:
         target: the grid.
-        bands: their names.
+        own: the names of the bands on its cells.
         mean: ``(B, Q, H, W)``, one map per kernel of the blur, in the data's unit. Every
             cell needs a value: one hole would reach the whole map through the blur.
         variance: ``(B, H, W)``, of mode 0, or ``None`` if it is not known.
@@ -1184,17 +1277,20 @@ class Sky:
             that is alike over about ``2**l`` cells, for ``l`` = 0, 1, 2 ... Each is a map
             ``(B, h, w)`` on squares of ``2**max(1, l - 1)`` cells. ``None`` if it is not
             known.
+        wider: the sky in bands whose blur is wide, on cells 2, 4, 8 ... times as wide (see
+            :func:`gather`).
     """
 
     target: Target
-    bands: tuple[str, ...]
+    own: tuple[str, ...]
     mean: Tensor
     variance: Tensor | None = None
     kernel: Tensor | None = None
     shared: tuple[Tensor, ...] | None = None
+    wider: Sky | None = None
 
     def __post_init__(self) -> None:
-        shape = (len(self.bands), *self.target.shape)
+        shape = (len(self.own), *self.target.shape)
         if self.mean.ndim != 4 or (self.mean.shape[0], *self.mean.shape[2:]) != shape:
             raise ValueError("mean must have shape (bands, modes, *target.shape)")
         if self.variance is not None and self.variance.shape != shape:
@@ -1211,16 +1307,29 @@ class Sky:
             if part.shape != (shape[0], *(-(-n // side) for n in shape[1:])):
                 raise ValueError(f"part {level} of the shared error has a wrong shape")
 
+    @_at_home
     def __getitem__(self, band: str) -> Tensor:
-        """The maps ``(Q, H, W)`` of one band."""
-        return self.mean[_index(self.bands, band)]
+        """The maps ``(Q, H, W)`` of one band, on the cells that it has."""
+        return self.mean[_index(self.own, band)]
 
     def image(self, band: str) -> tuple[Tensor, Tensor | None]:
         """The blurred sky of one band, and the variance of each cell if it is known:
-        ``(H, W)`` each."""
-        b = _index(self.bands, band)
-        return self.mean[b, 0], None if self.variance is None else self.variance[b]
+        ``(H, W)`` each, on the cells of the target."""
+        home = self._home(band)
+        b = _index(home.own, band)
+        mean, variance = self._shown(home, home.mean[b, :1], smooth=True)[0], None
+        if home.variance is not None:
+            variance = self._shown(home, home.variance[b][None])[0]
+        return mean, variance
 
+    def _shown(self, home: Sky, maps: Tensor, smooth: bool = False) -> Tensor:
+        """Maps ``(M, h, w)`` on the cells of ``home``, on those of the target."""
+        rows, columns = self.target.shape
+        everywhere = (slice(0, rows), slice(0, columns))
+        times = 1 if home is self else 2 ** _doublings(home.target, self.target)
+        return _finer(maps, times, everywhere, smooth)
+
+    @_at_home
     def _errors(self, band: str, rows: Tensor, columns: Tensor) -> Tensor:
         """The size ``(L, N, h, w)`` of every part of the error of a band, in the cells of ``N``
         rectangles with these ``rows (N, h)`` and ``columns (N, w)``."""
@@ -1229,10 +1338,11 @@ class Sky:
                 "this sky does not say how far cells share their errors; "
                 "that of Learned() does"
             )
-        b = _index(self.bands, band)
+        b = _index(self.own, band)
         found = [part[b] for part in self.shared]
         return _sums.amplitudes(self.variance[b], found, rows, columns)
 
+    @_at_home
     def sum(
         self,
         band: str,
@@ -1261,7 +1371,7 @@ class Sky:
                 counts nothing. A sum that reaches over the edge of the target is not known,
                 and comes out as NaN.
         """
-        b, wcs = _index(self.bands, band), self.target.wcs
+        b, wcs = _index(self.own, band), self.target.wcs
         light, device = self.mean[b, 0], _work_device(self.mean)
         ra, dec = (
             _to(p if isinstance(p, Tensor) else torch.tensor(p), device, torch.float64)
@@ -1309,13 +1419,15 @@ class Sky:
         """The light ``(B, H, W)`` of another sky that is as likely as this one: that of this
         sky, with an example of the errors that it states. Neighbours share them as far as
         ``shared`` says. Every call gives another example, and every band its own."""
-        lines = [
-            torch.arange(n, device=self.mean.device)[None] for n in self.target.shape
-        ]
-        skies = [
-            self[band][0] + _sums.noise(self._errors(band, *lines)[:, 0], generator)
-            for band in self.bands
-        ]
+        skies = []
+        for part in self._parts():
+            lines = [
+                torch.arange(n, device=part.mean.device)[None]
+                for n in part.target.shape
+            ]
+            for band in part.own:
+                noise = _sums.noise(part._errors(band, *lines)[:, 0], generator)
+                skies.append(self._shown(part, (part[band][0] + noise)[None], True)[0])
         return torch.stack(skies)
 
 
@@ -1399,14 +1511,8 @@ class Motions:
         return self.covariance.diagonal(dim1=-2, dim2=-1).sqrt()
 
 
-def _index(bands: Sequence[str], band: str) -> int:
-    if band not in bands:
-        raise KeyError(f"no band {band!r}; there are {', '.join(bands)}")
-    return list(bands).index(band)
-
-
 @dataclass(frozen=True, eq=False)
-class Record:
+class Record(_Bands):
     """What a set of exposures says about the sky, per band.
 
     Records on one target add (``night_1 + night_2``) and subtract. The sum of two
@@ -1414,7 +1520,7 @@ class Record:
 
     Args:
         target: the grid.
-        bands: their names.
+        own: the names of the bands on its cells.
         data: ``(B, Q, H, W)``, the sums ``D_q``.
         weight: ``(B, Q, Q, H, W)``, the sums ``W_qp``.
         kernel: ``(B, Q, K, K)``, the blur.
@@ -1433,10 +1539,12 @@ class Record:
         grain: ``(B, 1, H, W)``, what one photon adds to the sums of a cell, in a record
             whose weights count the photons of a sky already (see :meth:`residual`). A
             change has a second map, for the photons of the earlier date.
+        wider: the record of bands whose blur is wide, on cells 2, 4, 8 ... times as wide
+            (see :func:`gather`).
     """
 
     target: Target
-    bands: tuple[str, ...]
+    own: tuple[str, ...]
     data: Tensor
     weight: Tensor
     kernel: Tensor
@@ -1446,15 +1554,17 @@ class Record:
     misplaced: Tensor | None = None
     passband: tuple[tuple[float, float] | None, ...] | None = None
     grain: Tensor | None = None
+    wider: Record | None = None
 
     def _noise_or_zeros(self) -> Tensor:
         if self.noise is None:
-            return self.data.new_zeros(len(self.bands), 3)
+            return self.data.new_zeros(len(self.own), 3)
         return F.pad(self.noise, (0, 3 - self.noise.shape[1]))
 
+    @_at_home
     def _select(self, band: str) -> Record:
         """The record of one band."""
-        b = _index(self.bands, band)
+        b = _index(self.own, band)
         one = slice(b, b + 1)
         return Record(
             self.target,
@@ -1473,7 +1583,7 @@ class Record:
     def _each(self) -> Iterator[Record]:
         """The record band by band, each with the modes and the cells of its own blur, so
         that a sharp band does not pay for a blurry one."""
-        for band in self.bands:
+        for band in self.own:
             r = self._select(band)
             q, half = _modes(r.kernel[0]), r.kernel.shape[-1] // 2
             reach = int((torch.nonzero(r.kernel[0])[:, 1:] - half).abs().max())
@@ -1492,7 +1602,18 @@ class Record:
         new = [b for b in other.bands if b not in self.bands]
         if sign < 0 and new:
             raise ValueError(f"nothing to subtract from in {', '.join(new)}")
-        return _join(self.target, [(1, self), (sign, other)])
+        for band in set(self.bands).intersection(other.bands):
+            if self._home(band).target != other._home(band).target:
+                raise ValueError(
+                    f"{band} has wider cells in one of the two records; gather both about "
+                    "one sky, or both with wider=False"
+                )
+        parts: dict[int, list[tuple[int, Record]]] = {}
+        for way, r in ((1, self), (sign, other)):
+            for part in r._parts():
+                level = _doublings(part.target, self.target)
+                parts.setdefault(level, []).append((way, part))
+        return _nested(_join(some[0][1].target, some) for some in parts.values())
 
     def __add__(self, other: Record) -> Record:
         return self._merge(other, 1)
@@ -1508,7 +1629,8 @@ class Record:
         ``variance`` of the exposures alone: what ``photon`` adds to it does not count here.
         """
         s = _matching(self, sky)
-        return (s * (_times(self.weight, s) - 2 * self.data)).sum()
+        own = (s * (_times(self.weight, s) - 2 * self.data)).sum()
+        return own if self.wider is None else own + self.wider.chi2(sky)
 
     def _light(self, sky: Sky | None, listed: Tensor | None = None) -> Tensor | None:
         """The light ``(B, Q, H, W)`` that the exposures saw: of the sky that the record was
@@ -1525,6 +1647,35 @@ class Record:
         """How many times as large ``light`` makes the variance of every cell, ``(B, H, W)``."""
         noise = self._noise_or_zeros()
         return 1 + noise[:, 1, None, None] * light[:, 0].clamp(min=0)
+
+    def _with(
+        self,
+        names: Sequence[str],
+        like: Sequence[int],
+        passbands: Sequence[tuple[float, float] | None],
+    ) -> Record:
+        """The record with further bands that have no value. Each has the blur and the noise of
+        the band at its place in ``like``."""
+
+        def more(maps: Tensor | None) -> Tensor | None:
+            if maps is None:
+                return None
+            return torch.cat([maps, torch.zeros_like(maps[list(like)])])
+
+        noise, said = self._noise_or_zeros(), self.passband or (None,) * len(self.own)
+        return replace(
+            self,
+            own=(*self.own, *names),
+            data=torch.cat([self.data, torch.zeros_like(self.data[list(like)])]),
+            weight=torch.cat([self.weight, torch.zeros_like(self.weight[list(like)])]),
+            kernel=torch.cat([self.kernel, self.kernel[list(like)]]),
+            count=(*self.count, *(0 for _ in names)),
+            noise=torch.cat([noise, noise[list(like)]]),
+            about=more(self.about),
+            misplaced=more(self.misplaced),
+            passband=(*said, *passbands),
+            grain=more(self.grain),
+        )
 
     def _lit(self, sky: Sky | None, listed: Tensor | None = None) -> Record:
         """The record with the photon noise of the light in its weights, once and for all."""
@@ -1572,7 +1723,8 @@ class Record:
         else of ``sky``, and what the errors of the blurs make of its light."""
         r = self._weighed(sky)
         data = r.data - _times(r.weight, _matching(self, sky))
-        return replace(r, data=data, about=None)
+        wider = None if self.wider is None else self.wider.residual(sky)
+        return replace(r, data=data, about=None, wider=wider)
 
     def _beyond(self, sky: Sky | None, listed: Tensor | None = None) -> Record:
         """What ``sky`` leaves of one band, or all of its light, as if no sky had held any.
@@ -1606,10 +1758,17 @@ class Record:
                 gathered (``gather(..., sky=sky)``). The two sets sample the sky at
                 different places, so only what it leaves can be compared.
         """
-        if self.target != before.target or self.bands != before.bands:
+        if self.target != before.target or self.own != before.own:
             raise ValueError(
                 "a change needs two records of one target and the same bands"
             )
+        wider = None
+        if self.wider is not None and before.wider is not None:
+            wider = self.wider.change(before.wider, sky)
+        elif self.wider is not before.wider:
+            raise ValueError("a change needs the same bands in both records")
+        if not self.own:
+            return replace(self, wider=wider)
         new, old = self, before
         if not torch.equal(
             self.kernel, before.kernel
@@ -1651,8 +1810,10 @@ class Record:
             weight=weight,
             misplaced=sum(wrong) if wrong else None,
             grain=torch.cat(ends, 1) * gain[:, None],
+            wider=wider,
         )
 
+    @_at_home
     def coadd(self, band: str, fwhm_arcsec: float) -> tuple[Tensor, Tensor]:
         """The weighted mean image and its variance, for looking at.
 
@@ -1674,13 +1835,14 @@ class Record:
         spread = noise.back(weight.clamp(min=0))[0] / total**2
         return image, torch.where(seen, spread, math.inf)
 
+    @_at_home
     def read_error(self, band: str) -> float:
         """Relative rms error of reading a point source of ``band`` between cells.
 
         Averaged over all positions within a cell. It falls steeply as the cells get
         smaller, and says whether they are small enough.
         """
-        k = self.kernel[_index(self.bands, band), 0].detach().cpu().double()
+        k = self.kernel[_index(self.own, band), 0].detach().cpu().double()
         n = _fast_len(2 * k.shape[-1])
         power = torch.fft.fft2(k, s=(n, n)).abs() ** 2
         t = (torch.arange(16, dtype=torch.float64) + 0.5) / 16
@@ -1695,6 +1857,7 @@ class Record:
         ).clamp(min=0)
         return math.sqrt(float((power * error).sum() / power.sum()))
 
+    @_at_home
     def detect(
         self,
         band: str,
@@ -1770,6 +1933,7 @@ class Record:
         )
         return {"ra_deg": ra, "dec_deg": dec, "flux": flux, "snr": ratio}
 
+    @_at_home
     def measure(
         self,
         band: str,
@@ -1834,7 +1998,7 @@ class Record:
         fit = partial(self._field, band, ra_deg, dec_deg, *way)
         field = fit()
         flux, error, pairs, values = field.solved()
-        said = self._noise_or_zeros()[_index(self.bands, band), 1:]
+        said = self._noise_or_zeros()[_index(self.own, band), 1:]
         if self.about is None and about is None and bool((said > 0).any()):
             # The errors of the blurs carry light far. A source that the exposures did not
             # see may have any flux, and would spoil the errors of all others. So only the
@@ -1849,7 +2013,7 @@ class Record:
                 field = fit(torch.stack([field.light(f) for f in (flux, known)]))
                 flux, error, pairs, values = field.solved()
         if about is not None:
-            kernel = self.kernel[_index(self.bands, band)][:1]
+            kernel = self.kernel[_index(self.own, band)][:1]
             image = _to(
                 _softened(_maps(about, self.target, band, kernel)),
                 *(flux.device, flux.dtype),
@@ -1864,6 +2028,7 @@ class Record:
         )
         return Fluxes(flux * area, error * area, covariance, ra_deg, dec_deg)
 
+    @_at_home
     def _field(
         self,
         band: str,
@@ -1917,6 +2082,7 @@ class Record:
             *(radius, 10 * radius, background, rounding, spread),
         )
 
+    @_at_home
     def motion(
         self,
         band: str,
@@ -2768,7 +2934,7 @@ def _join(target: Target, parts: Sequence[tuple[int, Record]]) -> Record:
     passband: dict[str, tuple[float, float] | None] = {}
     moved = []
     for sign, r in parts:
-        for i, name in enumerate(r.bands):
+        for i, name in enumerate(r.own):
             said = None if r.passband is None else r.passband[i]
             passband[name] = passband.get(name) or said
             own = r.kernel[i, : _modes(r.kernel[i])]
@@ -2783,6 +2949,8 @@ def _join(target: Target, parts: Sequence[tuple[int, Record]]) -> Record:
             if any(r.grain is not None for _, r in parts):
                 own = r._grains()[i].expand(2, *target.shape)
                 grain.setdefault(name, []).append((total, own))
+    if not kernels:
+        return parts[0][1]
     modes = max(len(k) for k in kernels.values())
     size = max(k.shape[-1] for k in kernels.values())
     like = parts[0][1].data
@@ -2802,7 +2970,7 @@ def _join(target: Target, parts: Sequence[tuple[int, Record]]) -> Record:
     # records about one sky hold the same kernels, so their sum is about it too
     about = parts[0][1].about
     for _, r in parts:
-        same = r.bands == names and torch.equal(r.kernel, kernel)
+        same = r.own == names and torch.equal(r.kernel, kernel)
         if about is None or r.about is None or not same:
             about = None
         elif not torch.equal(r.about, about):
@@ -2815,6 +2983,16 @@ def _join(target: Target, parts: Sequence[tuple[int, Record]]) -> Record:
     return Record(
         target, names, data, weight, kernel, counts, typical, about, more, said, ends
     )
+
+
+def _nested(parts: Iterable[Record]) -> Record:
+    """One record from those of bands with cells of different width."""
+    found = None
+    for part in sorted(parts, key=lambda r: _pitch(r.target), reverse=True):
+        found = replace(part, wider=found)
+    if found is None:
+        raise ValueError("no record")
+    return found
 
 
 def _mean(rows: Sequence[tuple[Tensor, Tensor]]) -> Tensor:
@@ -2834,6 +3012,7 @@ def _another_blur(band: str) -> ValueError:
 
 def _maps(sky: Sky, target: Target, band: str, kernel: Tensor) -> Tensor:
     """The sky of ``band`` through the kernels ``(Q, K, K)`` of an exposure or a record."""
+    sky = sky._home(band)
     if sky.target != target:
         raise ValueError("the sky is on another target")
     maps = sky[band]
@@ -2841,7 +3020,7 @@ def _maps(sky: Sky, target: Target, band: str, kernel: Tensor) -> Tensor:
         if maps.shape[0] < kernel.shape[0]:
             raise ValueError(f"the sky of {band} has fewer modes than the blur")
         return maps[: kernel.shape[0]]
-    own = sky.kernel[_index(sky.bands, band)]
+    own = sky.kernel[_index(sky.own, band)]
     own = own[: _modes(own)]
     q = _modes(kernel)
     known, share = _span(own, _to(kernel[:q], own.device, own.dtype))
@@ -2854,13 +3033,12 @@ def _maps(sky: Sky, target: Target, band: str, kernel: Tensor) -> Tensor:
 
 
 def _matching(record: Record, sky: Sky) -> Tensor:
-    """The mean of ``sky`` for the bands of ``record``, ``(B, Q, H, W)``."""
-    return torch.stack(
-        [
-            _maps(sky, record.target, band, kernel)
-            for band, kernel in zip(record.bands, record.kernel, strict=True)
-        ]
-    )
+    """The mean of ``sky`` for the own bands of ``record``, ``(B, Q, H, W)``."""
+    each = [
+        _maps(sky, record.target, band, kernel)
+        for band, kernel in zip(record.own, record.kernel, strict=True)
+    ]
+    return torch.stack(each) if each else record.data
 
 
 # ------------------------------------------------------------------ sky and exposures
@@ -2896,6 +3074,7 @@ def predict(sky: Sky, exposure: Exposure) -> Tensor:
     A pixel that lies outside the sky's target is NaN. The result is differentiable in
     ``sky.mean``, and in the pointing when ``exposure.wcs`` is an object that is.
     """
+    sky = sky._home(exposure.band)
     maps = _maps(sky, sky.target, exposure.band, _kernel(exposure, sky.target))
     dtype = torch.promote_types(maps.dtype, exposure.data.dtype)
     knots = _knots(maps)
@@ -2907,8 +3086,28 @@ def predict(sky: Sky, exposure: Exposure) -> Tensor:
     return out
 
 
+def _own_cells(first: Exposure, target: Target) -> Target:
+    """The cells for a band, by the blur of an exposure of it."""
+    if isinstance(first.response.psf, Tensor):  # it is made for the cells of the target
+        return target
+    # The blur is at least about as wide as a pixel, so cells of this width show how wide.
+    pixel = float(_cells(first, target).det().abs().sqrt())
+    trial = 2 ** max(0, math.floor(math.log2(pixel)))
+    k = _kernel(first, _doubled(target, trial))[0].double()
+    fwhm = trial * float(
+        (k.sum() ** 2 / (k**2).sum() * 2 * math.log(2) / math.pi).sqrt()
+    )
+    times = min(fwhm / _ACROSS, min(target.shape) / _ALONG)
+    level = max(0, math.floor(math.log2(max(times, 1.0))))
+    return _doubled(target, 2**level) if level else target
+
+
 def gather(
-    exposures: Iterable[Exposure], target: Target, *, sky: Sky | None = None
+    exposures: Iterable[Exposure],
+    target: Target,
+    *,
+    sky: Sky | None = None,
+    wider: bool = True,
 ) -> Record:
     """Everything the exposures say about the sky, on ``target``.
 
@@ -2929,20 +3128,43 @@ def gather(
             cells acts only on the difference from this sky. A solve is also steady
             beside holes in the data, such as the core of a saturated star, and beside
             pixels that weigh much less than their neighbours.
+        wider: whether a band may have cells 2, 4, 8 ... times as wide as those of the
+            target, as long as eight of them lie across the blur of its first exposure. The
+            sums, the solves and the reads of a blurry band then cost far less, and mean the
+            same. With a ``sky``, the bands have the cells that they have there.
     """
     sums: dict[str, _Sums] = {}
     for e in exposures:
         if e.band not in sums:
-            sums[e.band] = _Sums(e, target, sky)
+            if sky is not None:
+                home = sky._home(e.band).target
+            else:
+                home = _own_cells(e, target) if wider else target
+            sums[e.band] = _Sums(e, home, sky)
         sums[e.band].add(e)
     if not sums:
         raise ValueError("gather needs at least one exposure")
-    record = _join(target, [(1, s.record(band)) for band, s in sums.items()])
-    if sky is None:
-        return record
-    about = _matching(record, sky)
-    held = _times(record.weight, about)
-    return replace(record, data=record.data + held, about=about)
+    if sky is not None and sky.target != target:
+        raise ValueError("the sky is on another target")
+    parts: dict[int, list[tuple[int, Record]]] = {}
+    for band, s in sums.items():
+        level = _doublings(s.target, target)
+        parts.setdefault(level, []).append((1, s.record(band)))
+    found = [_join(some[0][1].target, some) for some in parts.values()]
+    if sky is not None:
+        for k, part in enumerate(found):
+            about = _matching(part, sky)
+            held = _times(part.weight, about)
+            found[k] = replace(part, data=part.data + held, about=about)
+    if 0 not in parts:  # no band has the cells of the target
+        like = found[0].data.new_zeros
+        nothing = (
+            like(0, 1, *target.shape),
+            like(0, 1, 1, *target.shape),
+            like(0, 1, 1, 1),
+        )
+        found.append(Record(target, (), *nothing, (), passband=()))
+    return _nested(found)
 
 
 def _pairs(n: int) -> list[tuple[int, int]]:
@@ -2966,8 +3188,9 @@ class _Sums:
     def __init__(self, first: Exposure, target: Target, sky: Sky | None) -> None:
         self.target, self.like, self.sky = target, first.data, None
         self.kernel = _kernel(first, target)
+        sky = None if sky is None else sky._home(first.band)
         if sky is not None and sky.kernel is not None:
-            own = sky.kernel[_index(sky.bands, first.band)]
+            own = sky.kernel[_index(sky.own, first.band)]
             self.kernel = _to(own[: _modes(own)], self.like.device, self.like.dtype)
         if sky is not None:
             maps = _maps(sky, target, first.band, self.kernel)
@@ -3076,17 +3299,72 @@ Prior = Callable[
 ]
 
 
-def infer(record: Record, prior: Prior) -> Sky:
+def _asked(
+    record: Record, bands: Mapping[str, tuple[float, float]] | Iterable[str]
+) -> Record:
+    """The record with bands that no exposure has seen. Each is like the band next to it in
+    wavelength, with the same cells, but without a value."""
+    listed, seen = passbands(), {}
+    for part in record._parts():
+        said = part.passband or (None,) * len(part.own)
+        seen |= {b: p or listed.get(b) for b, p in zip(part.own, said, strict=True)}
+    asked = bands if isinstance(bands, Mapping) else {b: listed.get(b) for b in bands}
+    new = {b: p for b, p in asked.items() if b not in seen}
+    waves = {b: p[0] for b, p in (seen | new).items() if p}
+    if unknown := [b for b in seen | new if b not in waves]:
+        raise ValueError(f"no wavelength for {', '.join(unknown)}")
+
+    def apart(one: str, other: str) -> float:
+        return abs(math.log(waves[one] / waves[other]))
+
+    beside = {b: min(seen, key=partial(apart, b)) for b in new}
+    every = seen | new
+
+    def filled(part: Record) -> Record:
+        here = [b for b in new if beside[b] in part.own]
+        part = replace(part, passband=tuple(every[b] for b in part.own))
+        like = [part.own.index(beside[b]) for b in here]
+        return part._with(here, like, [every[b] for b in here])
+
+    return _nested(filled(part) for part in record._parts())
+
+
+def infer(
+    record: Record,
+    prior: Prior,
+    *,
+    bands: Mapping[str, tuple[float, float]] | Iterable[str] = (),
+) -> Sky:
     """The sky, given a record and a prior.
 
     Args:
         record: from :func:`gather`.
         prior: :class:`Positive`, :class:`Around`, or any callable from a record to a
             mean ``(B, Q, H, W)`` and a variance ``(B, H, W)`` or ``None``, and to what
-            :class:`Sky` calls ``shared`` if it knows that.
+            :class:`Sky` calls ``shared`` if it knows that. It is called for the bands with
+            cells of each width by themselves, unless it has a method ``together`` that
+            takes them all as a list of records, the finest cells first.
+        bands: further bands, which no exposure has seen: their names, or each name with its
+            pivot wavelength and width in micron. The prior has to tell their light from the
+            other bands, as :class:`~torchsky.experimental.learned.Learned` does. Each has the
+            blur of the band next to it in wavelength.
     """
-    mean, variance, *shared = prior(record)
-    return Sky(record.target, record.bands, mean, variance, record.kernel, *shared)
+    if bands:
+        record = _asked(record, bands)
+    parts = [replace(r, wider=None) for r in record._parts() if r.own]
+    if together := getattr(prior, "together", None):
+        found = together(parts)
+    else:
+        found = [prior(part) for part in parts]
+    sky = None
+    for r, (mean, variance, *shared) in reversed(list(zip(parts, found, strict=True))):
+        sky = Sky(r.target, r.own, mean, variance, r.kernel, *shared, wider=sky)
+    if not record.own:  # no band has the cells of the target
+        nothing = record.data, record.data[:, 0], record.kernel
+        sky = Sky(record.target, (), *nothing, wider=sky)
+    if sky is None:
+        raise ValueError("this record has no band")
+    return sky
 
 
 @dataclass(frozen=True)
@@ -3160,7 +3438,8 @@ class Around:
     iterations: int = 300
 
     def __call__(self, record: Record) -> tuple[Tensor, Tensor]:
-        variance, modes = self.sky.variance, record.data.shape[1]
+        sky = self.sky._home(record.own[0])
+        variance, modes = sky.variance, record.data.shape[1]
         if variance is None:
             raise ValueError("the sky in hand needs a variance")
         record = record._lit(self.sky)
@@ -3183,7 +3462,7 @@ class Around:
         """The change ``delta`` before the blur, ``(1, H, W)``. Also the variance of its
         cells before the data, and how many times that of the data it is."""
         k, w = record.kernel, record.weight
-        rows = [_index(self.sky.bands, b) for b in record.bands]
+        rows = [_index(self.sky._home(b).own, b) for b in record.own]
         mean = _matching(record, self.sky)
         here = mean if record.about is None else record.about
         # A mode that no value weighs has no part in the solve, only in the blur of its result.
@@ -3310,7 +3589,8 @@ def calibrate(
         for name, value in zip(names, (*known, motion_error), strict=True):
             if not value >= 0:
                 raise ValueError(f"{name} must be zero or more")
-        fixed, row, beside = _calibrate(e, sky, known, motion_error, reject)
+        home = sky._home(e.band)
+        fixed, row, beside = _calibrate(e, home, known, motion_error, reject)
         gains.append(known[1])
         out.append(fixed)
         rows.append(row)
@@ -3323,7 +3603,7 @@ def calibrate(
     table = dict(zip(names, torch.stack(rows, 1), strict=True))
     table["rejected"] = torch.zeros_like(table["gain"])
     if reject is not None:
-        for k, (wrong, doubt) in enumerate(_wrong(out, left, sky.target, reject)):
+        for k, (wrong, doubt) in enumerate(_wrong(out, left, sky, reject)):
             out[k] = replace(out[k], mask=out[k]._usable & ~wrong, doubt=doubt)
             table["rejected"][k] = int(wrong.sum())
     if any(gains) and not reference:
@@ -4072,9 +4352,9 @@ class _Jury:
             )
             for e, m, u in zip(self.exposures, self.left, self.used, strict=True)
         )
-        record = gather(rest, target)
+        record = gather(rest, target, wider=False)
         light = _shared_sky(record.weight, record.kernel)(record.data)
-        shared = Sky(target, record.bands, light, kernel=record.kernel)
+        shared = Sky(target, record.own, light, kernel=record.kernel)
         moved = light.new_zeros(light[0, 0].numel())
         if any(e.response.error for e in self.exposures):
             peak = float(record.kernel[0, 0].max())
@@ -4419,14 +4699,14 @@ def _foretold(
 
 @torch.no_grad()
 def _wrong(
-    exposures: Sequence[Exposure], left: Sequence[_Left], target: Target, reject: float
+    exposures: Sequence[Exposure], left: Sequence[_Left], sky: Sky, reject: float
 ) -> list[tuple[Tensor, Tensor | None]]:
     """For each exposure the values in use that are wrong, and those that stay in doubt."""
     out: list[tuple[Tensor, Tensor | None]] = [(e.keep, e.doubt) for e in exposures]
     for band in dict.fromkeys(e.band for e in exposures):
         mine = [k for k, e in enumerate(exposures) if e.band == band]
         some, rest = [exposures[k] for k in mine], [left[k] for k in mine]
-        found = _Jury(some, rest, target, reject).verdicts()
+        found = _Jury(some, rest, sky._home(band).target, reject).verdicts()
         for k, (wrong, doubt) in zip(mine, found, strict=True):
             out[k] = wrong, None if exposures[k].doubt is None else doubt
     return out
@@ -4444,7 +4724,7 @@ def _with_variances(
     cells as they are."""
     out = [knots]
     if sky.variance is not None:
-        out.append(sky.variance[_index(sky.bands, e.band)][None])
+        out.append(sky.variance[_index(sky.own, e.band)][None])
     if e.response.error:
         # a value misses what the point source that is lost there would show at its peak
         peak = e.response.error * float(kernel[0].max())
@@ -4485,7 +4765,7 @@ def _coarse_shift(
 
     The exposure's own record gives chi-square at every shift from two correlations,
     ``sum W S(x + t)^2 - 2 sum D S(x + t)``."""
-    r = gather([e], sky.target)
+    r = gather([e], sky.target, wider=False)
     size = tuple(_fast_len(n + reach) for n in sky.target.shape)
     f = torch.fft.rfft2(maps, s=size)
     total = -2 * (torch.fft.rfft2(r.data[0], s=size).conj() * f).sum(0)
@@ -4618,8 +4898,9 @@ def whiten(exposures: Iterable[Exposure], sky: Sky) -> tuple[list[Exposure], Ten
     with torch.no_grad():
         rows = []
         for e in exposures:
-            shown, noise, followed = _shown(sky, e)
-            rows.append(_remainder(e, target, shown, noise, followed))
+            home = sky._home(e.band)
+            shown, noise, followed = _shown(home, e)
+            rows.append(_remainder(e, home.target, shown, noise, followed))
         for shape in dict.fromkeys(e.data.shape for e in exposures):
             of = [k for k, e in enumerate(exposures) if e.data.shape == shape]
             some = [exposures[k] for k in of]
@@ -4637,7 +4918,7 @@ def whiten(exposures: Iterable[Exposure], sky: Sky) -> tuple[list[Exposure], Ten
             more = _of_a_point(
                 [exposures[k] for k in of],
                 [rows[k] for k in of],
-                sky,
+                sky._home(band),
                 (share * one_place)[i[:, None], i],
             )
             for k in of:

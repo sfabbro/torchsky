@@ -230,6 +230,67 @@ def test_records_of_different_bands_and_kernel_sizes_join():
         gather(e[:2], GRID) - whole
 
 
+def test_a_blurry_band_has_wider_cells_and_answers_the_same():
+    """A blur 36 cells wide needs none of the fine cells: one of four times the width still
+    leaves nine across it. All reads mean the same there, at any place of the target."""
+    x, y, f = sources(25, seed=3, low=2.0)
+    beam = GaussianBeam(*torch.tensor([1.2 / 3600, 1.0 / 3600, 20.0]).double())
+    empty = Exposure(
+        torch.zeros(40, 40), torch.full((40, 40), 0.09), None, Response(beam), "blurry"
+    )
+    r, exposures = (
+        torch.Generator().manual_seed(5),
+        observe(blurred(ROUND, x, y, f), ROUND),
+    )
+    for i in range(6):
+        cards = header(RA + 3e-5 * i, DEC + 2e-5 * i, 0.31, (40, 40), 25.0 * i)
+        e = replace(empty, wcs=cards)
+        if i == 0:
+            light = blurred(rec._kernel(e, GRID), x, y, 5 * f, band="blurry")
+        noise = 0.3 * torch.randn(40, 40, generator=r)
+        exposures.append(replace(e, data=predict(light, e) + noise))
+    own, one = gather(exposures, GRID), gather(exposures, GRID, wider=False)
+    assert own.bands == one.bands == (BAND, "blurry") and one.wider is None
+    assert own.own == (BAND,) and own.wider.target.shape == (N // 4, N // 4)
+    ra, dec = GRID.wcs.pixel_to_world(x, y)
+    found, same = (m.measure("blurry", ra, dec) for m in (own, one))
+    assert ((found.flux - same.flux).abs() / same.error).max() < 0.25
+    torch.testing.assert_close(found.error, same.error, rtol=0.01, atol=0)
+    sky, fine = infer(own, Positive()), infer(one, Positive())
+    miss, other = (
+        (m.image("blurry")[0] - light["blurry"][0])[60:-60, 60:-60].square().mean()
+        for m in (sky, fine)
+    )
+    assert miss < 1.1 * other
+    assert abs(own.chi2(sky) / one.chi2(fine) - 1) < 1e-5
+    assert len(own.residual(sky).detect("blurry", 5.0)["ra_deg"]) == 0
+    # A second gathering, a sum and a difference keep the cells of each band.
+    again = gather(exposures, GRID, sky=sky)
+    assert again.wider.target == own.wider.target and again.wider.about is not None
+    assert ((own + own) - own).wider.count == (6,)
+    assert len(own.change(own, sky).detect("blurry", 5.0)["ra_deg"]) == 0
+    with pytest.raises(ValueError, match="wider cells in one of the two"):
+        own + one
+    # The exposures are judged by what the sky says on these cells.
+    fixed, table = calibrate(exposures, sky)
+    assert (table["gain"][-6:] - 1).abs().max() < 4 * table["gain_error"][-6:].max()
+    assert predict(sky, fixed[-1]).shape == (40, 40)
+    # What has only blurry bands still lies on the asked target.
+    only = gather(exposures[-6:], GRID)
+    assert only.own == () and only.target == GRID and only.bands == ("blurry",)
+    assert infer(only, Positive()).image("blurry")[0].shape == GRID.shape
+
+
+def test_wider_cells_follow_the_distortion_of_a_target():
+    cards = dict(GRID.header) | {"CTYPE1": "RA---TAN-SIP", "CTYPE2": "DEC--TAN-SIP"}
+    cards |= {"A_ORDER": 3, "A_2_0": 3e-5, "A_1_1": -2e-5, "B_ORDER": 3, "B_0_3": 4e-8}
+    target = Target(cards)
+    x, y = N * torch.rand(2, 99, dtype=torch.float64)
+    there = rec._doubled(target, 4).wcs.world_to_pixel(*target.wcs.pixel_to_world(x, y))
+    for found, v in zip(there, (x, y), strict=True):
+        torch.testing.assert_close(found, (v + 0.5) / 4 - 0.5, atol=1e-6, rtol=0)
+
+
 def test_exposures_are_read_one_at_a_time():
     x, y, f = sources(10)
     exposures, alive = observe(blurred(ROUND, x, y, f), ROUND, n=3), []
@@ -1627,7 +1688,7 @@ def test_the_errors_of_blurs_stay_with_a_record():
     """When records are added or taken apart by filter."""
     x, y, f = sources(20, low=2.0)
     one = blurred(ROUND, x, y, f)
-    red = replace(one, bands=("F444W",))
+    red = replace(one, own=("F444W",))
     maps, kernel = (m.repeat(2, 1, 1, 1) for m in (one.mean, one.kernel))
     both = Sky(GRID, (BAND, "F444W"), maps, kernel=kernel)
     blue = stating(observe(one, ROUND, n=2), 0.01)

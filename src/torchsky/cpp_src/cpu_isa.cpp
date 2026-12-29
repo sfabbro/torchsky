@@ -17,6 +17,7 @@
 #endif
 
 #include "torchsky/ishioka_kernels.h"
+#include "torchsky/spectra_kernel.h"
 
 namespace torchsky {
 namespace {
@@ -25,6 +26,9 @@ std::once_flag dispatch_once;
 IshiokaStepKernel step_kernel = ishioka_k_step_scalar;
 IshiokaReduceKernel reduce_kernel = ishioka_k_reduce_scalar;
 const char* isa_name = "scalar";
+#if defined(TORCHSKY_HAVE_SPECTRA)
+const spectra::Kernel* spectra_kernel = &spectra::plain_kernel;
+#endif
 
 bool avx2_fma_supported() {
 #if defined(TORCHSKY_HAVE_AVX2_KERNEL) && (defined(__GNUC__) || defined(__clang__))
@@ -44,6 +48,14 @@ bool avx2_fma_supported() {
     return false;
 #endif
 }
+
+#if defined(TORCHSKY_HAVE_SPECTRA) && defined(TORCHSKY_HAVE_AVX512_KERNEL)
+bool avx512_supported() {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq")
+           && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl");
+}
+#endif
 
 bool neon_supported() {
 #if defined(TORCHSKY_HAVE_NEON_KERNEL) && defined(__APPLE__)
@@ -75,6 +87,14 @@ void select_dispatch() {
         step_kernel = ishioka_k_step_avx2;
         reduce_kernel = ishioka_k_reduce_avx2;
         isa_name = "avx2+fma";
+#if defined(TORCHSKY_HAVE_SPECTRA)
+        spectra_kernel = &spectra::avx2_kernel;
+#if defined(TORCHSKY_HAVE_AVX512_KERNEL)
+        if (requested != "avx2" && avx512_supported()) {
+            spectra_kernel = &spectra::avx512_kernel;
+        }
+#endif
+#endif
         return;
     }
 #endif
@@ -134,5 +154,12 @@ const char* selected_cpu_isa() {
     ensure_dispatch();
     return isa_name;
 }
+
+#if defined(TORCHSKY_HAVE_SPECTRA)
+const spectra::Kernel& spectra::best_kernel() {
+    ensure_dispatch();
+    return *spectra_kernel;
+}
+#endif
 
 }

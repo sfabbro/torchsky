@@ -112,6 +112,26 @@ target_include_directories(
 )
 target_compile_options(_cpp_ext PRIVATE ${TORCHSKY_COMPILE_OPTIONS})
 
+# The solves over kinds of spectra: one source, compiled for each instruction set. It is
+# written with the vector types of GCC and Clang; without them torch does these solves.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
+    target_sources(_cpp_ext PRIVATE spectra/hear.cpp)
+    target_compile_definitions(_cpp_ext PRIVATE TORCHSKY_HAVE_SPECTRA=1)
+    function(torchsky_spectra_kernel name)
+        add_library(torchsky_spectra_${name} OBJECT spectra/${name}.cpp)
+        target_include_directories(
+            torchsky_spectra_${name} PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        )
+        target_compile_features(torchsky_spectra_${name} PRIVATE cxx_std_20)
+        target_compile_options(torchsky_spectra_${name} PRIVATE -O3 ${ARGN})
+        set_target_properties(torchsky_spectra_${name} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        target_sources(_cpp_ext PRIVATE $<TARGET_OBJECTS:torchsky_spectra_${name}>)
+    endfunction()
+    torchsky_spectra_kernel(plain)
+endif()
+
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
     include(CheckCXXCompilerFlag)
     check_cxx_compiler_flag("-mavx2" TORCHSKY_HAS_AVX2)
@@ -129,6 +149,15 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
         target_compile_definitions(_cpp_ext PRIVATE TORCHSKY_HAVE_AVX2_KERNEL=1)
         target_sources(_cpp_ext PRIVATE $<TARGET_OBJECTS:torchsky_ishioka_avx2>)
         message(STATUS "Ishioka AVX2+FMA leaf enabled with runtime dispatch")
+        if(COMMAND torchsky_spectra_kernel)
+            torchsky_spectra_kernel(avx2 -mavx2 -mfma)
+            set(TORCHSKY_AVX512 -mavx512f -mavx512dq -mavx512bw -mavx512vl -mprefer-vector-width=512)
+            check_cxx_compiler_flag("${TORCHSKY_AVX512}" TORCHSKY_HAS_AVX512)
+            if(TORCHSKY_HAS_AVX512)
+                torchsky_spectra_kernel(avx512 ${TORCHSKY_AVX512} -mfma)
+                target_compile_definitions(_cpp_ext PRIVATE TORCHSKY_HAVE_AVX512_KERNEL=1)
+            endif()
+        endif()
     endif()
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
     add_library(torchsky_ishioka_neon OBJECT ishioka_neon.cpp)

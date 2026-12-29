@@ -460,14 +460,14 @@ class MatchedSummary:
         """Return a new summary with one exposure's ``values`` removed from ``group``."""
         ok = values.valid.to(device=self.sum_psi.device)
         psi64 = torch.where(
-            ok, values.psi.to(device=self.sum_psi.device, dtype=torch.float64), 0.0
+            ok, _to(values.psi, self.sum_psi.device, torch.float64), 0.0
         )
         phi64 = torch.where(
-            ok, values.phi.to(device=self.sum_psi.device, dtype=torch.float64), 0.0
+            ok, _to(values.phi, self.sum_psi.device, torch.float64), 0.0
         )
         z2_64 = torch.where(
             ok,
-            values.snr.to(device=self.sum_psi.device, dtype=torch.float64).square(),
+            _to(values.snr, self.sum_psi.device, torch.float64).square(),
             0.0,
         )
         cnt = ok.to(torch.int64)

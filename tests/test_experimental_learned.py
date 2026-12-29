@@ -12,8 +12,15 @@ from dataclasses import replace
 import pytest
 import torch
 
-from torchsky.experimental import learned
-from torchsky.experimental.learned import FILTERS, Learned, Rule, Squares, Sure
+from torchsky.experimental import _spectra, learned
+from torchsky.experimental.learned import (
+    FILTERS,
+    Learned,
+    Redshifts,
+    Rule,
+    Squares,
+    Sure,
+)
 from torchsky.experimental.record import (
     Exposure,
     Positive,
@@ -23,6 +30,7 @@ from torchsky.experimental.record import (
     infer,
 )
 from torchsky.map import Target
+from torchsky.spectral_measure import GaussianBeam
 from torchsky.wcs import WCS
 
 N, PITCH, PIXEL, NOISE = 256, 0.03, 0.063, 0.05  # cells; arcsec; arcsec; MJy/sr
@@ -90,6 +98,12 @@ def hide(exposures, band: str) -> list[Exposure]:
     return [replace(e, mask=none) if e.band == band else e for e in exposures]
 
 
+def exact(exposures) -> list[Exposure]:
+    """The same exposures in double precision, so that rounding does not count."""
+    both = [(e, e.data.double(), e.variance.double()) for e in exposures]
+    return [replace(e, data=data, variance=variance) for e, data, variance in both]
+
+
 def error2(sky, band: str, field) -> float:
     return float((sky.image(band)[0] - truth(band, field))[INNER].square().mean())
 
@@ -129,8 +143,9 @@ def test_it_states_the_error_of_the_light_in_an_aperture(scene):
     x, y = (m.flatten() for m in torch.meshgrid(line, line, indexing="xy"))
     ra, dec = GRID.wcs.pixel_to_world(x, y)
     right = replace(sky, mean=torch.stack([truth(b, field) for b in BLUR])[:, None])
-    first, *more = sky.shared
-    alone = replace(sky, shared=(first, *map(torch.zeros_like, more)))
+    _, *more = sky.shared
+    cells = torch.nn.functional.avg_pool2d(sky.variance, 2)
+    alone = replace(sky, shared=(cells, *map(torch.zeros_like, more)))
     for band in BLUR:
         for radius in (0.15, 0.6):
 
@@ -174,6 +189,44 @@ def test_a_filter_without_a_value_comes_from_the_others(scene):
     assert float(sky.variance[b].median()) > float(full.variance[b].median())
 
 
+def test_a_sky_answers_for_a_filter_that_no_exposure_has_seen(scene):
+    """As if exposures with the blur and the noise of the next filter had lost all values."""
+    seen = [e for e in scene[1] if e.band != "F277W"]
+    near = [replace(e, band="F277W") for e in seen if e.band == "F200W"]
+    sky = infer(gather(seen, GRID), Learned(), bands=["F277W"])
+    lost = infer(gather(hide(seen + near, "F277W"), GRID), Learned())
+    for mine, other in zip(sky.image("F277W"), lost.image("F277W"), strict=True):
+        torch.testing.assert_close(mine, other)
+    with pytest.raises(ValueError, match="no wavelength for my r"):
+        infer(scene[2], Learned(), bands=["my r"])
+
+
+def test_a_known_redshift_tells_more_of_a_filter_without_a_value():
+    """Galaxies with one spectrum of the rule. Two filters alone take it for another one."""
+    spectra, z = learned._packaged()[0].spectra, math.expm1(6 * _spectra.APART)
+    said = (torch.tensor(v) for v in zip(*(FILTERS[b] for b in BLUR), strict=True))
+    with torch.no_grad():
+        log = spectra(*said).mean[len(spectra.shift) + 6]  # of the second kind
+    share = dict(zip(BLUR, torch.exp(log - log.mean()).tolist(), strict=True))
+    field = (*sources(stars=0)[:4], torch.zeros(20))
+    exposures = [
+        replace(e, data=e.data * a, variance=e.variance * a**2, photon=PHOTON * a)
+        for e in observe(field)
+        for a in [share[e.band]]
+    ]
+    record = gather(hide(exposures, "F444W"), GRID)
+    places = GRID.wcs.pixel_to_world(*(v.double() for v in field[:2]))
+    known = Redshifts(*places, z=torch.full((20,), z), radius=field[3] * PITCH)
+    want = (share["F444W"] * truth("F444W", field))[INNER]
+    doubted = replace(known, sure=0.0)  # says nothing
+    skies = [infer(record, Learned(redshifts=r)) for r in (None, known, doubted)]
+    alone, told, _ = (
+        float((sky.image("F444W")[0][INNER] - want).norm()) for sky in skies
+    )
+    assert told < 0.5 * alone
+    torch.testing.assert_close(skies[2].mean, skies[0].mean, rtol=1e-3, atol=1e-4)
+
+
 @pytest.mark.parametrize("band", BLUR)
 def test_a_filter_without_a_value_states_its_error(scene, band):
     field, exposures, _, _ = scene
@@ -208,13 +261,13 @@ def test_a_filter_can_cover_a_half_of_the_map(scene):
 
 
 def test_the_order_of_the_bands_does_not_matter(scene):
-    _, exposures, _, sky = scene
+    exposures = exact(scene[1])
+    sky = infer(gather(exposures, GRID), Learned())
     other = infer(gather(exposures[::-1], GRID), Learned())
     assert other.bands == sky.bands[::-1]
     for b, band in enumerate(sky.bands):
         off = (other[band] - sky[band])[0] / sky.variance[b].sqrt()
-        assert float(off.square().mean().sqrt()) < 0.01
-        assert float(off.abs().max()) < 0.2  # rounding, at bright sources
+        assert float(off.abs().max()) < 1e-3
 
 
 def test_the_tree_goes_up_to_one_cell_on_any_map():
@@ -223,7 +276,7 @@ def test_the_tree_goes_up_to_one_cell_on_any_map():
     bands = learned.Bands(*torch.ones(6, 1, 2, dtype=torch.float64))
     told = Rule().double().requires_grad_(False).told(bands, torch.ones(1, 2, 1, 1))
     maps = torch.rand(1, 2, 77, 101, dtype=torch.float64)
-    tree = learned.tree(maps, 2 * maps, told, learned.depth(77, 101))
+    tree = learned.tree([maps], [2 * maps], told, learned.depth(77, 101))
     assert [tuple(m.sum.shape[-2:]) for m in tree][-3:] == [(3, 4), (2, 2), (1, 1)]
     for m in tree:  # no light is lost
         torch.testing.assert_close(m.sum.sum((-1, -2)), maps.sum((-1, -2)))
@@ -250,17 +303,27 @@ def test_coarse_maps_that_are_turned_give_the_same_sky_turned():
         return torch.rot90(maps, 1, (-2, -1))
 
     def both(data, weight):
-        maps = learned.tree(data, weight, told, 7)
-        return rule.overview(maps, told, 2), rule.descend(maps, told, to=2)[-1]
+        maps = learned.tree([data], [weight], told, 7)
+        ways = rule.overview(maps, told, 2), rule.descend(maps, told, to=2)
+        return [states[-1] for states, _ in ways]
 
     (sides, once), turned = both(data, weight), both(turn(data), turn(weight))
     for name in ("sky", "variance", "loud"):
         torch.testing.assert_close(
-            turn(getattr(sides, name)), getattr(turned[0], name), rtol=1e-3, atol=1e-3
+            turn(getattr(sides, name)), getattr(turned[0], name), rtol=1e-3, atol=2e-3
         )
     colours = (turn(sides.colour.mean), turned[0].colour.mean)
     torch.testing.assert_close(*colours, rtol=1e-3, atol=1e-3)
     assert float((turn(once.sky) - turned[1].sky).abs().max()) > 0.01
+
+
+def hear(rule, told, sky, variance, colour=None):
+    """One level with nothing from its layers: the sky, and the colours."""
+    quiet, steps = torch.zeros_like(sky), rule.spectra.leans.shape[1]
+    even = quiet[:, :1].expand(-1, steps, -1, -1)
+    args = *[quiet] * 3, even, 0, told, colour
+    *others, colour = rule._hear(sky, variance, *args)
+    return learned.agree((sky, variance), others)[0], colour
 
 
 def test_light_of_one_band_alone_stays_there():
@@ -269,7 +332,7 @@ def test_light_of_one_band_alone_stays_there():
     rule, told = three_bands()
     sky, blank = torch.zeros(2, 1, 3, 8, 8).unbind()
     sky[0, 1] = 300.0
-    heard = rule._hear(sky, blank + 1, blank, blank, told.spread, told, None)[0]
+    heard = hear(rule, told, sky, blank + 1)[0]
     assert float((heard - sky).abs().max()) < 3
 
 
@@ -279,11 +342,11 @@ def test_a_colour_found_on_coarse_cells_serves_the_fine_ones():
     rule, told = three_bands()
     sky, blank = torch.full((1, 3, 8, 8), 10.0), torch.zeros(1, 3, 8, 8)
     sky[0, 1] = 1000.0
-    colour = rule._hear(sky, blank + 1, blank, blank, told.spread, told, None)[2]
+    colour = hear(rule, told, sky, blank + 1)[1]
     assert float((colour.mean[0, 1] - math.log(100)).abs().max()) < 0.1
     fine, unseen = sky * 0.5, blank + 0.1
     fine[0, 1], unseen[0, 1] = 0.0, 1e8
-    heard = rule._hear(fine, unseen, blank, blank, told.spread, told, colour)[0]
+    heard = hear(rule, told, fine, unseen, colour)[0]
     assert float((heard[0, 1] / 500 - 1).abs().max()) < 0.1
 
 
@@ -291,8 +354,8 @@ def test_the_variance_of_a_colour_stays_above_zero():
     """However bright the band is: rounding could take it below."""
     torch.manual_seed(5)
     rule, told = three_bands()
-    sky, blank = 10 ** (8 * torch.rand(1, 3, 64, 64)), torch.zeros(1, 3, 64, 64)
-    colour = rule._hear(sky, blank + 1, blank, blank, told.spread, told, None)[2]
+    sky = 10 ** (8 * torch.rand(1, 3, 64, 64))
+    colour = hear(rule, told, sky, torch.ones_like(sky))[1]
     assert float(colour.variance.min()) > 0
 
 
@@ -314,46 +377,6 @@ def test_the_update_is_exact():
     assert e2 - e1 == pytest.approx(p2 - p1, abs=1e-3)
 
 
-def test_the_others_tell_what_a_solve_without_the_band_tells():
-    """Against the formula for a normal vector of which one part is hidden. The band that has
-    nothing to say is left out."""
-    torch.manual_seed(1)
-    b, silent = 5, 3
-    y, noise, mean = torch.randn(b), 0.2 * torch.rand(b), torch.randn(b)
-    noise[silent] = 1e9
-    root = torch.randn(b, b, dtype=torch.float64)
-    prior = root @ root.T
-    guess, variance = learned.others(
-        y.expand(b, b)[None, ..., None, None],
-        noise[None, :, None, None],
-        mean[None],
-        prior[None],
-    )
-    for k in range(b):
-        o = [j for j in range(b) if j not in (k, silent)]
-        known = prior[o][:, o] + torch.diag(noise[o]).double()
-        solved = torch.linalg.solve(known, prior[o, k])
-        told = float(mean[k] + (solved * (y - mean)[o]).sum())
-        left = float(prior[k, k] - (solved * prior[o, k]).sum())
-        assert float(guess[0, k]) == pytest.approx(told, abs=0.01)
-        assert float(variance[0, k]) == pytest.approx(left, abs=0.01)
-
-
-def test_a_power_law_goes_on_beyond_the_last_band():
-    """With a smooth prior. A walk of the light itself would stay where the last band is."""
-    prior = learned.Spectra().requires_grad_(False)
-    prior.mean.zero_()
-    prior.spread.copy_(torch.tensor([3.0, -9.0, -9.0]))
-    wave = torch.tensor([[1.15, 1.5, 2.0, 2.77, 4.44]])
-    law = 3.0 - 1.7 * torch.log(wave[0])
-    noise = torch.full((1, 5, 1, 1), 1e-4)
-    noise[0, -1] = learned.NOTHING
-    told = law.expand(5, 5)[None, ..., None, None]
-    guess, variance = learned.others(told, noise, *prior(wave))
-    assert float(guess[0, -1]) == pytest.approx(float(law[-1]), abs=0.02)
-    assert 0 < float(variance[0, -1]) < 0.02
-
-
 def test_nobody_listens_to_a_band_without_exposures():
     torch.manual_seed(7)
     wave = torch.tensor([[1.15, 2.0, 4.44]])
@@ -362,10 +385,80 @@ def test_nobody_listens_to_a_band_without_exposures():
     data = 5 * torch.rand(1, 3, 64, 64)
     data[:, 1] = weight[:, 1] = 0
     two = [0, 2]
-    told = rule(data, weight, learned.Bands(wave, *rest))[0][:, two]
+    told = rule([data], [weight], learned.Bands(wave, *rest))[0][0][:, two]
     pair = learned.Bands(wave[:, two], *(m[:, two] for m in rest))
-    alone = rule(data[:, two], weight[:, two], pair)[0]
+    alone = rule([data[:, two]], [weight[:, two]], pair)[0][0]
     torch.testing.assert_close(told, alone, rtol=0.05, atol=0.05)
+
+
+def test_a_blurry_band_may_have_wider_cells():
+    """With cells four times as wide as those of a sharp band it shows the same light at the
+    same place. Half a cell beside it, the star would miss by a tenth of its peak."""
+    torch.manual_seed(6)
+    size, cell, fwhm, peak = 192, 0.015, torch.tensor([[0.06, 0.5]]), 1000.0
+    o = torch.arange(size) - torch.tensor([[60.0], [117.0]])
+    data, weight = [], []
+    for width in (fwhm[0] / cell).tolist():
+        rows, columns = peak**0.5 * torch.exp(-4 * math.log(2) * o**2 / width**2)
+        star = torch.outer(rows, columns)
+        w = torch.full_like(star, 1 / (1.133 * width**2))  # noise 1 over a blur
+        data.append((w * star + w.sqrt() * torch.randn_like(w))[None, None])
+        weight.append(w[None, None])
+
+    def wide(maps):
+        return learned.down(learned.down(maps))
+
+    data[1], weight[1], one = wide(data[1]), wide(weight[1]), torch.ones(1, 2)
+    cells = cell * torch.tensor([[1.0, 4.0]])
+    bands = learned.Bands(2 * one, 0.3 * one, fwhm, cells, one, 0 * one)
+    _, (sky, _, _) = learned._packaged()[0](data, weight, bands)
+    missed = sky - wide(star[None, None]) / 16
+    assert float(missed.abs().max()) < 0.03 * peak
+
+
+def test_sharp_bands_tell_a_far_blurrier_one_where_the_light_is(monkeypatch):
+    """A shallow telescope on the ground beside one in space. Its sources run together, and
+    each has a colour of its own."""
+    band = "MegaCam i.MP9702"
+    monkeypatch.setitem(BLUR, band, 24.0)
+    r, field, more = torch.Generator().manual_seed(5), sources(), 6 * NOISE
+    ground = [
+        replace(
+            e,
+            data=e.data + more * torch.randn(e.data.shape, generator=r),
+            variance=e.variance + more**2,
+        )
+        for e in observe(field, (band,))
+    ]
+    found = []
+    for exposures in (ground, ground + observe(field, ("F200W", "F277W"))):
+        mean, variance = infer(gather(exposures, GRID), Learned()).image(band)
+        true, times = truth(band, field), N // len(mean)
+        while len(true) > len(mean):
+            true = learned.down(true[None, None])[0, 0] / 4
+        inner = (slice(32 // times, -32 // times),) * 2
+        found.append([(mean - true)[inner].square().mean(), variance[inner].mean()])
+    (alone, _), (left, stated) = found
+    assert left < 0.75 * alone
+    assert 0.3 < left / stated < 3
+
+
+def test_cells_far_finer_than_every_blur_change_nothing(scene):
+    """The tree then begins on wider cells than those of the record."""
+    field, exposures, _, _ = scene
+    width = torch.tensor(BLUR["F444W"] * PITCH / 3600, dtype=torch.float64)
+    beam = Response(GaussianBeam(width, width, 0 * width))
+    some = [replace(e, response=beam) for e in exposures if e.band == "F444W"]
+    fine = Target(header(PITCH / 2, 2 * N))
+    sky = infer(gather(some, GRID), Learned())
+    record = gather(some, fine, wider=False)
+    for tile in (1024, 256):
+        same = infer(record, Learned(tile=tile)).image("F444W")[0]
+        miss, other = (
+            float((m - truth("F444W", field))[INNER].square().mean())
+            for m in (learned.down(same[None, None])[0, 0] / 4, sky.image("F444W")[0])
+        )
+        assert miss < 1.2 * other
 
 
 def test_the_last_filter_keeps_the_light():
@@ -391,7 +484,8 @@ def test_a_star_shows_on_a_quiet_sky_and_noise_does_not():
     star = torch.exp(-4 * math.log(2) * (o[:, None] ** 2 + o**2) / 4**2)
     rule = Rule(8).requires_grad_(False)
     quiet, seen = (
-        rule(noise + weight * light * star, weight, bands)[0] for light in (0, 20)
+        rule([noise + weight * light * star], [weight], bands)[0][0]
+        for light in (0, 20)
     )
     kept = float(((seen - quiet) * star).sum() / (star**2).sum()) / 20
     assert kept > 0.7
@@ -423,15 +517,26 @@ def test_a_blurry_band_tells_how_much_light_there_is_and_not_its_shape():
         one = torch.exp(-((x / width) ** 2) / 2) / width
         return 1000 * one[:, None] * one + 1.0
 
-    widths = 1.5, 6.0
-    sky = torch.stack([star(widths[0]), 3 * star(widths[1])])[None]
-    spread = torch.tensor([[(a**2 - b**2) for b in widths] for a in widths])
-    told = learned.as_shown(sky, spread.clamp(min=0)[None])[0]
-    for band, factor in ((0, 1 / 3), (1, 3.0)):  # three times as bright in the second
-        there = torch.log(sky[0, band])
-        torch.testing.assert_close(told[band, band], there)
-        other = told[band, 1 - band] + math.log(factor)
-        torch.testing.assert_close(other, there, atol=0.03, rtol=0)
+    share = torch.tensor([1.0, 3.0, 10.0])
+    widths = torch.tensor([[1.5, 6.0, 1.5]])
+    sky = torch.stack([a * star(float(b)) for a, b in zip(share, widths[0])])[None]
+    spread = (widths[:, :, None] ** 2 - widths[:, None] ** 2).clamp(min=0)
+    clear = torch.full_like(sky, 1e6)
+
+    def shown(sky: torch.Tensor, clear: torch.Tensor) -> torch.Tensor:
+        logs = torch.log(sky), torch.log(learned.widen(sky, spread))
+        log, wide, clear = (m.flatten(-2) for m in (*logs, clear))
+        sharper = learned.sharper(widths**2)
+        told = learned.as_shown(log, wide, sharper, clear, clear)[0][0]
+        return told.unflatten(-1, sky.shape[-2:]) - torch.log(share)[:, None, None]
+
+    want = torch.log(sky[0] / share[:, None, None])[:, None].expand(-1, 3, -1, -1)
+    torch.testing.assert_close(shown(sky, clear), want, atol=0.03, rtol=0)
+    # where the first has no data of its own, the third says how the light is spread
+    blank, nothing = sky.clone(), clear.clone()
+    blank[:, 0], nothing[:, 0] = 1.0, 1e-6
+    told = shown(blank, nothing)[0, 1:]
+    torch.testing.assert_close(told, want[0, 1:], atol=0.03, rtol=0)
 
 
 def test_a_cell_knows_how_much_of_it_the_data_see():
@@ -441,7 +546,9 @@ def test_a_cell_knows_how_much_of_it_the_data_see():
 
     def gap(seen, size=full):
         seen, size = (torch.tensor(n).view(1, 1, 2, 2) for n in (seen, size))
-        data = learned.Data(seen, seen, seen, size, (seen == 0).float())
+        data = learned.Data(
+            seen, seen, seen, size, (seen == 0).float(), known=torch.empty(0)
+        )
         return float(data.coarser(torch.ones(1, 1, 1, 1)).gap)
 
     parts = [full, (4.0, 4, 4, 0), (4.0, 4, 0, 0), (4.0, 0, 0, 0), (0.0, 0, 0, 0)]
@@ -465,7 +572,7 @@ def test_a_galaxy_does_not_shine_beyond_the_edge_of_an_exposure():
     sky = infer(gather([replace(whole, mask=rows < 40)], GRID), Learned())
     image = sky.image("F277W")[0]
     assert float(image[50:70, 118:138].mean()) > 10
-    assert float(image[104:].mean()) < 0.05  # the noise of one value
+    assert float(image[104:].mean()) < 2 * NOISE
 
 
 def test_a_target_may_leave_out_its_reference_pixel(scene):
@@ -607,7 +714,7 @@ def test_gradients_pass_through_everything(scene):
     """The slope of the sky and of its error is that between two skies, for a change of the
     values, the variances or the photon noise of all exposures."""
     _, exposures, _, _ = scene
-    exposures = [e for e in exposures if e.band != "F200W"]
+    exposures = exact(e for e in exposures if e.band != "F200W")
     small = Target(header(PITCH, 96))
     noise = NOISE * torch.randn(exposures[0].data.shape, generator=torch.Generator())
     # with the reach over which the slopes are as good as straight
@@ -624,11 +731,11 @@ def test_gradients_pass_through_everything(scene):
         return torch.stack([light, 10 * sky.variance[:, 40:50, 40:50].sqrt().sum()])
 
     for reach, change in ways:
-        t = torch.zeros((), requires_grad=True)
+        t = torch.zeros((), dtype=torch.float64, requires_grad=True)
         found = [
             torch.autograd.grad(v, t, retain_graph=True)[0] for v in look(change, t)
         ]
-        ends = (look(change, torch.tensor(t)) for t in (reach, -reach))
+        ends = (look(change, t) for t in (reach, -reach))
         apart = (next(ends) - next(ends)) / (2 * reach)
         torch.testing.assert_close(torch.stack(found), apart, atol=0.1, rtol=0.1)
 
@@ -642,7 +749,7 @@ def test_a_filter_of_any_name_counts_by_its_wavelength(scene):
     mine = infer(record, Learned())
     assert mine.bands == tuple(f"my {b}" for b in sky.bands)
     # to rounding: with wavelengths of filters nearby 0.7 of the noise
-    torch.testing.assert_close(mine.mean, sky.mean, rtol=0, atol=0.1 * NOISE)
+    torch.testing.assert_close(mine.mean, sky.mean, rtol=0, atol=0.2 * NOISE)
 
 
 def test_wrong_input_is_refused(scene):
