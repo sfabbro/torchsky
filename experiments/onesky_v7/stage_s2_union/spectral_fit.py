@@ -437,7 +437,9 @@ def redshift_profiles(
 ) -> dict[str, np.ndarray]:
     """`learned_rest_frame.redshift_profiles`: each atom's chi2 over `z_grid` with its own (tau, w >= 0)
     profiled exactly and every other atom held at the fit; the fitted tau joins the tau grid when
-    `include_fit_tau`; `use` as in `sweep`. Returns z_grid, dchi2 (N, Z), quantiles (N, levels) of the flat-prior posterior."""
+    `include_fit_tau`; `use` as in `sweep`. Returns z_grid, dchi2 (N, Z), quantiles (N, levels) of the
+    flat-prior posterior, and each atom's chi2 at the profile's best point and as fitted (chi2_best, chi2_fit), up to
+    a constant of its own that no choice of `z_grid` or `use` changes."""
     dev, dt = sne.v.device, sne.v.dtype
     kw = dict(ln_lam=ln_lam, d_ln_lam=d_ln_lam, ref_rest=ref_rest)
     l0, L, K, N = sne.l0, sne.L, model.K, sne.n_atoms
@@ -446,12 +448,14 @@ def redshift_profiles(
     Z, T = z_grid.size, tau_grid.size
     zg, tg = _grid_points(z_grid, tau_grid, dt, dev)
     zt = torch.as_tensor(z_grid, dtype=dt, device=dev)
-    dchi2 = np.zeros((N, Z))
+    dchi2, chi2_best = np.zeros((N, Z)), np.zeros(N)
     with torch.no_grad():
         s_grid = spectra(model, zg, tg, l0=l0, L=L, **kw)  # (Z*T, K, L), z-major
         s = spectra(model, fit["z"], fit["tau"], l0=l0, L=L, **kw)
         x = torch.einsum("nk,nkl->nl", fit["w"], s)
-        h_all = sne.matvec(x) - sne.diag_matvec(x) - sne.v
+        Dx = sne.diag_matvec(x)
+        h_all = sne.matvec(x) - Dx - sne.v
+        chi2_fit = (x * (Dx + 2.0 * h_all)).sum(1).cpu().numpy()
         nb = _batch_size(Z * (T + 1), K, L, budget)
         for a, ks in (
             (part, ks)
@@ -476,6 +480,7 @@ def redshift_profiles(
                 q = torch.cat([q, qo[:, :, None]], 2)
             qm = q.amin(2).cpu().numpy()
             dchi2[a.cpu().numpy()] = qm - qm.min(1, keepdims=True)
+            chi2_best[a.cpu().numpy()] = qm.min(1)
     p = np.exp(-0.5 * dchi2)
     cdf = (np.cumsum(p, 1) - 0.5 * p) / p.sum(1, keepdims=True)
     quant = np.stack(
@@ -487,6 +492,8 @@ def redshift_profiles(
         "dchi2": dchi2,
         "quantiles": quant,
         "levels": np.array(levels),
+        "chi2_best": chi2_best,
+        "chi2_fit": chi2_fit,
     }
 
 

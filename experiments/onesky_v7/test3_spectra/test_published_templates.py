@@ -56,3 +56,27 @@ def test_factorisation_recovers_mixtures_of_two_shapes():
     assert W.shape == (2, model.comb_centers.numel()) and (W > 0).all()
     e = pt.relative_error(W @ pt.basis(model, u), X, u, 0.35, 5.0)
     assert np.median(e) < 0.03
+
+
+def test_split_shapes_describe_their_own_kind():
+    kinds = pt.shape_kinds()
+    assert kinds.tolist() == ["galaxy"] * 4 + ["star"] * 3
+    assert pt.shape_kinds(pt.SHIPPED).tolist() == ["any"] * 4
+    m = pt.published_start(pt.SPLIT)
+    assert m.K == 7 and np.allclose(m.latent_comb_weights().sum(1).detach(), 1.0)
+    fit = json.loads(pt.SPLIT.read_text())["relative_rms_error"]
+    assert fit["galaxies_0.35_5um_cross_validated"]["median"] < 0.06
+    assert fit["stars_0.75_5um_cross_validated"]["median"] < 0.02
+    # hydrogen recombination and PAH bands belong to galaxies: no star shape glows at 3.3 um above its neighbourhood
+    u = torch.log(torch.tensor([3.0, 3.3, 3.6], dtype=torch.float64))
+    r = m.rest_density(u).detach().numpy()
+    bump = r[:, 1] / np.sqrt(r[:, 0] * r[:, 2])
+    assert bump[kinds == "galaxy"].max() > 1.3 and bump[kinds == "star"].max() < 1.1
+
+
+def test_one_kind_alone_is_weighed_evenly():
+    model = LearnedRestFrameSpectra(1)
+    u = pt.fit_grid(model)
+    X = np.exp(-0.5 * ((u - math.log(1.0)) / 0.5) ** 2)[None] + 0.02
+    for star in (np.zeros(1, bool), np.ones(1, bool)):
+        assert np.isfinite(pt.learn_shapes(X, star, model, u, 1, iters=20)).all()

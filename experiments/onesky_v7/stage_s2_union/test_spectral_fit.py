@@ -469,5 +469,11 @@ def test_each_atom_keeps_to_its_own_latents(blended):
                                use=use[1].expand(N, K), **kw)  # fmt: skip
     assert np.allclose(prof["dchi2"][[1, 6]], one["dchi2"][[1, 6]], atol=1e-6)
     assert not np.allclose(prof["dchi2"][0], one["dchi2"][0], atol=1e-3)
+    # the profile's own zero is the same whatever the latents: barring some can only cost chi2
+    free = sf.redshift_profiles(model, sne, fit, z_grid=np.linspace(0.0, 1.9, 39), tau_grid=cfg.tau_grid, **kw)  # fmt: skip
+    assert (free["chi2_best"] <= one["chi2_best"] + 1e-6).all()
+    assert np.allclose(prof["chi2_fit"], free["chi2_fit"])
+    # atom 1 sits at a grid redshift, and its fitted dust is tried there too
+    assert prof["chi2_best"][1] <= prof["chi2_fit"][1] * (1 - 1e-9)
     with pytest.raises(ValueError):
         sf.fit_population(model, sne, cfg=cfg, use=torch.zeros(N, K, dtype=torch.bool), **kw)  # fmt: skip

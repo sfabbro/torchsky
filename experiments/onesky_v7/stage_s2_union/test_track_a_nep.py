@@ -4,6 +4,7 @@ synthetic frames (one wavelength each, as SPHEREx sees a source) through the `lo
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -385,11 +386,57 @@ def test_jittered_start_is_smooth_and_seeded():
     assert (
         np.abs(np.diff(d1[:, : m.n_cont], axis=1)).max() < 0.1
     )  # smooth over neighbouring kernels
-    assert T.parse_arm("learned@3") == ("learned", False, 3)
-    assert T.parse_arm("frozen") == ("frozen", False, 0)
-    assert T.parse_arm("learned+pub@1") == ("learned", True, 1)
-    with pytest.raises(SystemExit, match="unknown arm"):
-        T.parse_arm("learned+eazy")
+    assert T.parse_arm("learned@3") == ("learned", "hand", 3)
+    assert T.parse_arm("frozen") == ("frozen", "hand", 0)
+    assert T.parse_arm("learned+pub@1") == ("learned", "pub", 1)
+    assert T.parse_arm("frozen+split") == ("frozen", "split", 0)
+    for bad in ("learned+eazy", "learned+"):
+        with pytest.raises(SystemExit, match="unknown arm"):
+            T.parse_arm(bad)
+
+
+def test_stars_missing_from_gaia_are_found_by_their_spectra():
+    """Isolated sources drawn from the published star and galaxy shapes, none of them listed as a star but one: the
+    point sources with a star's spectrum are found, a galaxy that looks like a point is not."""
+    from learned_rest_frame import PopulationFitConfig
+    from pair_system import build_pair_system
+    from published_templates import SPLIT, published_start, shape_kinds
+    from spectral_normal_eq import deblended_normal_eq, from_pairs
+    from spherex_joint_operator import make_shared_ln_lambda_grid
+    import spectral_fit as sf
+
+    f64 = torch.float64
+    ln_lam, d_ln = make_shared_ln_lambda_grid(lam_min_um=0.72, lam_max_um=11.5, n_grid=512, dtype=f64)  # fmt: skip
+    ref = torch.linspace(math.log(0.2), math.log(11.5), 64, dtype=f64)
+    kw = dict(ln_lam=ln_lam, d_ln_lam=d_ln, ref_rest=ref)
+    model, kinds = published_start(SPLIT), shape_kinds(SPLIT)
+    rng = np.random.default_rng(0)
+    n, lam = 12, np.geomspace(0.8, 4.8, 60)
+    star = np.arange(n) < 5
+    z = np.where(star, 0.0, rng.uniform(0.2, 1.2, n))
+    use = T.own_latents(star, kinds)
+    assert use.shape == (n, 7) and use[0].tolist() == [False] * 4 + [True] * 3
+    assert bool((use[0] ^ use[-1]).all())
+    w = torch.as_tensor(rng.uniform(0.2, 1.0, (n, 7))) * use
+    with torch.no_grad():
+        s = sf.spectra(model, torch.as_tensor(z), torch.full((n,), 0.1, dtype=f64), **kw)  # fmt: skip
+    x = torch.einsum("nk,nkl->nl", w, s).numpy()
+    sig = 0.025 / 2.3548
+    t = np.exp(-0.5 * ((ln_lam.numpy()[None] - np.log(lam)[:, None]) / sig) ** 2) * d_ln.numpy()  # fmt: skip
+    f = x @ (t / t.sum(1, keepdims=True)).T
+    e = 0.02 * f.mean(1)  # signal to noise about 50 per channel
+    units = [{"exp": 0, "atoms": np.array([i]), "L": np.array([[1 / e[i]]]), "y": np.array([f[i, c] / e[i] + rng.normal()]),
+              "lam_um": lam[c : c + 1], "bw_um": 0.025 * lam[c : c + 1]} for i in range(n) for c in range(lam.size)]  # fmt: skip
+    pair = build_pair_system(units, ["e"], n)
+    gaia, point = np.arange(n) == 0, np.arange(n) < 8
+    point[4] = (
+        False  # a star the catalogue calls extended stays a galaxy: both must agree
+    )
+    cfg = PopulationFitConfig(learn_templates=False, rounds=1, polish_steps=20, start="deblended", tau_max=1.2,
+                              z_grid=np.linspace(0.0, 1.4, 71), verbose=False)  # fmt: skip
+    found = T.unlisted_stars(model, from_pairs(pair, ln_lam, d_ln), deblended_normal_eq(pair, ln_lam, d_ln), kinds,
+                             gaia, point, cfg=cfg, kw=kw)  # fmt: skip
+    assert np.flatnonzero(found).tolist() == [1, 2, 3]
 
 
 def test_a_shared_redshift_offset_is_scored_apart_from_failures():
@@ -451,14 +498,19 @@ def test_published_start_and_stars_at_redshift_zero(tmp_path, monkeypatch):
     truth = tmp_path / "specz.json"
     truth.write_text(json.dumps({"objects": [
         {"ra": float(scene.ra[i]), "dec": float(scene.dec[i]), "z": float(z[i]), "row": i} for i in range(scene.n)]}))  # fmt: skip
-    T.main(["fit", *base, "--arms", "frozen+pub", "learned+pub", "--star-z0", "--repeat-weights", "--rounds", "1", "--steps", "3",
+    T.main(["fit", *base, "--arms", "frozen+pub", "learned+pub", "frozen+split", "learned+split", "--star-z0", "--repeat-weights", "--rounds", "1", "--steps", "3",
             "--specz-json", str(truth)])  # fmt: skip
     rec = json.loads((out / "scoreboard.json").read_text())
     kept = T._selection(out)["kept"]
     star = scene.is_star[kept]
     assert star.any() and not star.all()
-    for arm in ("frozen+pub", "learned+pub"):
-        zf = np.load(out / f"fit_{arm}.npz")["z"]
+    for arm in ("frozen+pub", "learned+pub", "frozen+split", "learned+split"):
+        ft = np.load(out / f"fit_{arm}.npz")
+        zf, as_star = ft["z"], ft["fitted_as_star"]
+        if arm.endswith("split"):  # every source on its own kind of shape
+            assert as_star[star].all() and not zf[as_star].any()
+            assert not ft["w"][as_star][:, :4].any() and not ft["w"][~as_star][:, 4:].any()  # fmt: skip
+            continue
         assert not zf[star].any() and (zf[~star] > 0.05).mean() > 0.5
         o = rec["scoreboard"][arm]["specz_offset_removed"]["all"]
         assert o["n"] >= 4 and np.isfinite(o["outliers"])
@@ -468,4 +520,6 @@ def test_published_start_and_stars_at_redshift_zero(tmp_path, monkeypatch):
     t = np.load(out / "templates.npz")
     assert t["frozen+pub"].shape == t["learned+pub"].shape
     assert not np.allclose(t["frozen+pub"], t["learned+pub"], rtol=1e-3)
-    assert "better_than_ref" in rec["arms"]["learned+pub"]["by_source"]["all"]
+    assert t["learned+split"].shape[0] == 7
+    for arm in ("learned+pub", "learned+split"):
+        assert "better_than_ref" in rec["arms"][arm]["by_source"]["all"]

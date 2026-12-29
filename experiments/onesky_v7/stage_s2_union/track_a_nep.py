@@ -27,6 +27,7 @@ of every atom without anchors on each fold's templates, so every arm is scored o
 from __future__ import annotations
 
 import argparse
+import functools
 import glob
 import hashlib
 import json
@@ -789,17 +790,42 @@ def run_calibrate(a: argparse.Namespace) -> None:
     log(f"wrote {out / a.cal_name}")
 
 
-def parse_arm(arm: str) -> tuple[str, bool, int]:
-    """(arm, published spectra?, start): "learned+pub@2" -> ("learned", True, 2). "+pub": the templates start
-    from (or are held at) shapes learned from published spectra (`published_templates`) instead of the
-    hand-typed ones; "@K": the arm repeated from another start (without it 0, the run's own)."""
+TEMPLATE_KINDS = {"": "hand", "pub": "pub", "split": "split"}
+
+
+def parse_arm(arm: str) -> tuple[str, str, int]:
+    """(arm, starting spectra, start): "learned+pub@2" -> ("learned", "pub", 2). The templates start from (or are
+    held at) the hand-typed shapes ("hand"), shapes learned from published spectra ("+pub": four shapes every source
+    may mix; "+split": some for stars, some for galaxies, each source held to its kind; `published_templates`).
+    "@K": the arm repeated from another start (without it 0, the run's own)."""
     base, _, k = arm.partition("@")
     base, plus, kind = base.partition("+")
-    if plus and kind != "pub":
-        raise SystemExit(
-            f"unknown arm {arm}: templates are the hand-typed ones or +pub"
-        )
-    return base, bool(plus), int(k) if k else 0
+    if kind not in TEMPLATE_KINDS or bool(plus) != bool(kind):
+        raise SystemExit(f"unknown arm {arm}: templates are the hand-typed ones, +pub or +split")  # fmt: skip
+    return base, TEMPLATE_KINDS[kind], int(k) if k else 0
+
+
+def own_latents(is_star: np.ndarray, kinds: np.ndarray, device: str | torch.device = "cpu") -> torch.Tensor:  # fmt: skip
+    """(N, K) bool: stars may use the "star" shapes, every other source the "galaxy" shapes."""
+    star = np.asarray(is_star, bool)
+    return torch.as_tensor(star[:, None] == (np.asarray(kinds) == "star")[None], device=device)  # fmt: skip
+
+
+def unlisted_stars(model, sne, start, kinds, gaia, point, *, cfg, kw, log=log) -> np.ndarray:  # fmt: skip
+    """(N,) bool: point sources that are not in Gaia and that the star shapes at redshift 0 fit better than the galaxy
+    shapes do at any redshift, on the training light. The galaxy side has one shape and the redshift more to spend, so
+    no margin is asked for. Its neighbours are held at a fit of `model` with every such source taken as a galaxy."""
+    import spectral_fit as sf
+
+    gaia, point = np.asarray(gaia, bool), np.asarray(point, bool)
+    fit = sf.fit_population(model, sne, cfg=cfg, start_sne=start, log=log, use=own_latents(gaia, kinds, sne.v.device),
+                            anchors={int(i): 0.0 for i in np.flatnonzero(gaia)}, **kw)  # fmt: skip
+    best = {}
+    for kind, z_grid in (("galaxy", cfg.z_grid), ("star", np.zeros(1))):
+        use = own_latents(np.full(gaia.size, kind == "star"), kinds, sne.v.device)
+        best[kind] = sf.redshift_profiles(model, sne, fit, z_grid=z_grid, tau_grid=cfg.tau_grid, use=use, **kw)  # fmt: skip
+    q_gal = np.minimum(best["galaxy"]["chi2_best"], best["galaxy"]["chi2_fit"])
+    return ~gaia & point & (best["star"]["chi2_best"] < q_gal)
 
 
 def jitter_templates(model, amp: float, seed: int, corr_ln: float = 0.3) -> None:
@@ -930,7 +956,7 @@ def _source_lines(arm: str, s: dict[str, Any], zb: dict[str, Any]) -> list[str]:
 def run_fit(a: argparse.Namespace) -> None:
     import spectral_fit as sf
     from learned_rest_frame import LearnedRestFrameSpectra, PopulationFitConfig
-    from published_templates import published_start
+    from published_templates import SHIPPED, SPLIT, published_start, shape_kinds
     from smacs_templates import make_smacs_four_latent_spectral_model
     from specz_xmatch import match_atoms_to_specz, redshift_scores
     from pair_system import pair_responses
@@ -994,10 +1020,9 @@ def run_fit(a: argparse.Namespace) -> None:
         f"training data and left out, {len(known)} of the rest at z > 0.05")  # fmt: skip
 
     # a Gaia astrometric star is in the Galaxy: its redshift is known without a spectrum
-    stars_z0 = {int(i): 0.0 for i in np.flatnonzero(star)} if a.star_z0 else {}
-    known = {i: z for i, z in known.items() if i not in stars_z0}
-    if stars_z0:
-        log(f"{len(stars_z0)} Gaia stars held at redshift 0 in every arm")
+    gaia_z0 = {int(i): 0.0 for i in np.flatnonzero(star)} if a.star_z0 else {}
+    if gaia_z0:
+        log(f"{len(gaia_z0)} Gaia stars held at redshift 0 in every arm")
     common = dict(rounds=a.rounds, polish_steps=a.steps, roughness=a.roughness, tau_max=a.tau_max,
                   start="deblended", verbose=True)  # fmt: skip
 
@@ -1043,21 +1068,37 @@ def run_fit(a: argparse.Namespace) -> None:
                               "var_scale_prior": list(prior_sc), "var_scales": scale_info, "calibration": cal, "n_specz_matched": len(matches), "arms": {}}  # fmt: skip
     densities: dict[str, np.ndarray] = {"u": u_grid.cpu().numpy()}
     per_source: dict[str, np.ndarray] = {}
-    frozen_chi2: dict[
-        bool, np.ndarray
-    ] = {}  # by template kind: each arm against its own frozen one
+    frozen_chi2: dict[str, np.ndarray] = {}  # by starting spectra: each arm against its own frozen one  # fmt: skip
+    kinds, split_star = shape_kinds(SPLIT), None
     for arm in a.arms:
         t_arm = time.perf_counter()
-        base, pub, start_k = parse_arm(arm)
-        make = (lambda: published_start(device=dev, attenuation_of=hand())) if pub else learned_model  # fmt: skip
+        base, shapes, start_k = parse_arm(arm)
+        if shapes == "hand":
+            make = learned_model
+        else:
+            path = SPLIT if shapes == "split" else SHIPPED
+            make = functools.partial(published_start, path, device=dev, attenuation_of=hand())  # fmt: skip
         if start_k and base != "learned":
             raise SystemExit(f"{arm}: only the learned arm repeats from another start")
         log(f"=== arm {arm} ===")
         per_source.clear()
+        use, stars_z0 = None, gaia_z0
+        if shapes == "split":
+            if split_star is None:
+                split_star = star | unlisted_stars(
+                    make(), sne, start, kinds, star, np.asarray(scene.is_point, bool)[kept],
+                    cfg=PopulationFitConfig(learn_templates=False, **common), kw=kw)  # fmt: skip
+                new = split_star & ~star
+                log(f"{int(new.sum())} point sources outside Gaia fitted as stars; {sum(new[i] for i in known)} of the "
+                    f"{len(known)} spec-z galaxies among them")  # fmt: skip
+                record["n_unlisted_stars"] = int(new.sum())
+            use = own_latents(split_star, kinds, dev)
+            stars_z0 = {int(i): 0.0 for i in np.flatnonzero(split_star)}
+        arm_known = {i: z for i, z in known.items() if i not in stars_z0}
         if base == "frozen":
-            model = make() if pub else hand()
+            model = hand() if shapes == "hand" else make()
             fit = sf.fit_population(model, sne, cfg=PopulationFitConfig(learn_templates=False, **common),
-                                    start_sne=start, anchors=stars_z0, log=log, **kw)  # fmt: skip
+                                    start_sne=start, anchors=stars_z0, use=use, log=log, **kw)  # fmt: skip
             z_score, score = fit["z"], heldout_score(model, fit)
         elif base == "learned":
             model = make()
@@ -1066,24 +1107,24 @@ def run_fit(a: argparse.Namespace) -> None:
             # no warmup on the stars alone: every source shapes the templates from the first round
             fit = sf.fit_population(model, sne, cfg=PopulationFitConfig(learn_templates=True, gauge=a.gauge,
                                     seed=start_k, anchor_warmup=0, **common), start_sne=start, gauge_ref=make(),
-                                    anchors=stars_z0, log=log, **kw)  # fmt: skip
+                                    anchors=stars_z0, use=use, log=log, **kw)  # fmt: skip
             z_score, score = fit["z"], heldout_score(model, fit)
         elif base == "learned_anchored":
-            if len(known) < 2 * a.folds:
+            if len(arm_known) < 2 * a.folds:
                 log(
-                    f"skip {arm}: {len(known)} spec-z matches is too few for {a.folds} folds"
+                    f"skip {arm}: {len(arm_known)} spec-z matches is too few for {a.folds} folds"
                 )
                 continue
-            cf = sf.cross_fit_anchored(make, sne, known, cfg=PopulationFitConfig(
+            cf = sf.cross_fit_anchored(make, sne, arm_known, cfg=PopulationFitConfig(
                 learn_templates=True, gauge=0.0, **common), n_folds=a.folds, start_sne=start, fixed_z=stars_z0,
-                log=log, **kw)  # fmt: skip
+                use=use, log=log, **kw)  # fmt: skip
             z_score = cf["z"]
             # held-out scores from refits without anchors on each fold's templates (no spec-z used)
             rows, folds_ps = [], []
             for fi, ft in enumerate(cf["fits"]):
                 m = ft["model"]
                 refit = sf.fit_population(m, sne, cfg=PopulationFitConfig(learn_templates=False, **common),
-                                          start_sne=start, anchors=stars_z0, log=log, **kw)  # fmt: skip
+                                          start_sne=start, anchors=stars_z0, use=use, log=log, **kw)  # fmt: skip
                 rows.append(heldout_score(m, refit))
                 folds_ps.append({k: v.copy() for k, v in per_source.items()})
                 densities[f"{arm}_fold{fi}"] = (
@@ -1122,14 +1163,15 @@ def run_fit(a: argparse.Namespace) -> None:
             )
         if per_source:
             if base == "frozen":
-                frozen_chi2[pub] = per_source["chi2"].copy()
+                frozen_chi2[shapes] = per_source["chi2"].copy()
             rec["by_source"] = source_summary(**per_source, ab=ab, star=star,
-                                              ref=None if base == "frozen" else frozen_chi2.get(pub))  # fmt: skip
+                                              ref=None if base == "frozen" else frozen_chi2.get(shapes))  # fmt: skip
             rec["specz_by_ab"] = specz_by_ab(rec["specz_per_atom"], ab)
             for line in _source_lines(arm, rec["by_source"], rec["specz_by_ab"]):
                 log(line)
         np.savez(res / f"fit_{arm}.npz", kept=kept, z=zs, tau=fit["tau"].detach().cpu().numpy(),
                  w=fit["w"].detach().cpu().numpy(), ab=ab, is_star=star,
+                 fitted_as_star=split_star if shapes == "split" else np.zeros(N, bool),
                  **{f"heldout_{k}": v for k, v in per_source.items()})  # fmt: skip
         record["arms"][arm] = rec
         rec["specz_offset_removed"] = offset_removed_scores(rec["specz_per_atom"], ab)
@@ -1178,7 +1220,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--shard-frames", type=int, default=256)
     ap.add_argument("--arms", nargs="+", default=["frozen", "learned", "learned_anchored"],
-                    help="ARM+pub: templates from published spectra; learned@K: another start (jittered, seed K)")  # fmt: skip
+                    help="ARM+pub: templates from published spectra; ARM+split: the same, stars and galaxies apart; learned@K: another start (jittered, seed K)")  # fmt: skip
     ap.add_argument("--repeat-weights", action="store_true",
                     help="fit: weigh each cell by its agreement with the same source in other frames (cell_consensus)")  # fmt: skip
     ap.add_argument("--workers", type=int, default=1, help="fit --repeat-weights: processes reading cells")  # fmt: skip

@@ -11,11 +11,16 @@ by tens of percent. Here K non-negative shapes are learned from
 both as distributed by STScI (archive.stsci.edu/hlsps/reference-atlases/cdbs/grid: brown, ck04models). The shapes
 are found by non-negative matrix factorisation on the learnable basis of `LearnedRestFrameSpectra` itself (smooth
 continuum kernels, pinned lines and PAH features), so the result is a start for the learned arm and, held fixed, a
-frozen baseline of published spectra. Stars and galaxies share the shapes: every source may mix all of them.
+frozen baseline of published spectra. Two sets are shipped beside this file, loaded by `published_start()`:
 
-`published_start()` loads the shapes shipped beside this file (`published_templates_k4.json`). To remake them:
+  * `published_templates_k4.json`: stars and galaxies share four shapes, every source may mix all of them;
+  * `published_templates_split.json`: some shapes learned from the galaxies alone, some from the stars alone
+    (`shape_kinds()` says which), so that a fit can hold each source to its own kind.
+
+To remake them:
 
     python published_templates.py --brown DIR --ck04 DIR --k 4 --out published_templates_k4.json
+    python published_templates.py --brown DIR --ck04 DIR --k 4 --k-star 3 --out published_templates_split.json
 """
 
 from __future__ import annotations
@@ -31,6 +36,7 @@ import torch
 from learned_rest_frame import LearnedRestFrameSpectra
 
 SHIPPED = Path(__file__).resolve().parent / "published_templates_k4.json"
+SPLIT = SHIPPED.with_name("published_templates_split.json")
 GRID_LN = 0.002  # step of the fit grid in ln(lambda)
 SMOOTH_LN = (
     0.004  # the libraries are smoothed to the narrow components' width before the fit
@@ -126,7 +132,8 @@ def relative_error(S: np.ndarray, X: np.ndarray, u: np.ndarray, lo_um: float, hi
 
 
 def learn_shapes(X: np.ndarray, star: np.ndarray, model: LearnedRestFrameSpectra, u: np.ndarray, K: int, iters: int = 800) -> np.ndarray:  # fmt: skip
-    """(K, J) component weights (each row sums to one); stars and galaxies carry comparable total weight."""
+    """(K, J) component weights (each row sums to one); where both are given, stars and galaxies
+    carry comparable total weight."""
     B = basis(model, u)
     c = model.comb_centers.cpu().numpy()
     at = np.zeros(
@@ -134,7 +141,9 @@ def learn_shapes(X: np.ndarray, star: np.ndarray, model: LearnedRestFrameSpectra
     )  # a spectrum's value at each component's centre x the component's share
     at[np.clip(np.searchsorted(u, c), 0, u.size - 1), np.arange(c.size)] = np.r_[
         np.full(model.n_cont, model.spacing_ln), np.full(c.size - model.n_cont, 1e-3)]  # fmt: skip
-    weight = np.where(star, 0.5 * (~star).sum() / max(star.sum(), 1), 1.0) if star.any() else np.ones(star.size)  # fmt: skip
+    weight = np.ones(star.size)
+    if star.any() and not star.all():
+        weight[star] = 0.5 * (~star).sum() / star.sum()
     _, W = factorise(X, B, u, K, start=at, weight=weight, iters=iters)
     W = np.maximum(W, 1e-4 * W.max(1, keepdims=True))
     return W / W.sum(1, keepdims=True)
@@ -159,39 +168,59 @@ def published_start(path: str | Path = SHIPPED, *, dtype: torch.dtype = torch.fl
     return model
 
 
+def shape_kinds(path: str | Path = SPLIT) -> np.ndarray:
+    """(K,) "galaxy", "star" or "any": the library spectra each shape of the set was learned from."""
+    d = json.loads(Path(path).read_text())
+    return np.array(d.get("kinds", ["any"] * len(d["weights"])))
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--brown", required=True)
     ap.add_argument("--ck04", required=True)
     ap.add_argument("--k", type=int, default=4)
+    ap.add_argument("--k-star", type=int, default=0,
+                    help="this many more shapes for the stars alone; the --k are then the galaxies' alone")  # fmt: skip
     ap.add_argument("--folds", type=int, default=5, help="0: no cross-validation")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
-    model = LearnedRestFrameSpectra(a.k)
+    model = LearnedRestFrameSpectra(a.k + a.k_star)
     u = fit_grid(model)
-    X, star, names = read_library(a.brown, a.ck04, u)
+    X, star, _ = read_library(a.brown, a.ck04, u)
     B = basis(model, u)
-    W = learn_shapes(X, star, model, u, a.k)
 
     def summary(e: np.ndarray) -> dict[str, float]:
         return {"median": round(float(np.median(e)), 4), "p90": round(float(np.percentile(e, 90)), 4)}  # fmt: skip
 
-    fit = {"galaxies_0.35_5um": summary(relative_error(W @ B, X[~star], u, 0.35, 5.0))}
-    if star.any():
-        fit["stars_0.75_5um"] = summary(relative_error(W @ B, X[star], u, 0.75, 5.0))
-    if a.folds > 1:  # each galaxy described by shapes that never saw it
-        gal = np.flatnonzero(~star)
-        fold = np.random.default_rng(0).permutation(gal.size) % a.folds
-        e = np.zeros(gal.size)
+    def cross_validated(use: np.ndarray, test: np.ndarray, K: int, lo_um: float) -> dict[str, float]:  # fmt: skip
+        """Each spectrum of `test` described by K shapes learned from those of `use` without its fold."""
+        fold = np.random.default_rng(0).permutation(test.size) % a.folds
+        e = np.zeros(test.size)
         for f in range(a.folds):
-            keep = np.setdiff1d(np.arange(star.size), gal[fold == f])
-            Wf = learn_shapes(X[keep], star[keep], model, u, a.k)
-            e[fold == f] = relative_error(Wf @ B, X[gal[fold == f]], u, 0.35, 5.0)
-        fit["galaxies_0.35_5um_cross_validated"] = summary(e)
+            keep = np.setdiff1d(use, test[fold == f])
+            Wf = learn_shapes(X[keep], star[keep], model, u, K)
+            e[fold == f] = relative_error(Wf @ B, X[test[fold == f]], u, lo_um, 5.0)
+        return summary(e)
+
+    # (kind, spectra to learn from, number of shapes); a set of one kind only counts for its own spectra
+    every = np.arange(star.size)
+    sets = [("galaxy", every[~star], a.k), ("star", every[star], a.k_star)] if a.k_star else [("any", every, a.k)]  # fmt: skip
+    W, kinds, fit = [], [], {}
+    for kind, use, K in sets:
+        w = learn_shapes(X[use], star[use], model, u, K)
+        W.append(w)
+        kinds += [kind] * K
+        for name, test, lo in (("galaxies_0.35", every[~star], 0.35), ("stars_0.75", every[star], 0.75)):  # fmt: skip
+            if test.size == 0 or not np.isin(test, use).all():
+                continue
+            fit[f"{name}_5um"] = summary(relative_error(w @ B, X[test], u, lo, 5.0))
+            if a.folds > 1:
+                fit[f"{name}_5um_cross_validated"] = cross_validated(use, test, K, lo)
+    W = np.concatenate(W)
     Path(a.out).write_text(json.dumps({
         "source": "Brown et al. 2014 (ApJS 212, 18) galaxies and Castelli & Kurucz 2004 stars (STScI copies)",
         "made_by": "published_templates.py", "n_galaxies": int((~star).sum()), "n_stars": int(star.sum()),
-        "relative_rms_error": fit, "components": model.component_names,
+        "relative_rms_error": fit, "kinds": kinds, "components": model.component_names,
         "weights": [[float(f"{v:.6g}") for v in row] for row in W],
     }) + "\n")  # fmt: skip
     print(json.dumps(fit))
