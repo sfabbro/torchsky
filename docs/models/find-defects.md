@@ -7,7 +7,7 @@
 
 Some light on an exposure did not come from the sky that a fit describes: cosmic rays,
 satellites and aircraft, bad columns, the bleed of a full well, the copy that a bright star
-leaves on another amplifier. `find_defects` finds it on a **single** exposure, on the CPU or
+leaves on another amplifier, the ghosts that the camera reflects around it. `find_defects` finds it on a **single** exposure, on the CPU or
 a GPU, and says for every pixel what is wrong with it and how sure that is.
 
 It never changes the image. A pixel that is filled in pretends to be a measurement, and
@@ -18,7 +18,7 @@ the fit that uses the image, which has three choices:
 |---|---|---|
 | Leave the pixel out | `found.ivar()` is zero there | The default: photometry, coadds, a [record](records.md) |
 | Let it count less | `found.ivar(soft=True)` | Robust fits, and cosmic rays at the limit of what can be told |
-| Keep it, and model the light | `found.mean()` and its error in `found.variance()`, or [`trail_light`](../reference/experimental-defects.md#torchsky.experimental.defects.trail_light) with gradients | A trail or a copy of a star over a source of interest |
+| Keep it, and model the light | `found.mean()` and its error in `found.variance()`, or [`trail_light`](../reference/experimental-defects.md#torchsky.experimental.defects.trail_light) with gradients | A trail, a ghost or a copy of a star over a source of interest |
 
 Tools that take no mask, such as a detection filter, a neural network or a display, can ask
 for `found.restored(image)`: the image with the best guess in place of each hit and bad
@@ -102,6 +102,22 @@ light is more than the scale of the data shows. The errors come from leaving out
 the detector, so one very bright star cannot pass for certainty. Some copies are bright enough
 to pass for stars themselves. What they seem to leave lies where the star leaves something, and
 there only the brightest source counts.
+
+**Ghosts** need the whole camera as well. Light that is reflected twice, at a filter, a lens
+or the detector, lands out of focus: as a wide disc, the picture of the mirror, with a hole for
+what stands in the light. Every star throws the same discs, and their centres move towards the
+axis of the camera, or away from it, by a fixed share of the star's distance. So a few numbers
+describe a filter. [`measure_ghosts`](../reference/experimental-defects.md#torchsky.experimental.defects.measure_ghosts)
+finds them. It looks for sharp steps of light that lie at the same radius and shift around many
+stars, with one vote of bounded size for each, because nothing else around a star ends sharply
+at that distance. Whatever is smooth is left to the star: its own wide halo may have any round
+shape, and may be brighter on one side. All circles are then fitted together, star after star
+with the light of the others taken off. The angle that a pixel covers on the sky changes a
+little over the field, so the WCS of all detectors is used to measure on the detectors
+themselves, where a ghost has one size.
+[`ghost_light`](../reference/experimental-defects.md#torchsky.experimental.defects.ghost_light)
+measures how bright the ghosts of each star are on an exposure. The errors come from sectors
+around the star that each give an answer of their own, and what is not clear is left out.
 
 `restored` learns nothing either. The air blurs the sky, so nothing on the image is sharper
 than a star, and pixels next to each other share most of their light. How much follows from
@@ -303,6 +319,72 @@ the two amplifiers and a few plain numbers. If you know from the wiring where to
 for a pair by an entry with infinite errors in `known`. It is then measured however faint it
 is, and gains with every exposure.
 
+### Take Ghosts Into Account
+
+Light of a bright star that is reflected twice inside the camera lands around the star as wide
+discs, out of focus. They are far fainter than the noise of a pixel, but they cover thousands
+of them, and they spoil the light of all galaxies there. Where the discs are is the same for
+every star of a filter. Once it is known, `ghost_light` measures on each exposure how bright
+they are:
+
+<!-- docs: run -->
+```python
+import torch
+
+from torchsky.experimental.defects import (
+    Detector,
+    GhostCircle,
+    Ghosts,
+    find_defects,
+    ghost_field,
+    ghost_light,
+)
+from torchsky.quality import QualityBit
+
+SIDE, SKY, NOISE = 1024, 500.0, 10.0
+r = torch.Generator().manual_seed(5)
+y, x = torch.meshgrid(torch.arange(SIDE), torch.arange(SIDE), indexing="ij")
+away = torch.hypot(x - 600.0, y - 450.0)
+
+# a star whose halo falls with the distance, and a ring of light: a disc with a hole
+image = SKY + 3e6 / (away + 3) ** 2.5 + NOISE * torch.randn(SIDE, SIDE, generator=r)
+ring = 6.0 * ((away < 350).float() - (away < 150).float())
+image = torch.where(away < 12, 60000.0, image + ring)
+
+table = Ghosts((GhostCircle(350.0, 0.0, 1.0), GhostCircle(150.0, 0.0, -1.0)))  # pixels
+header = {
+    "NAXIS": 2, "NAXIS1": SIDE, "NAXIS2": SIDE,
+    "CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN", "CRVAL1": 30.0, "CRVAL2": 0.0,
+    "CRPIX1": 512.0, "CRPIX2": 512.0, "CDELT1": -5e-5, "CDELT2": 5e-5,
+}  # fmt: skip
+detector = Detector(gain=1.5, saturation=50000)
+
+field = ghost_field([image], [detector], [header])
+(light,) = ghost_light(field, table)
+found = find_defects(image, detector, ghosts=light)
+
+inside = (away > 160) & (away < 340)
+assert abs(found.mean()[inside].median() / 6 - 1) < 0.1
+assert (found.bits[inside] & QualityBit.GHOST > 0).all()
+assert (found.ivar()[inside] > 0).float().mean() > 0.99  # these pixels are still good
+```
+
+The pixels of a ghost have the bit `GHOST` and keep their weight. What the ghost adds is in
+`found.mean()`, and its error in `found.variance()`, so that a fit can take it into account. A
+tool that rather leaves these pixels out finds them by their bit.
+
+Measure the circles of a filter on whole exposures with bright stars, each divided by its flat
+field. No guess is needed. Keep the result as a table: it belongs to the filter and the camera,
+and is good for years.
+
+```python
+# fragment: lists with one entry per detector of an exposure; `exposures` holds some with one filter
+fields = [ghost_field(images, detectors, headers) for images, headers in exposures]
+table = measure_ghosts(fields)
+for circle in table.circles:
+    print(circle.radius, circle.shift, circle.share)  # pixels, share of the way to the axis
+```
+
 ### Fit a Trail With the Sky
 
 `trail_light` draws the trail with a gradient in its place, its brightness along the way
@@ -468,10 +550,35 @@ MegaCam:
 A full well of MegaCam leaves only two to six units on its neighbours. That is a tenth of
 the noise in a broad band, but more than the noise in a narrow one.
 
+Ghosts, on whole exposures of MegaCam with its full wells left in:
+
+| Question | Data | Answer |
+|---|---|---|
+| Are the circles right? | The two exposures in i with the most bright stars, taken 1.5 years apart, each measured alone | The widest circle has a radius of 874.6 ± 0.6 pixels on one and 873.9 ± 1.0 on the other. The two smaller ones agree to 1 and 3 pixels, and the hole to 4 |
+| What does the model leave? | 138 stars on nine exposures in four filters, with circles that were measured on other exposures | 2.5 ± 1% of the step of light at the edge of the main circle, at most 8% on any exposure, and up to a quarter for circles ten times fainter |
+| Are ghosts made up? | The 40 brightest stars of six of these exposures, with radii of 0.7 and 1.4 times the right ones | None of 480. With the right radii 116 of 240 stars have a clear ghost |
+| How bright are they? | The detectors with the brightest stars | Up to four times the noise of a pixel in i, and ten times in r |
+
+These are its circles, the clearest one first: the radius in pixels, the shift as a share of the
+distance of the star from the axis, and the brightness relative to the first one.
+
+| Filter | Circles |
+|---|---|
+| u.MP9302 | 268, 0.7%, 1 · 112, 0.9%, −1.3 · 553, 1.4%, 0.09 |
+| g.MP9401 | 953, 2.3%, 1 · 268, 0.6%, 3.6 · 1011, 2.5%, 0.39 · 687, 1.8%, 0.43 · 372, 3.0%, −0.8 · 744, 2.0%, 0.26 |
+| r.MP9601 | 949, 2.4%, 1 · 266, 0.7%, 2.0 · 385, 2.9%, −1.2 · 1007, 2.6%, 0.35 |
+| r.MP9602 | 266, 0.6%, 1 · 560, 1.3%, 0.12 |
+| i.MP9703 | 875, 2.1%, 1 · 264, 0.6%, 2.0 · 556, 1.4%, 0.73 · 346, 2.7%, −0.7 |
+| gri.MP9605 | 268, 0.7%, 1 · 559, 1.4%, 0.11 · 1030, 2.6%, 0.06 |
+
+[Erben and others](https://arxiv.org/abs/0811.2239) give a shift of 2.2% for the wide halos of
+this camera.
+
 One exposure of MegaCam takes 32 to 47 seconds on four CPU cores, from the file to the linked
 trails. The median of five exposures is 40 seconds. Crosstalk adds 2.5 seconds to that if a
 table is at hand, and nine more on an exposure where it is measured, or 18 if all 236
-neighbours in the readout are asked for.
+neighbours in the readout are asked for. Ghosts add 8 to 12 seconds if their circles are known. To
+measure these takes some minutes, once for each filter.
 
 ### Against Other Tools
 
@@ -586,6 +693,10 @@ Cosmic-CoNN and weightmask 15 to 25 seconds.
   in `masks`, because they show the most. If a detector is read towards its top and its
   bottom, give each half as a detector: all amplifiers must have the same rows and columns. A
   copy that comes late by a part of a pixel is modelled as if it came in time.
+- **Ghosts are found only around stars with full wells**, on the detectors that are given. A star
+  outside of the field may throw one as well, and one that lands on the other side of the camera
+  is not looked for. The arms that hold the mirror cut four dark strips out of each disc, some
+  4% of its area. They are not in the model, so its light is too high there.
 - **Offsets of rows are measured, not flagged.** Where an amplifier hums, `found.rows` has
   them and `found.mean(rows=True)` adds them. A row that stands off alone is flagged.
 - **Few stars.** Where there are too few to tell their width, `found.fwhm` is `None`.

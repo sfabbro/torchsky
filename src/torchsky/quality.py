@@ -25,6 +25,7 @@ class QualityBit(IntFlag):
     STREAK = 1 << 4
     INVALID_VARIANCE = 1 << 5
     CROSSTALK = 1 << 6
+    GHOST = 1 << 7
 
 
 DEFAULT_ZERO_WEIGHT_BITS = (
