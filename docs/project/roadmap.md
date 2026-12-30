@@ -17,6 +17,9 @@ dropped the aliases that 0.6 deprecated.
 
 Planned for a later release:
 
+- One model of the sky for many instruments, whose blur, detector and noise are released
+  to be learned as the data become more diverse. The goal and the approaches so far are in
+  [Sky, Instrument and Noise](../models/sky-instrument-noise.md).
 - A Python 3.15 CI lane. PyPI has PyTorch wheels for it, and the integer roots on paths
   traced by `torch.compile(fullgraph=True)` no longer use `math.isqrt`, which Dynamo
   rejects there. The lane needs conda-forge builds of PyTorch and of the comparison

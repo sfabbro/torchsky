@@ -72,6 +72,7 @@ nav = [
   ]},
   {"Models (Experimental)" = [
     "models/index.md",
+    "models/sky-instrument-noise.md",
     "models/fields.md",
     "models/scenes.md",
     "models/records.md",
@@ -120,6 +121,7 @@ nav = [
       "reference/experimental.md",
       "reference/experimental-crowded.md",
       "reference/experimental-defects.md",
+      "reference/experimental-forward.md",
       "reference/experimental-galaxies.md",
       "reference/experimental-learned.md",
       "reference/experimental-matched.md",

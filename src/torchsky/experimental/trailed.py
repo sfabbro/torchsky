@@ -1,4 +1,4 @@
-"""Trailed point-source rendering and matched photometry on native detector pixels.
+"""Trailed point-source rendering on native detector pixels.
 
 Experimental: names, signatures and behaviour may change or disappear without a
 deprecation period. Nothing here is re-exported from a stable namespace.
@@ -16,13 +16,15 @@ where ``h(p; x, y) = \\sum_q c_q(x, y)\\, h_q(p - x, p - y)`` is a tabulated, po
 spatially varying PSF.
 
 This integral is evaluated by composite Gauss-Legendre quadrature over ``u`` in
-``[-1/2, 1/2]``, delegating image rendering to :class:`~torchsky.experimental.render.Renderer`
-and matched sums to the exact native-pixel PSF model of
-:class:`~torchsky.experimental.matched.MatchedExposure`. Because the quadrature weights
-sum to unity and every sub-pixel phase of ``Renderer`` preserves flux, total rendered flux
-is conserved to floating-point precision for any trail length, angle, and sub-pixel
-position, with exact algebraic transpose and end-to-end autograd gradients with respect to
-centres, displacements, and amplitudes.
+``[-1/2, 1/2]``, delegating image rendering to :class:`~torchsky.experimental.render.Renderer`.
+Because the quadrature weights sum to unity and every sub-pixel phase of ``Renderer``
+preserves flux, total rendered flux is conserved to floating-point precision for any trail
+length, angle, and sub-pixel position, with exact algebraic transpose and end-to-end
+autograd gradients with respect to centres, displacements, and amplitudes.
+
+For native-pixel matched photometry along a trail, pass ``dx`` and ``dy`` directly to
+:meth:`torchsky.experimental.matched.MatchedExposure.at` or
+:func:`torchsky.experimental.matched.matched_values`.
 
 **Conventions.** Positions and displacements are in 0-indexed native detector pixels,
 ``x`` along columns and ``y`` along rows. ``displacement = (0, 0)`` reduces identically to
@@ -38,23 +40,16 @@ from __future__ import annotations
 import math
 
 import torch
-import torch.nn.functional as F
 from torch import Tensor
 
 from ..device import _to
-from .matched import MatchedExposure, MatchedValues, _spline1d_weights
-from .record import Exposure, Response
+from .record import Response
 from .render import PSFModes, Renderer
 
-__all__ = [
-    "TrailedRenderer",
-    "gauss_legendre_segment",
-    "trail_quadrature",
-    "trailed_matched_values",
-]
+__all__ = ["TrailedRenderer"]
 
 
-def gauss_legendre_segment(
+def _gauss_legendre_segment(
     n_segments: int = 1,
     order: int = 4,
     *,
@@ -108,7 +103,7 @@ def gauss_legendre_segment(
     return nodes.to(dtype=dtype), weights.to(dtype=dtype)
 
 
-def trail_quadrature(
+def _trail_quadrature(
     max_length_px: float,
     *,
     step_px: float = 1.5,
@@ -133,7 +128,7 @@ def trail_quadrature(
             torch.ones(1, dtype=dtype, device=dev),
         )
     n_segments = max(1, int(math.ceil(max_length_px / step_px)))
-    return gauss_legendre_segment(n_segments, order, device=device, dtype=dtype)
+    return _gauss_legendre_segment(n_segments, order, device=device, dtype=dtype)
 
 
 class TrailedRenderer:
@@ -226,7 +221,7 @@ class TrailedRenderer:
             raise ValueError("centers and displacements must be finite")
         lengths = torch.linalg.vector_norm(d.detach(), dim=-1)
         max_len = float(lengths.max().item())
-        u, w = trail_quadrature(
+        u, w = _trail_quadrature(
             max_len,
             step_px=self.step_px if step_px is None else step_px,
             order=self.order if order is None else order,
@@ -351,233 +346,3 @@ class TrailedRenderer:
             node_val = (sub_adj * coeffs).sum(dim=-1).reshape(n, k)
             return (node_val * w[None, :]).sum(dim=1)
         return (sub_adj.reshape(n, k, self.n_modes) * w[None, :, None]).sum(dim=1)
-
-
-def _eval_psf_stamps(
-    matched: MatchedExposure,
-    xc: Tensor,
-    yc: Tensor,
-) -> tuple[Tensor, Tensor, Tensor]:
-    """Evaluate native-pixel PSF stamps ``(M, D, D)`` and anchor indices ``(ix, iy)`` at ``(xc, yc)``."""
-    half = matched._half_nat
-    d_side = 2 * half + 1
-    o_in = matched._o_in
-    m_size = matched._knots_h.shape[-1]
-    mid = m_size // 2
-    q_modes = matched._knots_h.shape[0]
-    dev = matched.device
-    m = int(xc.numel())
-
-    offs = torch.arange(-half, half + 1, device=dev)
-    nodes = torch.arange(-2, 4, device=dev)
-
-    ix = torch.floor(xc.detach()).long()
-    iy = torch.floor(yc.detach()).long()
-    fx = (xc - ix.to(xc.dtype)).to(torch.float64)
-    fy = (yc - iy.to(yc.dtype)).to(torch.float64)
-
-    qx = mid + (offs[None, :].to(torch.float64) - fx[:, None]) * o_in
-    qy = mid + (offs[None, :].to(torch.float64) - fy[:, None]) * o_in
-    qx0 = torch.floor(qx.detach()).long()
-    qy0 = torch.floor(qy.detach()).long()
-    wx = _spline1d_weights(qx - qx0.to(torch.float64))
-    wy = _spline1d_weights(qy - qy0.to(torch.float64))
-    cx = (qx0[:, :, None] + nodes[None, None, :]).clamp(0, m_size - 1)
-    cy = (qy0[:, :, None] + nodes[None, None, :]).clamp(0, m_size - 1)
-
-    rows = torch.zeros((m, q_modes, d_side, m_size), dtype=torch.float64, device=dev)
-    for k in range(6):
-        gathered_y = matched._knots_h[:, cy[..., k], :].permute(1, 0, 2, 3)
-        rows = rows + gathered_y * wy[:, None, :, k : k + 1]
-
-    hq = torch.zeros((m, q_modes, d_side, d_side), dtype=torch.float64, device=dev)
-    cx_exp = cx[:, None, None, :, :].expand(m, q_modes, d_side, d_side, 6)
-    for k in range(6):
-        gathered_x = rows.gather(3, cx_exp[..., k])
-        hq = hq + gathered_x * wx[:, None, None, :, k]
-
-    if matched._constant_psf:
-        h_stamp = hq[:, 0]
-    else:
-        c = matched._coeffs(xc, yc)
-        h_stamp = torch.einsum("nq,nqyx->nyx", c, hq)
-    return h_stamp, ix, iy
-
-
-def trailed_matched_values(
-    exposure: MatchedExposure | Exposure,
-    x: Tensor,
-    y: Tensor,
-    dx: Tensor,
-    dy: Tensor,
-    *,
-    background: Tensor | float = 0.0,
-    step_px: float = 1.5,
-    order: int = 4,
-    chunk_size: int = 128,
-) -> MatchedValues:
-    """Exact native-pixel PSF-matched sums ``(psi, phi)`` for trailed point sources.
-
-    Computes
-
-    .. math::
-
-        \\psi = \\sum_p h_{\\mathrm{trail}}(p)\\, w_p (d_p - b_p), \\qquad
-        \\phi = \\sum_p h_{\\mathrm{trail}}(p)^2\\, w_p,
-
-    where ``h_trail(p) = \\sum_k w_k h(p; x + u_k dx, y + u_k dy)`` is evaluated directly on
-    the exposure's native pixels with its mask, background-only variance, and (possibly
-    spatially varying) PSF. Supports autograd with respect to ``(x, y, dx, dy)``.
-
-    Args:
-        exposure: :class:`~torchsky.experimental.matched.MatchedExposure` or
-            :class:`~torchsky.experimental.record.Exposure`.
-        x, y: ``(...)`` trail midpoints in 0-indexed native detector pixels.
-        dx, dy: ``(...)`` full-exposure displacements in native pixels (broadcastable with
-            ``x, y``).
-        background: scalar or ``(H, W)`` sky background when passing an ``Exposure``.
-        step_px: maximum quadrature segment length in native pixels (default ``1.5``).
-        order: Gauss-Legendre quadrature order per segment (default ``4``).
-        chunk_size: number of trails processed per chunk (bounds peak memory).
-
-    Returns:
-        :class:`~torchsky.experimental.matched.MatchedValues` matching the broadcasted shape.
-    """
-    matched = (
-        exposure
-        if isinstance(exposure, MatchedExposure)
-        else MatchedExposure.from_exposure(exposure, background=background)
-    )
-    dev = matched.device
-    out_dtype = matched.dtype
-
-    x_b, y_b, dx_b, dy_b = torch.broadcast_tensors(
-        _to(x, dev, torch.float64),
-        _to(y, dev, torch.float64),
-        _to(dx, dev, torch.float64),
-        _to(dy, dev, torch.float64),
-    )
-    out_shape = x_b.shape
-    xf = x_b.reshape(-1)
-    yf = y_b.reshape(-1)
-    dxf = dx_b.reshape(-1)
-    dyf = dy_b.reshape(-1)
-    n = int(xf.numel())
-
-    h, w = matched.shape
-    half = matched._half_nat
-    d_side = 2 * half + 1
-
-    # Inside if any point along the trail lies within detector bounds [0, W-1] x [0, H-1],
-    # matching MatchedExposure.at() identically when dx = dy = 0.
-    x_min = xf - 0.5 * dxf.abs()
-    x_max = xf + 0.5 * dxf.abs()
-    y_min = yf - 0.5 * dyf.abs()
-    y_max = yf + 0.5 * dyf.abs()
-    inside = (
-        torch.isfinite(xf)
-        & torch.isfinite(yf)
-        & torch.isfinite(dxf)
-        & torch.isfinite(dyf)
-        & (x_max >= 0.0)
-        & (x_min <= float(w - 1))
-        & (y_max >= 0.0)
-        & (y_min <= float(h - 1))
-    )
-
-    if n == 0 or not bool(inside.any()):
-        zeros = torch.zeros(out_shape, dtype=out_dtype, device=dev)
-        return MatchedValues(zeros, zeros, inside.reshape(out_shape))
-
-    xi = xf[inside]
-    yi = yf[inside]
-    dxi = dxf[inside]
-    dyi = dyf[inside]
-    n_in = int(xi.numel())
-
-    offs = torch.arange(-half, half + 1, device=dev)
-    oy, ox = torch.meshgrid(offs, offs, indexing="ij")  # (D, D)
-    r_pad = F.pad(matched._r.to(torch.float64), (half, half, half, half))
-    w_pad = F.pad(matched._w.to(torch.float64), (half, half, half, half))
-    h_pad, w_pad_dim = r_pad.shape
-    r_flat = r_pad.reshape(-1)
-    w_flat = w_pad.reshape(-1)
-
-    psi_chunks: list[Tensor] = []
-    phi_chunks: list[Tensor] = []
-
-    for i0 in range(0, n_in, max(1, int(chunk_size))):
-        i1 = min(n_in, i0 + max(1, int(chunk_size)))
-        xc = xi[i0:i1]
-        yc = yi[i0:i1]
-        dxc = dxi[i0:i1]
-        dyc = dyi[i0:i1]
-        m = i1 - i0
-
-        lengths = torch.hypot(dxc.detach(), dyc.detach())
-        max_len = float(lengths.max().item())
-        u, qw = trail_quadrature(
-            max_len, step_px=step_px, order=order, device=dev, dtype=torch.float64
-        )
-        k_quad = int(u.numel())
-
-        # Node coordinates: (m, K)
-        xk = xc[:, None] + u[None, :] * dxc[:, None]
-        yk = yc[:, None] + u[None, :] * dyc[:, None]
-        h_stamps, ixk, iyk = _eval_psf_stamps(matched, xk.reshape(-1), yk.reshape(-1))
-        h_stamps = h_stamps.reshape(m, k_quad, d_side, d_side)
-        ixk = ixk.reshape(m, k_quad)
-        iyk = iyk.reshape(m, k_quad)
-
-        # Weighted trail stamps: (m, K, D, D)
-        wh = h_stamps * qw[None, :, None, None]
-
-        # Per-trail bounding box in native pixel coordinates covering every node's stencil
-        bx0 = ixk.min(dim=1).values - half  # (m,)
-        by0 = iyk.min(dim=1).values - half  # (m,)
-        bx1 = ixk.max(dim=1).values + half  # (m,)
-        by1 = iyk.max(dim=1).values + half  # (m,)
-        box_w = int((bx1 - bx0 + 1).max().item())
-        box_h = int((by1 - by0 + 1).max().item())
-
-        # Scatter-add every quadrature node's weighted PSF stamp onto each trail's local box
-        local_x = (ixk - bx0[:, None])[:, :, None, None] + ox[None, None, :, :]
-        local_y = (iyk - by0[:, None])[:, :, None, None] + oy[None, None, :, :]
-        local_flat = (local_y * box_w + local_x).reshape(m, -1)
-
-        canvas = torch.zeros((m, box_h * box_w), dtype=torch.float64, device=dev)
-        canvas = canvas.scatter_add(1, local_flat, wh.reshape(m, -1))
-        canvas = canvas.reshape(m, box_h, box_w)
-
-        # Gather native pixels for each trail's box from the zero-padded (r, w) images
-        gy = (
-            by0[:, None] + torch.arange(box_h, device=dev)[None, :] + half
-        )  # (m, box_h)
-        gx = (
-            bx0[:, None] + torch.arange(box_w, device=dev)[None, :] + half
-        )  # (m, box_w)
-        in_p = (
-            (gy >= 0)[:, :, None]
-            & (gy < h_pad)[:, :, None]
-            & (gx >= 0)[:, None, :]
-            & (gx < w_pad_dim)[:, None, :]
-        )
-        g_flat = (
-            gy.clamp(0, h_pad - 1)[:, :, None] * w_pad_dim
-            + gx.clamp(0, w_pad_dim - 1)[:, None, :]
-        )
-        r_box = torch.where(in_p, r_flat[g_flat], 0.0)
-        w_box = torch.where(in_p, w_flat[g_flat], 0.0)
-
-        psi_chunks.append((canvas * r_box).sum(dim=(-2, -1)))
-        phi_chunks.append((canvas * canvas * w_box).sum(dim=(-2, -1)).clamp(min=0.0))
-
-    psi = torch.zeros(n, dtype=torch.float64, device=dev)
-    phi = torch.zeros(n, dtype=torch.float64, device=dev)
-    psi[inside] = torch.cat(psi_chunks, dim=0)
-    phi[inside] = torch.cat(phi_chunks, dim=0)
-    return MatchedValues(
-        psi=psi.to(out_dtype).reshape(out_shape),
-        phi=phi.to(out_dtype).reshape(out_shape),
-        inside=inside.reshape(out_shape),
-    )

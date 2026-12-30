@@ -266,10 +266,11 @@ def airy(x: float, y: float, scale: float, hole: float) -> torch.Tensor:
 
 
 def test_a_blur_for_the_colour_of_a_source():
-    """Red stars are wider here. The blur of a colour has the width of that colour."""
+    """Red stars are wider here. The blur of a colour has the width of that colour, also for
+    galaxies that are redder than the stars."""
     r = torch.Generator().manual_seed(4)
-    x, y = (torch.rand(40, generator=r, dtype=F64) * 200 for _ in range(2))
-    wavelength = 0.6 + 0.2 * torch.rand(40, generator=r, dtype=F64)
+    x, y = (torch.rand(25, generator=r, dtype=F64) * 200 for _ in range(2))
+    wavelength = 0.67 + 0.06 * torch.rand(25, generator=r, dtype=F64)
     edges = torch.arange(201, dtype=F64) - 0.5
     sigma = 2.0 * wavelength[:, None]  # pixels
 

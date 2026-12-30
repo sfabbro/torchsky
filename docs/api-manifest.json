@@ -160,6 +160,7 @@
   ],
   "torchsky.experimental": [
     "defects",
+    "forward",
     "learned",
     "matched",
     "orbits",

@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `torchsky.experimental.forward` (experimental): sky, instrument and noise as three parts that
+  can each be known or learned, with no assumption that the instrument is linear or the noise
+  Gaussian. `Camera` looks at any sky that is a function of place and wavelength, such as the
+  models of `torchsky.field`, through a blur and a throughput that may learn to change over the
+  detector and with colour, with room for ghosts, airglow and refraction by the air, and through a detector such as
+  `BrighterFatter`. `misfit` gives one number with
+  gradients to all parts. Guide: [Sky, Instrument and
+  Noise](../models/sky-instrument-noise.md), which also compares all approaches so far.
 - `torchsky.experimental.defects` (experimental): `find_defects` finds cosmic rays, trails
   of satellites and aircraft, bad columns, dead pixels and amplifiers, and full wells on a
   single exposure, on any device. It never changes the image. It gives quality bits, the
@@ -51,7 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Stars, From Space](../models/measure-psf.md#few-stars-from-space).
 - `StarField(wavelength=)` takes the mean wavelength of the light of each star, and
   `MeasuredPSF.response_of(wavelength)` gives the blur for a source of another colour, such
-  as a galaxy whose shape is measured. Guide: [Measure a PSF](../models/measure-psf.md).
+  as a galaxy whose shape is measured. Without `Optics` the change with colour starts from a
+  blur whose width goes with a power of the wavelength that the stars give, so a few dozen
+  stars are enough. Guide: [Measure a PSF](../models/measure-psf.md).
 - `torchsky.experimental.crowded` (experimental): `measure_crowded` measures the blur where
   stars overlap. It finds the faint stars that a list lacks, fits all of them together, and
   measures the blur again without their light. Guide: [Crowded

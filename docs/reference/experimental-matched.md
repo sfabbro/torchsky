@@ -7,7 +7,7 @@
     objects may change between minor releases; pin a version if you depend
     on them in production.
 
-The flux of a point source at any place of a detector, and its error, from sums over the native pixels with masks and a blur that varies over the detector. Other exposures are read at the same places of the sky, without resampling.
+The flux of a point or trailed source at any place of a detector, its error, shape diagnostics, and multi-exposure flux trends, from sums over the native pixels with masks and a blur that varies over the detector. Other exposures are read at the same places of the sky, without resampling.
 
 **Guides:** [records](../models/records.md)
 

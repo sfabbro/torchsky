@@ -47,10 +47,8 @@ comparison with other finders of cosmic rays and trails is in ``torchsky-harness
 from ._background import (
     Amplifiers,
     Background,
-    parse_amplifier_spans,
-    parse_datasec_mask,
-    parse_fits_section,
-    source_free_variance,
+    background_variance,
+    illuminated_mask,
 )
 from ._crosstalk import (
     Crosstalk,
@@ -81,15 +79,13 @@ __all__ = [
     "Line",
     "LineKind",
     "Path",
+    "background_variance",
     "calibration_files",
     "crosstalk_light",
     "find_defects",
     "find_defects_many",
+    "illuminated_mask",
     "link_trails",
     "measure_crosstalk",
-    "parse_amplifier_spans",
-    "parse_datasec_mask",
-    "parse_fits_section",
-    "source_free_variance",
     "trail_light",
 ]

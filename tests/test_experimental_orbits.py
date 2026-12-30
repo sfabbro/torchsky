@@ -8,16 +8,18 @@ import pytest
 import torch
 
 from torchsky.experimental.orbits import (
+    AU_M,
     C_AU_DAY,
     GM_BARY,
     GM_SUN,
     OBSERVATORIES,
+    ObserverState,
     bk_to_cartesian,
     cartesian_to_bk,
-    observer_pv_icrs,
+    observer_state,
     predict_astrometric,
     predict_kinematic,
-    predict_sky,
+    predict_orbit,
     propagate_two_body,
 )
 
@@ -136,14 +138,17 @@ def test_two_body_gradcheck_all_energies():
     )
 
 
-def test_observer_pv_matches_astropy_cfht():
-    """Compare observer_pv_icrs against astropy Earth barycentric + topocentric at CFHT."""
+def test_observer_state_matches_astropy_cfht():
+    """Compare observer_state against astropy Earth barycentric + topocentric at CFHT."""
     from astropy.coordinates import EarthLocation, get_body_barycentric
     from astropy.time import Time
     import astropy.units as u
 
     mjds = torch.tensor([59852.35, 60080.42, 60500.15, 60850.25], dtype=torch.float64)
-    pos_ts, vel_ts, tt_ts = observer_pv_icrs(mjds, site="cfht")
+    obs = observer_state(mjds, "cfht")
+    assert isinstance(obs, ObserverState)
+    assert obs.center == "barycenter"
+    pos_ts, vel_ts = obs.pos_au, obs.vel_au_per_day
 
     site = OBSERVATORIES["cfht"]
     loc = EarthLocation.from_geodetic(
@@ -161,16 +166,18 @@ def test_observer_pv_matches_astropy_cfht():
     assert float(diff_km.max().item()) < 50.0
     # Finite-difference check on observer velocity (short h so Earth rotation curvature is < 1e-9)
     h = 1e-4
-    p_plus, _, _ = observer_pv_icrs(mjds + h, site="cfht")
-    p_minus, _, _ = observer_pv_icrs(mjds - h, site="cfht")
-    vel_fd = (p_plus - p_minus) / (2.0 * h)
+    obs_plus = observer_state(mjds + h, "cfht")
+    obs_minus = observer_state(mjds - h, "cfht")
+    vel_fd = (obs_plus.pos_au - obs_minus.pos_au) / (2.0 * h)
     assert torch.allclose(vel_ts, vel_fd, atol=1e-8, rtol=1e-6)
 
 
-def test_predict_sky_light_time_and_bk_roundtrip():
+def test_predict_orbit_light_time_and_bk_roundtrip():
     """Verify light-travel-time retardation, sky rates, space-observer parallax, and BK roundtrip."""
     mjds = torch.tensor([60200.2, 60200.3, 60215.2, 60245.2], dtype=torch.float64)
-    obs_p, obs_v, tt = observer_pv_icrs(mjds, site="rubin")
+    obs = observer_state(mjds, "rubin")
+    assert obs.mjd_tt is not None
+    obs_p, tt = obs.pos_au, obs.mjd_tt
 
     # Construct a 42 au KBO via Bernstein-Khushalani coordinates and verify exact roundtrip
     ra0, dec0 = 15.0, -5.0
@@ -187,18 +194,20 @@ def test_predict_sky_light_time_and_bk_roundtrip():
     for a, b in zip(bk, bk_rt):
         assert torch.allclose(a, b, atol=1e-14, rtol=1e-13)
 
-    pred = predict_sky(r0, v0, tt[0], tt, obs_p, obs_v)
+    # Passing ObserverState directly supplies pos, vel, and center
+    pred = predict_orbit(r0, v0, tt[0], tt, obs)
     assert pred.ra_deg.shape == (4,)
+    assert pred.center == "barycenter"
     assert pred.rate_east_arcsec_hr is not None
     # Light time for 42 au ~ 42 / 173.14 = 0.2426 days (~5.8 hr)
     assert abs(float(pred.light_time_days[0]) - 42.0 / C_AU_DAY) < 0.01
 
     # Check apparent sky rate against finite difference in RA/Dec over dt = 1e-4 day
     eps_d = 1e-4
-    obs_pm, _, _ = observer_pv_icrs(mjds[:1] - eps_d, site="rubin")
-    obs_pp, _, _ = observer_pv_icrs(mjds[:1] + eps_d, site="rubin")
-    pm = predict_sky(r0, v0, tt[0], tt[:1] - eps_d, obs_pm)
-    pp = predict_sky(r0, v0, tt[0], tt[:1] + eps_d, obs_pp)
+    obs_pm = observer_state(mjds[:1] - eps_d, "rubin")
+    obs_pp = observer_state(mjds[:1] + eps_d, "rubin")
+    pm = predict_orbit(r0, v0, tt[0], tt[:1] - eps_d, obs_pm)
+    pp = predict_orbit(r0, v0, tt[0], tt[:1] + eps_d, obs_pp)
     dra_fd = (
         ((pp.ra_deg - pm.ra_deg + 180.0) % 360.0 - 180.0)
         * math.cos(math.radians(float(pred.dec_deg[0])))
@@ -213,8 +222,8 @@ def test_predict_sky_light_time_and_bk_roundtrip():
 
     # Space-observer parallax check (Euclid ~0.01 au offset from Earth gives ~50" parallax at 42 au!)
     obs_euclid = obs_p[:1] + torch.tensor([[0.0, 0.01, 0.0]], dtype=torch.float64)
-    p_ground = predict_sky(r0, v0, tt[0], tt[:1], obs_p[:1])
-    p_euclid = predict_sky(r0, v0, tt[0], tt[:1], obs_euclid)
+    p_ground = predict_orbit(r0, v0, tt[0], tt[:1], obs_p[:1])
+    p_euclid = predict_orbit(r0, v0, tt[0], tt[:1], obs_euclid)
     sep_arcsec = math.hypot(
         float(
             (p_euclid.ra_deg[0] - p_ground.ra_deg[0])
@@ -225,26 +234,34 @@ def test_predict_sky_light_time_and_bk_roundtrip():
     )
     assert 30.0 < sep_arcsec < 60.0
 
+    # Center mismatch between ObserverState and predict_orbit(center=...) must raise
+    with pytest.raises(ValueError, match="center"):
+        predict_orbit(r0, v0, tt[0], tt, obs, center="heliocenter")
+
 
 def test_observer_heliocentric_velocity_and_unknown_site():
     """Verify center='heliocenter' velocity matches d(helio_pos)/dt and unknown site raises ValueError."""
     mjds = torch.tensor([60100.25, 60320.75], dtype=torch.float64)
-    p_h, v_h, _ = observer_pv_icrs(mjds, site="cfht", center="heliocenter")
-    p_b, v_b, _ = observer_pv_icrs(mjds, site="cfht", center="barycenter")
+    obs_h = observer_state(mjds, "cfht", center="heliocenter")
+    obs_b = observer_state(mjds, "cfht", center="barycenter")
+    assert obs_h.center == "heliocenter" and obs_b.center == "barycenter"
     # Heliocentric and barycentric Earth velocities differ by Sun's reflex velocity (~7e-6 au/day)
-    assert float((v_h - v_b).norm(dim=-1).min().item()) > 1e-6
+    assert (
+        float((obs_h.vel_au_per_day - obs_b.vel_au_per_day).norm(dim=-1).min().item())
+        > 1e-6
+    )
 
     h = 1e-4
-    p_plus, _, _ = observer_pv_icrs(mjds + h, site="cfht", center="heliocenter")
-    p_minus, _, _ = observer_pv_icrs(mjds - h, site="cfht", center="heliocenter")
-    v_fd = (p_plus - p_minus) / (2.0 * h)
-    assert torch.allclose(v_h, v_fd, atol=1e-9, rtol=1e-7)
+    obs_plus = observer_state(mjds + h, "cfht", center="heliocenter")
+    obs_minus = observer_state(mjds - h, "cfht", center="heliocenter")
+    v_fd = (obs_plus.pos_au - obs_minus.pos_au) / (2.0 * h)
+    assert torch.allclose(obs_h.vel_au_per_day, v_fd, atol=1e-9, rtol=1e-7)
 
     with pytest.raises(ValueError, match="Unknown observatory"):
-        observer_pv_icrs(60100.0, site="unknown_telescope")
+        observer_state(60100.0, "unknown_telescope")
 
 
-def test_predict_sky_relativistic_light_time_rate_and_edge_cases():
+def test_predict_orbit_relativistic_light_time_rate_and_edge_cases():
     """Verify light-time rate factor on fast hyperbolic ISO, batched mu, and incoming hyperbolic guess."""
     # High-speed hyperbolic ISO (~120 km/s = 0.069 au/day, strong radial + transverse motion)
     r0 = torch.tensor([2.5, 1.2, -0.4], dtype=torch.float64)
@@ -254,11 +271,11 @@ def test_predict_sky_relativistic_light_time_rate_and_edge_cases():
     obs_v = torch.tensor([0.012, 0.012, 0.0], dtype=torch.float64)
 
     for lt_iters in (0, 2):
-        pred = predict_sky(
+        pred = predict_orbit(
             r0, v0, t0, t0, obs_p, obs_v, mu=GM_SUN, light_time_iters=lt_iters
         )
         eps = 1e-4
-        pm = predict_sky(
+        pm = predict_orbit(
             r0,
             v0,
             t0,
@@ -267,7 +284,7 @@ def test_predict_sky_relativistic_light_time_rate_and_edge_cases():
             mu=GM_SUN,
             light_time_iters=lt_iters,
         )
-        pp = predict_sky(
+        pp = predict_orbit(
             r0,
             v0,
             t0,
@@ -306,12 +323,19 @@ def test_predict_astrometric_matches_annual_parallax_fd_and_gradcheck():
     from torchsky.wcs import apply_annual_parallax
 
     mjds = torch.tensor([60000.0, 60091.3, 60182.6, 60365.25], dtype=torch.float64)
-    obs_p, obs_v, tt = observer_pv_icrs(mjds, site=None, center="barycenter")
+    obs = observer_state(mjds, None, center="barycenter")
+    assert obs.mjd_tt is not None
+    obs_p, obs_v, tt = obs.pos_au, obs.vel_au_per_day, obs.mjd_tt
 
     # High-proper-motion nearby brown dwarf: mu = (-1.8, 2.4)"/yr, parallax = 0.35" (d ~ 2.86 pc)
     ra0, dec0 = 215.4, -22.7
     pm_ra, pm_dec, plx = -1.8, 2.4, 0.35
-    tr = predict_astrometric(ra0, dec0, pm_ra, pm_dec, plx, tt[0], tt, obs_p, obs_v)
+    tr = predict_astrometric(ra0, dec0, pm_ra, pm_dec, plx, tt[0], tt, obs)
+
+    # Heliocentric ObserverState must be refused by barycentric predict_astrometric
+    obs_helio = observer_state(mjds, None, center="heliocenter")
+    with pytest.raises(ValueError, match="barycentric"):
+        predict_astrometric(ra0, dec0, pm_ra, pm_dec, plx, tt[0], tt, obs_helio)
 
     # 1. At t == t0, must match torchsky.wcs.apply_annual_parallax identically!
     epoch_jy = 2000.0 + (float(tt[0]) - 51544.5) / 365.25
@@ -323,10 +347,15 @@ def test_predict_astrometric_matches_annual_parallax_fd_and_gradcheck():
 
     # 2. Instantaneous sky rates (proper motion + parallax reflex) match FD to < 1e-6"/hr
     eps = 1e-4
-    obs_pm, _, tt_m = observer_pv_icrs(mjds[1:2] - eps, site=None, center="barycenter")
-    obs_pp, _, tt_p = observer_pv_icrs(mjds[1:2] + eps, site=None, center="barycenter")
-    tm = predict_astrometric(ra0, dec0, pm_ra, pm_dec, plx, tt[0], tt_m, obs_pm)
-    tp = predict_astrometric(ra0, dec0, pm_ra, pm_dec, plx, tt[0], tt_p, obs_pp)
+    obs_pm = observer_state(mjds[1:2] - eps, None, center="barycenter")
+    obs_pp = observer_state(mjds[1:2] + eps, None, center="barycenter")
+    assert obs_pm.mjd_tt is not None and obs_pp.mjd_tt is not None
+    tm = predict_astrometric(
+        ra0, dec0, pm_ra, pm_dec, plx, tt[0], obs_pm.mjd_tt, obs_pm
+    )
+    tp = predict_astrometric(
+        ra0, dec0, pm_ra, pm_dec, plx, tt[0], obs_pp.mjd_tt, obs_pp
+    )
     dra_fd = (
         ((tp.ra_deg - tm.ra_deg + 180.0) % 360.0 - 180.0)
         * math.cos(math.radians(float(tr.dec_deg[1])))
@@ -453,38 +482,41 @@ def test_predict_kinematic_spherical_exp_map_and_gradcheck():
     assert torch.autograd.gradcheck(kin_fn, (params,), eps=1e-5, atol=1e-4, rtol=1e-4)
 
 
-def test_observers_pv_icrs_mixed_ground_and_spacecraft():
-    """Verify heterogeneous per-exposure CFHT + Rubin + L2 Euclid spacecraft states."""
-    from torchsky.experimental.orbits import (
-        AU_M,
-        ObserverState,
-        observers_pv_icrs,
-        spacecraft_pv_icrs,
-    )
-
+def test_observer_state_mixed_ground_and_spacecraft():
+    """Verify heterogeneous per-exposure CFHT + Rubin + L2 Euclid spacecraft states and center guard."""
     mjds = torch.tensor([60200.25, 60200.25, 60200.26, 60200.26], dtype=torch.float64)
     # L2 spacecraft ~1.5e9 m (~0.01 au) anti-sunward offset from Earth geocentre
     l2_offset_m = torch.tensor([1.5e9, 0.0, 0.0], dtype=torch.float64)
     l2_vel_ms = torch.tensor([0.0, 300.0, 0.0], dtype=torch.float64)
-    euclid = spacecraft_pv_icrs(mjds[2], l2_offset_m, l2_vel_ms)
-    assert isinstance(euclid, ObserverState)
+    euclid = ObserverState.from_geocentric(mjds[2], l2_offset_m, l2_vel_ms)
+    assert isinstance(euclid, ObserverState) and euclid.center == "barycenter"
 
-    pos, vel, tt = observers_pv_icrs(
+    obs = observer_state(
         mjds,
         ["cfht", "rubin", euclid, (euclid.pos_au, euclid.vel_au_per_day)],
     )
+    assert isinstance(obs, ObserverState) and obs.center == "barycenter"
+    assert obs.mjd_tt is not None
+    pos, vel, tt = obs.pos_au, obs.vel_au_per_day, obs.mjd_tt
     assert pos.shape == (4, 3) and vel.shape == (4, 3) and tt.shape == (4,)
 
-    p_cfht, v_cfht, _ = observer_pv_icrs(mjds[0], site="cfht")
-    p_rubin, v_rubin, _ = observer_pv_icrs(mjds[1], site="rubin")
-    p_geo, v_geo, _ = observer_pv_icrs(mjds[2], site=None)
+    o_cfht = observer_state(mjds[0], "cfht")
+    o_rubin = observer_state(mjds[1], "rubin")
+    o_geo = observer_state(mjds[2], None)
 
-    assert torch.allclose(pos[0], p_cfht, atol=1e-14)
-    assert torch.allclose(vel[0], v_cfht, atol=1e-14)
-    assert torch.allclose(pos[1], p_rubin, atol=1e-14)
-    assert torch.allclose(pos[2], p_geo + l2_offset_m / AU_M, atol=1e-14)
+    assert torch.allclose(pos[0], o_cfht.pos_au, atol=1e-14)
+    assert torch.allclose(vel[0], o_cfht.vel_au_per_day, atol=1e-14)
+    assert torch.allclose(pos[1], o_rubin.pos_au, atol=1e-14)
+    assert torch.allclose(pos[2], o_geo.pos_au + l2_offset_m / AU_M, atol=1e-14)
     assert torch.allclose(pos[3], pos[2], atol=1e-14)
     assert torch.allclose(vel[3], vel[2], atol=1e-14)
 
     # Joint simultaneous CFHT + L2 Euclid baseline produces ~50" instantaneous parallax at 40 au!
     assert abs(float((pos[2] - pos[0]).norm()) - 1.5e9 / AU_M) < 1e-4
+
+    # Mixing a heliocentric spacecraft state into a barycentric batch must raise ValueError!
+    euclid_helio = ObserverState.from_geocentric(
+        mjds[2], l2_offset_m, l2_vel_ms, center="heliocenter"
+    )
+    with pytest.raises(ValueError, match="center"):
+        observer_state(mjds[:2], ["cfht", euclid_helio], center="barycenter")

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Generator, Iterable, Iterator, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from itertools import compress
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -18,6 +19,7 @@ from ._axes import find_column_trails, find_cut_trails, find_row_trails
 from ._background import (
     Amplifiers,
     Background,
+    _amplifiers_from_header,
     check_image,
     usable_pixels,
 )
@@ -117,6 +119,79 @@ class Detector:
                 f"but the image has {columns}"
             )
         return self.amplifiers
+
+    @classmethod
+    def from_header(
+        cls,
+        header: Mapping[str, Any],
+        shape: tuple[int, int],
+        *,
+        gain: float | None = None,
+        saturation: float | None = None,
+        min_width: int = _NARROWEST,
+    ) -> Detector:
+        """Construct a :class:`Detector` from FITS header cards and image ``shape``.
+
+        Infers amplifier column spans from ``DSEC*``/``TSEC*``/``AMPSEC*`` or ``NAMPS``
+        cards, and reads ``gain`` (and optional ``saturation``) from the header when not
+        supplied explicitly.
+
+        Args:
+            header: FITS header mapping.
+            shape: ``(H, W)`` detector shape in pixels.
+            gain: electrons per unit of the data. If omitted, read from ``GAIN``,
+                ``EGAIN``, ``GAIN1``, or the mean of positive ``GAIN*`` cards; raises
+                :class:`ValueError` if neither caller nor header provides one.
+            saturation: optional full-well value; if omitted, read from ``SATURATE``,
+                ``MAXLIN``, or ``FULLWELL``, defaulting to ``math.inf``.
+            min_width: minimum column width for an inferred amplifier span.
+
+        Raises:
+            ValueError: if ``shape`` is invalid, or neither caller nor ``header`` gives a
+                finite positive ``gain``.
+        """
+        upper = {str(k).strip().upper(): v for k, v in header.items()}
+
+        def _pos_float(val: Any) -> float | None:
+            try:
+                f = float(val)
+            except (TypeError, ValueError):
+                return None
+            return f if (math.isfinite(f) and f > 0.0) else None
+
+        eff_gain = float(gain) if gain is not None else None
+        if eff_gain is None:
+            for key in ("GAIN", "EGAIN", "GAIN1"):
+                if key in upper:
+                    g = _pos_float(upper[key])
+                    if g is not None:
+                        eff_gain = g
+                        break
+        if eff_gain is None:
+            amp_gains = [
+                g
+                for k, v in sorted(upper.items())
+                if k.startswith("GAIN") and (g := _pos_float(v)) is not None
+            ]
+            if amp_gains:
+                eff_gain = sum(amp_gains) / len(amp_gains)
+        if eff_gain is None:
+            raise ValueError("gain must be given or present in header")
+
+        eff_sat = float(saturation) if saturation is not None else None
+        if eff_sat is None:
+            for key in ("SATURATE", "MAXLIN", "FULLWELL"):
+                if key in upper:
+                    s = _pos_float(upper[key])
+                    if s is not None:
+                        eff_sat = s
+                        break
+        if eff_sat is None:
+            eff_sat = math.inf
+
+        spans = _amplifiers_from_header(shape, header, min_width=min_width)
+        amps = spans if len(spans) >= 2 else None
+        return cls(gain=eff_gain, saturation=eff_sat, amplifiers=amps)
 
 
 @dataclass(frozen=True, eq=False)

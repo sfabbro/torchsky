@@ -55,6 +55,7 @@ flowchart LR
 
 | Task | Page | Entry point |
 |---|---|---|
+| See the goal, all models of sky, instrument and noise so far, and the interfaces they share; learn an instrument that need not be linear | [Sky, Instrument and Noise](sky-instrument-noise.md) | [`misfit`](../reference/experimental-forward.md#torchsky.experimental.forward.misfit), [`Camera`](../reference/experimental-forward.md#torchsky.experimental.forward.Camera) |
 | Describe observations and a target; apply operators with exact adjoints; solve normal equations | [Scenes](scenes.md) | [`scene.render`](../reference/scene.md#torchsky.scene.render), [`scene.operator_adapter_for_observation`](../reference/scene.md#torchsky.scene.operator_adapter_for_observation) |
 | Keep everything that many exposures say about the sky in a few maps, then fit, coadd, detect and measure without opening them again | [Records](records.md) | [`gather`](../reference/experimental-record.md#torchsky.experimental.record.gather), [`Record`](../reference/experimental-record.md#torchsky.experimental.record.Record) |
 | Turn exposures of any telescopes into one sky with the least error, in all filters at once, or predict a filter that nobody has observed | [The Learned Prior](learned-prior.md) | [`Learned`](../reference/experimental-learned.md#torchsky.experimental.learned.Learned) |

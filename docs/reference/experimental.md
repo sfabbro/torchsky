@@ -22,6 +22,7 @@ namespace `torchsky.experimental` unless the group text says otherwise.
 | Module | Stability | Reference |
 |---|---|---|
 | `torchsky.experimental.defects` | experimental | [reference](experimental-defects.md) |
+| `torchsky.experimental.forward` | experimental | [reference](experimental-forward.md) |
 | `torchsky.experimental.learned` | experimental | [reference](experimental-learned.md) |
 | `torchsky.experimental.matched` | experimental | [reference](experimental-matched.md) |
 | `torchsky.experimental.orbits` | experimental | [reference](experimental-orbits.md) |

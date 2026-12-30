@@ -11,15 +11,11 @@ from torch import Tensor
 from torchsky.experimental.matched import MatchedExposure
 from torchsky.experimental.record import Response
 from torchsky.experimental.render import PSFModes, Renderer
-from torchsky.experimental.trailed import (
-    TrailedRenderer,
-    gauss_legendre_segment,
-    trailed_matched_values,
-)
+from torchsky.experimental.trailed import TrailedRenderer, _gauss_legendre_segment
 
 
 def test_gauss_legendre_integrates_polynomials_exact() -> None:
-    u, w = gauss_legendre_segment(n_segments=3, order=4, dtype=torch.float64)
+    u, w = _gauss_legendre_segment(n_segments=3, order=4, dtype=torch.float64)
     assert abs(float(w.sum()) - 1.0) < 1e-14
     # Exact for polynomials up to degree 2*4 - 1 = 7 on [-0.5, 0.5]
     for p in range(8):
@@ -137,9 +133,7 @@ def test_trailed_matched_values_parity_flux_recovery_and_noise() -> None:
     # 1. Noiseless flux recovery (including across a masked bad column!)
     clean_img = tr.render(centers, disp, fluxes)
     me = MatchedExposure(clean_img, var, psf, mask=mask)
-    mv = trailed_matched_values(
-        me, centers[:, 0], centers[:, 1], disp[:, 0], disp[:, 1]
-    )
+    mv = me.at(centers[:, 0], centers[:, 1], dx=disp[:, 0], dy=disp[:, 1])
     assert bool(mv.valid.all())
     assert torch.allclose(mv.flux, fluxes, rtol=2e-4, atol=1e-2)
 
@@ -149,8 +143,8 @@ def test_trailed_matched_values_parity_flux_recovery_and_noise() -> None:
     assert abs(float(mv.phi[0] - mv_pt.phi[0])) < 1e-10
 
     # 3. Trailing loss sanity: longer trail has strictly smaller phi than stationary point
-    mv_zero = trailed_matched_values(
-        me, centers[2:3, 0], centers[2:3, 1], torch.zeros(1), torch.zeros(1)
+    mv_zero = me.at(
+        centers[2:3, 0], centers[2:3, 1], dx=torch.zeros(1), dy=torch.zeros(1)
     )
     assert float(mv.phi[2]) < 0.5 * float(mv_zero.phi[0])
 
@@ -161,9 +155,7 @@ def test_trailed_matched_values_parity_flux_recovery_and_noise() -> None:
         g = torch.Generator().manual_seed(1000 + s)
         noise = torch.randn(shape, generator=g, dtype=torch.float64) * torch.sqrt(var)
         me_n = MatchedExposure(noise, var, psf, mask=mask)
-        mv_n = trailed_matched_values(
-            me_n, centers[:, 0], centers[:, 1], disp[:, 0], disp[:, 1]
-        )
+        mv_n = me_n.at(centers[:, 0], centers[:, 1], dx=disp[:, 0], dy=disp[:, 1])
         z_list.append(mv_n.snr)
     zs = torch.stack(z_list)
     assert abs(float(zs.mean())) < 0.25
@@ -189,17 +181,17 @@ def test_trailed_matched_values_gradcheck_and_spatially_varying_psf() -> None:
     var = torch.full(shape, 2.5, dtype=torch.float64)
     me = MatchedExposure(img, var, resp)
 
-    mv = trailed_matched_values(me, c[:, 0], c[:, 1], d[:, 0], d[:, 1])
+    mv = me.at(c[:, 0], c[:, 1], dx=d[:, 0], dy=d[:, 1])
     assert abs(float(mv.flux[0]) - 180.0) / 180.0 < 5e-4
 
-    # Gradcheck through trailed_matched_values w.r.t. (x, y, dx, dy)
+    # Gradcheck through MatchedExposure.at(..., dx=, dy=) w.r.t. (x, y, dx, dy)
     x_g = torch.tensor([23.42], dtype=torch.float64, requires_grad=True)
     y_g = torch.tensor([25.31], dtype=torch.float64, requires_grad=True)
     dx_g = torch.tensor([6.15], dtype=torch.float64, requires_grad=True)
     dy_g = torch.tensor([-3.38], dtype=torch.float64, requires_grad=True)
 
     def score(xi: Tensor, yi: Tensor, dxi: Tensor, dyi: Tensor) -> Tensor:
-        res = trailed_matched_values(me, xi, yi, dxi, dyi)
+        res = me.at(xi, yi, dx=dxi, dy=dyi)
         return (res.psi + 0.5 * res.phi).sum()
 
     assert torch.autograd.gradcheck(
@@ -248,7 +240,7 @@ def test_trailed_edge_cases_nan_oob_empty_and_float32() -> None:
             torch.ones((1,), dtype=torch.float32),
         )
 
-    # Float32 trailed_matched_values with mixed valid + NaN + huge OOB trails
+    # Float32 trailed MatchedExposure.at with mixed valid + NaN + huge OOB trails
     c = torch.tensor([[24.2, 22.8]], dtype=torch.float32)
     d = torch.tensor([[5.4, -3.1]], dtype=torch.float32)
     flux = torch.tensor([120.0], dtype=torch.float32)
@@ -262,7 +254,7 @@ def test_trailed_edge_cases_nan_oob_empty_and_float32() -> None:
     ys = torch.tensor([22.8, 10.0, 1e7, 10.0], dtype=torch.float32, requires_grad=True)
     dxs = torch.tensor([5.4, float("inf"), 1e6, 0.0], dtype=torch.float32)
     dys = torch.tensor([-3.1, 0.0, 1e6, 0.0], dtype=torch.float32)
-    mv = trailed_matched_values(me, xs, ys, dxs, dys)
+    mv = me.at(xs, ys, dx=dxs, dy=dys)
     assert mv.psi.dtype == torch.float32
     assert mv.inside.tolist() == [True, False, False, False]
     assert abs(float(mv.flux[0].detach()) - 120.0) / 120.0 < 1e-3
@@ -273,16 +265,19 @@ def test_trailed_edge_cases_nan_oob_empty_and_float32() -> None:
     assert xs.grad is not None and bool(torch.isfinite(xs.grad).all())
     assert float(xs.grad[1:].abs().max()) == 0.0
 
+    # mode="map" is refused cleanly for trailed queries
+    with pytest.raises(ValueError, match="map"):
+        me.at(xs[:1].detach(), ys[:1].detach(), dx=dxs[:1], dy=dys[:1], mode="map")
+
     # All-invalid batch and empty batch
-    mv_none = trailed_matched_values(
-        me,
+    mv_none = me.at(
         torch.tensor([-10.0, float("nan")]),
         torch.tensor([5.0, 5.0]),
-        torch.zeros(2),
-        torch.zeros(2),
+        dx=torch.zeros(2),
+        dy=torch.zeros(2),
     )
     assert not bool(mv_none.inside.any())
-    mv_empty = trailed_matched_values(
-        me, torch.empty(0), torch.empty(0), torch.empty(0), torch.empty(0)
+    mv_empty = me.at(
+        torch.empty(0), torch.empty(0), dx=torch.empty(0), dy=torch.empty(0)
     )
     assert mv_empty.psi.shape == (0,)

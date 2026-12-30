@@ -7,6 +7,9 @@ test suite. Names and results may change without notice.
 Work that proves itself is rebuilt as a module of `torchsky.experimental`, and
 promoted from there (see `src/torchsky/experimental/__init__.py`).
 
+How these approaches relate to those in torchsky, and to the goal of a learned, possibly
+non-linear instrument, is in `docs/models/sky-instrument-noise.md`.
+
 ## `onesky_v7`
 
 One sky fitted to many exposures and instruments, with learned rest-frame
@@ -16,7 +19,7 @@ spectra, and a self-supervised track beside it.
 |---|---|---|
 | `protocol_v2` | Header audit, train/tune/untouched splits, scorer | |
 | `test1_f6` | Free-form PSF renderer | `torchsky.experimental.render` |
-| `test2_solver` | Stage One solver, torchsky bridge, geometry and response fits, identifiability | `torchsky.experimental.scene_fit` (solver only) |
+| `test2_solver` | Stage One solver, torchsky bridge, geometry and response fits, identifiability | `torchsky.experimental.scene_fit` (solver only, last in tag `v0.7.0`) |
 | `test3_spectra` | Rest-frame spectra: frozen templates and learned, with spec-z anchors | |
 | `test4_predictor`, `test5_depth_resolution`, `test6_measurement`, `test7_multi_instrument` | Cross-scale predictor, depth and resolution, measurement of record, interferometer / X-ray / polarization operators | |
 | `stage_s1_bridge` | Scoring v3 and v7 fits on the same pixels | |

@@ -73,8 +73,8 @@ _SMOOTH = 0.25
 # Standard deviations of the tables, in units of the start, that are tried.
 _MEAN_SCALES = (0.1, 0.3, 1.0, 3.0)
 _CHANGE_SCALES = (0.03, 0.1, 0.3)
-# That of the table of colour. Diffraction changes the blur by about its own size when the
-# wavelength doubles, which is in the start of `Optics`, and air by a fifth of that.
+# That of the table of colour, about a start that already gets wider or narrower with the
+# wavelength as the stars do.
 _COLOUR_SCALE = 0.3
 # A pixel farther than this from the model, in standard deviations, is not used. The model
 # may at that point have this scatter, or a blur that is too wide would
@@ -722,6 +722,13 @@ def _misfits(s: _Stamps, light: Tensor, use: Tensor, scatter: float) -> Tensor:
     return (share * left).sum((1, 2)) / share.sum((1, 2)).clamp(min=1e-30)
 
 
+def _alike(miss: Tensor) -> Tensor:
+    """The stars whose misfit is no larger than that of the others."""
+    middle = miss.median()
+    spread = 1.4826 * (miss - middle).abs().median()
+    return miss <= middle + 5 * torch.maximum(spread, 0.05 * middle)
+
+
 def _surprise(s: _Stamps, light: Tensor) -> Tensor:
     """How badly every stamp is predicted, ``(N,)``, with no pixel left out.
 
@@ -920,6 +927,71 @@ def _start(
     return grid.knots(_moffat(grid, fwhm, beta))[None], fwhm, grid
 
 
+def _one_table(
+    s: _Stamps,
+    knots: Tensor,
+    grid: _Grid,
+    fwhm: float,
+    shape: tuple[int, int],
+    position_error: float,
+) -> tuple[_Stamps, Tensor, Tensor, Tensor]:
+    """The stars in turn with one free table for all of them, whatever their colour.
+
+    Returns new stamps, the table, the light and the pixels in use."""
+    s = replace(s.take(s.level == s.level), tint=None)
+    flat, prior = _Legendre(0, shape), _Prior(knots, grid, fwhm)
+    one, white = torch.ones(1).to(prior.start), torch.zeros_like(knots)
+    light, use = _fit_stars(s, knots, grid, flat, _TRUST, position_error)
+    knots, _ = _solve_tables(
+        s, light, use, prior, one, grid, flat, _TRUST, knots, white, *_CHOOSING[1:]
+    )
+    knots = _settle(knots, grid, fwhm)
+    light, use = _fit_stars(s, knots, grid, flat, _TRUST, position_error)
+    return s, knots, light, use
+
+
+def _widening(
+    s: _Stamps,
+    knots: Tensor,
+    grid: _Grid,
+    fwhm: float,
+    shape: tuple[int, int],
+    position_error: float,
+) -> Tensor:
+    r"""The table of colour of a blur whose width goes with a power of the wavelength.
+
+    Such a blur :math:`\lambda^{-2p} \psi(r \lambda^{-p})` changes by :math:`-p (2 \psi +
+    r \cdot \nabla \psi)` per share of wavelength. The power is about 1 for diffraction and
+    -0.2 for air. Every star gives it, and the result is the middle of the stars, each
+    counted by what it can tell, so that a few odd ones do no harm."""
+    tint, flat = s.tint, _Legendre(0, shape)
+    s, knots, light, use = _one_table(s, knots, grid, fwhm, shape, position_error)
+    axis, table = grid.axis(), grid.values(knots)[0]
+    f = torch.fft.fftfreq(grid.size, dtype=torch.float64, device=grid.device)
+    # the divergence of the table times the place, which keeps the light
+    wave, spectrum = 2j * math.pi * f * grid.fine, torch.fft.fft2(table * axis)
+    along = torch.fft.fft2(table * axis[:, None]) * wave[:, None]
+    wider = grid.knots(-torch.fft.ifft2(spectrum * wave + along).real[None])
+    s.tint, noise = tint, _noise(s, light, _TRUST)
+    misses = []
+    for power in (-1.0, 0.0, 1.0):
+        tables, trial = torch.cat([knots, power * wider]), s.take(s.level == s.level)
+        light, _ = _fit_stars(trial, tables, grid, flat, _TRUST, position_error)
+        left = (s.data - trial.level[:, None, None] - light) ** 2 / noise
+        misses.append(torch.where(use, left, 0.0).sum((1, 2)))
+        if power == 0:
+            alike = _alike(_misfits(trial, light, use, _TRUST))
+    # a parabola for every star
+    slope, bend = misses[2] - misses[0], misses[2] + misses[0] - 2 * misses[1]
+    tells = alike & (bend > 1e-9 * misses[1])
+    if not bool(tells.any()):
+        return torch.zeros_like(wider)
+    powers = -slope[tells] / (2 * bend[tells])
+    order = torch.argsort(powers)
+    share = torch.cumsum(bend[tells].sqrt()[order], 0)
+    return wider * powers[order[int(torch.searchsorted(share, share[-1] / 2))]]
+
+
 def _diffracted(
     s: _Stamps,
     optics: Optics,
@@ -935,17 +1007,9 @@ def _diffracted(
 
     With the wavelength ``mean`` of the mean star, the table of colour follows the first.
     The round profile ``knots`` with a free correction takes off the sources beside them."""
-    tint, s = s.tint, replace(s.take(s.level == s.level), tint=None)
-    flat, one = _Legendre(0, shape), torch.ones(1)
-    basis, prior = _Legendre(order, shape), _Prior(knots, grid, fwhm)
-    one = one.to(prior.start)
-    light, use = _fit_stars(s, knots, grid, flat, _TRUST, position_error)
-    white = torch.zeros_like(knots)
-    knots, _ = _solve_tables(
-        s, light, use, prior, one, grid, flat, _TRUST, knots, white, *_CHOOSING[1:]
-    )
-    knots = _settle(knots, grid, fwhm)
-    light, use = _fit_stars(s, knots, grid, flat, _TRUST, position_error)
+    tint, flat = s.tint, _Legendre(0, shape)
+    basis = _Legendre(order, shape)
+    s, knots, light, use = _one_table(s, knots, grid, fwhm, shape, position_error)
     count = len(s.data)
     beside = _Reads(s, grid, flat, slice(count, None)).image(knots, s.flux[count:])
     law, numbers = _fit_optics(
@@ -1099,7 +1163,8 @@ def measure_psf(
     # from here on the stamps know their colour, and the second table is that of colour
     middle = _tint(s, fields)
     if middle is not None and not isinstance(start, Optics):
-        knots = torch.cat([knots[:1], torch.zeros_like(knots[:1]), knots[1:]])
+        colour = _widening(s, knots[:1], grid, fwhm, shape, position_error)
+        knots = torch.cat([knots[:1], colour, knots[1:]])
     if isinstance(start, Optics):
         most = max_order if order is None else order
         table = _diffracted(
@@ -1166,9 +1231,7 @@ def measure_psf(
             )
             state.scatter = _scatter(on.take(used), light[used], use[used])
             miss = _misfits(on, light, use, state.scatter)
-            middle = miss.median()
-            spread = 1.4826 * (miss - middle).abs().median()
-            used = miss <= middle + 5 * torch.maximum(spread, 0.05 * middle)
+            used = _alike(miss)
             if int(used.sum()) < 2:
                 raise ValueError("the stars do not resemble each other")
         state.white, state.scales, state.used = white, width, used

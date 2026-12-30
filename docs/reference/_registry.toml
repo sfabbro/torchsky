@@ -420,6 +420,13 @@ related = ["models/find-defects.md", "models/records.md"]
 intro = "What is wrong with the pixels of a single exposure: cosmic rays, trails of satellites and aircraft, bad columns, dead pixels, full wells and crosstalk, as quality bits, log odds, and the light that trails and crosstalk add with its variance. The image is never changed."
 
 [[module]]
+name = "torchsky.experimental.forward"
+slug = "experimental-forward"
+tier = "experimental"
+related = ["models/sky-instrument-noise.md", "models/fields.md", "models/likelihoods.md"]
+intro = "Sky, instrument and noise as three parts that can each be known or learned: a camera with a blur that changes over place and colour, a detector that need not be linear, a noise whose size is learned, and the misfit that joins them."
+
+[[module]]
 name = "torchsky.experimental.galaxies"
 slug = "experimental-galaxies"
 tier = "experimental"
@@ -438,7 +445,7 @@ name = "torchsky.experimental.matched"
 slug = "experimental-matched"
 tier = "experimental"
 related = ["models/records.md"]
-intro = "The flux of a point source at any place of a detector, and its error, from sums over the native pixels with masks and a blur that varies over the detector. Other exposures are read at the same places of the sky, without resampling."
+intro = "The flux of a point or trailed source at any place of a detector, its error, shape diagnostics, and multi-exposure flux trends, from sums over the native pixels with masks and a blur that varies over the detector. Other exposures are read at the same places of the sky, without resampling."
 
 [[module]]
 name = "torchsky.experimental.optics"
@@ -515,7 +522,7 @@ name = "torchsky.experimental.trailed"
 slug = "experimental-trailed"
 tier = "experimental"
 related = ["models/records.md", "models/psf-conventions.md"]
-intro = "Point sources that move during an exposure: their light drawn along a line through a tabulated PSF that varies over the detector, with exact flux, an exact adjoint and gradients in place, length and direction, and the matched sums that measure them on the native pixels."
+intro = "Point sources that move during an exposure: their light drawn along a line through a tabulated PSF that varies over the detector, with exact flux, an exact adjoint and gradients in place, length and direction."
 
 [[namespace]]
 name = "torchsky.filter_profiles"
