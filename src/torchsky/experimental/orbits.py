@@ -49,13 +49,11 @@ __all__ = [
     "SkyTrack",
     "bk_to_cartesian",
     "cartesian_to_bk",
-    "observer_pv_icrs",
-    "observers_pv_icrs",
+    "observer_state",
     "predict_astrometric",
     "predict_kinematic",
-    "predict_sky",
+    "predict_orbit",
     "propagate_two_body",
-    "spacecraft_pv_icrs",
     "tangent_basis",
 ]
 
@@ -87,19 +85,72 @@ OBSERVATORIES: dict[str, Site] = {
 }
 
 
+_Center = Literal["barycenter", "heliocenter"]
+
+
 @dataclass(frozen=True)
 class ObserverState:
-    """Explicit ICRS observer state vector (ground or spacecraft).
+    """Explicit ICRS observer state vector (ground site, geocentre, spacecraft, or batch).
+
+    Records ``center`` (``"barycenter"`` or ``"heliocenter"``) so barycentric and
+    heliocentric frames cannot be mixed silently across :func:`observer_state`,
+    :func:`predict_orbit`, and :func:`predict_astrometric`.
 
     Args:
-        pos_au: ``(..., 3)`` barycentric (or heliocentric) ICRS position in au.
-        vel_au_per_day: ``(..., 3)`` ICRS velocity in au/day.
+        pos_au: ``(..., 3)`` observer ICRS position relative to ``center`` in au.
+        vel_au_per_day: ``(..., 3)`` observer ICRS velocity relative to ``center`` in au/day.
         mjd_tt: optional ``(...)`` TT MJD epoch(s).
+        center: reference origin, ``"barycenter"`` (default) or ``"heliocenter"``.
     """
 
     pos_au: Tensor
     vel_au_per_day: Tensor
     mjd_tt: Tensor | None = None
+    center: _Center = "barycenter"
+
+    def __post_init__(self) -> None:
+        if self.center not in ("barycenter", "heliocenter"):
+            raise ValueError(
+                f"center must be 'barycenter' or 'heliocenter', got {self.center!r}"
+            )
+
+    @classmethod
+    def from_geocentric(
+        cls,
+        mjd_utc: Tensor | float,
+        offset_m: Tensor | Sequence[float],
+        vel_ms: Tensor | Sequence[float] | None = None,
+        *,
+        eop: EarthOrientation | None = None,
+        center: _Center = "barycenter",
+    ) -> ObserverState:
+        """Convert an Earth-centered spacecraft ICRS offset (e.g. ``OBSGEO``/L2) to :class:`ObserverState`.
+
+        Args:
+            mjd_utc: ``(...)`` UTC MJD epoch(s).
+            offset_m: ``(..., 3)`` spacecraft position relative to Earth geocentre in metres
+                (ICRS axes; e.g. L2 ~1.5e9 m anti-sunward, HST ~6.9e6 m).
+            vel_ms: optional ``(..., 3)`` spacecraft velocity relative to Earth geocentre
+                in m/s (ICRS axes). Defaults to zero offset relative to Earth if omitted.
+            eop: optional :class:`~torchsky.wcs.observed.EarthOrientation`.
+            center: ``"barycenter"`` (default) or ``"heliocenter"``.
+
+        Returns:
+            :class:`ObserverState` in float64 with ``pos_au``, ``vel_au_per_day``,
+            ``mjd_tt``, and ``center``.
+        """
+        earth = observer_state(mjd_utc, observer=None, eop=eop, center=center)
+        dev = earth.pos_au.device
+        dp_au = _as_tensor(offset_m, torch.float64, dev) / AU_M
+        pos = earth.pos_au + dp_au
+        if vel_ms is not None:
+            dv_au_day = _as_tensor(vel_ms, torch.float64, dev) * (
+                SECONDS_PER_DAY / AU_M
+            )
+            vel = earth.vel_au_per_day + dv_au_day
+        else:
+            vel = earth.vel_au_per_day
+        return cls(pos_au=pos, vel_au_per_day=vel, mjd_tt=earth.mjd_tt, center=center)
 
 
 @dataclass(frozen=True)
@@ -133,6 +184,7 @@ class OrbitPrediction:
     light_time_days: Tensor
     rate_east_arcsec_hr: Tensor | None = None
     rate_north_arcsec_hr: Tensor | None = None
+    center: _Center = "barycenter"
 
 
 def _stumpff(z: Tensor) -> tuple[Tensor, Tensor]:
@@ -341,31 +393,15 @@ def _earth_helio_vel_icrs(tt_mjd: Tensor) -> Tensor:
     return torch.cat(chunks).reshape(shape).to(dev)
 
 
-def observer_pv_icrs(
+def _ground_observer_pv(
     mjd_utc: Tensor | float,
     site: Site | str | None = None,
     *,
     eop: EarthOrientation | None = None,
     pn: PNModel | None = None,
-    center: Literal["barycenter", "heliocenter"] = "barycenter",
+    center: _Center = "barycenter",
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Compute ICRS observer position (au), velocity (au/day), and TT MJD for a ground site or geocentre.
-
-    Uses torchsky's ERFA ``epv00`` (``earth_pv_icrs``) and ``pvtob`` (``_observer_pv_gcrs``).
-    For space observers (Euclid, HST, JWST), pass explicit ``obs_pos_au`` and ``obs_vel_au_per_day``
-    tensors directly to :func:`predict_sky`.
-
-    Args:
-        mjd_utc: ``(...)`` UTC MJD epoch(s).
-        site: :class:`~torchsky.wcs.observed.Site`, observatory name in :data:`OBSERVATORIES`
-            (e.g. ``"cfht"``, ``"rubin"``, ``"subaru"``), or ``None`` for Earth geocentre.
-        eop: optional :class:`~torchsky.wcs.observed.EarthOrientation` (defaults to ``dut1_s=0``).
-        pn: precession-nutation model (defaults to ``"iau2006"``).
-        center: ``"barycenter"`` (solar-system barycentre, default) or ``"heliocenter"``.
-
-    Returns:
-        ``(pos_au, vel_au_per_day, mjd_tt)`` in float64 on the input tensor's device.
-    """
+    """Compute ICRS position (au), velocity (au/day), and TT MJD for a ground site or geocentre."""
     t_in = torch.as_tensor(mjd_utc)
     dev = t_in.device
     utc64 = _time64(t_in)
@@ -406,95 +442,64 @@ def observer_pv_icrs(
     return pos.to(dev), vel.to(dev), tt64.to(dev)
 
 
-def spacecraft_pv_icrs(
-    mjd_utc: Tensor | float,
-    geocentric_pos_m: Tensor | Sequence[float],
-    geocentric_vel_ms: Tensor | Sequence[float] | None = None,
-    *,
-    eop: EarthOrientation | None = None,
-    center: Literal["barycenter", "heliocenter"] = "barycenter",
-) -> ObserverState:
-    """Convert Earth-centered spacecraft ICRS offset (e.g. ``OBSGEO``/L2 ephemeris) to ICRS state.
-
-    Args:
-        mjd_utc: ``(...)`` UTC MJD epoch(s).
-        geocentric_pos_m: ``(..., 3)`` spacecraft position relative to Earth geocentre in metres
-            (ICRS axes; e.g. L2 ~1.5e9 m anti-sunward, HST ~6.9e6 m).
-        geocentric_vel_ms: optional ``(..., 3)`` spacecraft velocity relative to Earth geocentre
-            in m/s (ICRS axes). Defaults to zero offset relative to Earth if omitted.
-        eop: optional :class:`~torchsky.wcs.observed.EarthOrientation`.
-        center: ``"barycenter"`` (default) or ``"heliocenter"``.
-
-    Returns:
-        :class:`ObserverState` in float64 with ``pos_au``, ``vel_au_per_day``, and ``mjd_tt``.
-    """
-    earth_p, earth_v, tt64 = observer_pv_icrs(
-        mjd_utc, site=None, eop=eop, center=center
-    )
-    dev = earth_p.device
-    dp_au = _as_tensor(geocentric_pos_m, torch.float64, dev) / AU_M
-    pos = earth_p + dp_au
-    if geocentric_vel_ms is not None:
-        dv_au_day = _as_tensor(geocentric_vel_ms, torch.float64, dev) * (
-            SECONDS_PER_DAY / AU_M
-        )
-        vel = earth_v + dv_au_day
-    else:
-        vel = earth_v
-    return ObserverState(pos_au=pos, vel_au_per_day=vel, mjd_tt=tt64)
-
-
 ObserverSpec = Site | str | None | ObserverState | tuple[Tensor, Tensor]
 
 
-def observers_pv_icrs(
-    mjd_utc: Tensor | Sequence[float],
-    observers: ObserverSpec | Sequence[ObserverSpec],
+def observer_state(
+    mjd_utc: Tensor | float | Sequence[float],
+    observer: ObserverSpec | Sequence[ObserverSpec] = None,
     *,
     eop: EarthOrientation | None = None,
     pn: PNModel | None = None,
-    center: Literal["barycenter", "heliocenter"] = "barycenter",
-) -> tuple[Tensor, Tensor, Tensor]:
-    """Compute per-exposure ICRS observer states for heterogeneous ground + space exposure sets.
+    center: _Center = "barycenter",
+) -> ObserverState:
+    """Compute ICRS :class:`ObserverState` for a ground site, geocentre, spacecraft, or mixed batch.
 
-    Supports mixing arbitrary ground observatories (``Site`` or name in :data:`OBSERVATORIES`),
-    Earth geocentre (``None``), and spacecraft ICRS state vectors (:class:`ObserverState` or
-    ``(pos_au, vel_au_per_day)`` tuples) in a single batched call for joint ground + space
-    parallax searches.
+    Uses torchsky's ERFA ``epv00`` and ``pvtob`` models for ground sites and Earth
+    geocentre, and accepts explicit :class:`ObserverState` objects (for example from
+    :meth:`ObserverState.from_geocentric`) or ``(pos_au, vel_au_per_day)`` tuples for space
+    telescopes. Passing a sequence of length ``E`` in ``observer`` matches a 1D ``(E,)``
+    ``mjd_utc`` tensor so ground and space exposures can be combined in one call.
+
+    Raises :class:`ValueError` if any supplied :class:`ObserverState` has a ``center`` that
+    disagrees with ``center``.
 
     Args:
-        mjd_utc: ``(E,)`` UTC MJD midpoint for each exposure.
-        observers: a single observer specification applied to all exposures, or a sequence of
-            length ``E`` giving each exposure's observer.
-        eop: optional :class:`~torchsky.wcs.observed.EarthOrientation`.
+        mjd_utc: ``(...)`` UTC MJD epoch(s) (must be 1D ``(E,)`` when ``observer`` is a sequence).
+        observer: a single observer specification (``None`` for geocentre, observatory name in
+            :data:`OBSERVATORIES`, :class:`~torchsky.wcs.observed.Site`, :class:`ObserverState`,
+            or ``(pos_au, vel_au_per_day)`` tuple), or a sequence of length ``E`` giving each
+            exposure's observer.
+        eop: optional :class:`~torchsky.wcs.observed.EarthOrientation` (defaults to ``dut1_s=0``).
         pn: precession-nutation model (defaults to ``"iau2006"``).
         center: ``"barycenter"`` (default) or ``"heliocenter"``.
 
     Returns:
-        ``(pos_au, vel_au_per_day, mjd_tt)`` with shapes ``(E, 3)``, ``(E, 3)``, ``(E,)`` in
-        float64 on ``mjd_utc``'s device.
+        :class:`ObserverState` in float64 on ``mjd_utc``'s device with ``center`` recorded.
     """
-    t_in = torch.as_tensor(mjd_utc)
-    if t_in.ndim == 0:
-        t_in = t_in.unsqueeze(0)
-    if t_in.ndim != 1:
-        raise ValueError(f"mjd_utc must be 1D (E,), got shape {tuple(t_in.shape)}")
-    dev = t_in.device
-    n_exp = int(t_in.shape[0])
+    if center not in ("barycenter", "heliocenter"):
+        raise ValueError(
+            f"center must be 'barycenter' or 'heliocenter', got {center!r}"
+        )
 
-    # Single shared observer specification
     is_single = (
-        observers is None
-        or isinstance(observers, (str, Site, ObserverState))
+        observer is None
+        or isinstance(observer, (str, Site, ObserverState))
         or (
-            isinstance(observers, tuple)
-            and len(observers) == 2
-            and isinstance(observers[0], Tensor)
-            and isinstance(observers[1], Tensor)
+            isinstance(observer, tuple)
+            and len(observer) == 2
+            and isinstance(observer[0], Tensor)
+            and isinstance(observer[1], Tensor)
         )
     )
     if is_single:
-        if isinstance(observers, ObserverState):
+        t_in = torch.as_tensor(mjd_utc)
+        dev = t_in.device
+        if isinstance(observer, ObserverState):
+            if observer.center != center:
+                raise ValueError(
+                    f"ObserverState has center={observer.center!r}, expected {center!r}"
+                )
             eop_use = (
                 EarthOrientation(dut1_s=torch.zeros((), dtype=torch.float64))
                 if eop is None
@@ -502,16 +507,20 @@ def observers_pv_icrs(
             )
             tt64 = _tt64(_time64(t_in), eop_use).to(dev)
             pos = (
-                _to(observers.pos_au, dev, torch.float64).expand(n_exp, 3).contiguous()
-            )
-            vel = (
-                _to(observers.vel_au_per_day, dev, torch.float64)
-                .expand(n_exp, 3)
+                _to(observer.pos_au, dev, torch.float64)
+                .expand((*t_in.shape, 3))
                 .contiguous()
             )
-            return pos, vel, tt64
-        if isinstance(observers, tuple) and len(observers) == 2:
-            obs_p0, obs_v0 = observers[0], observers[1]
+            vel = (
+                _to(observer.vel_au_per_day, dev, torch.float64)
+                .expand((*t_in.shape, 3))
+                .contiguous()
+            )
+            return ObserverState(
+                pos_au=pos, vel_au_per_day=vel, mjd_tt=tt64, center=center
+            )
+        if isinstance(observer, tuple) and len(observer) == 2:
+            obs_p0, obs_v0 = observer[0], observer[1]
             if isinstance(obs_p0, Tensor) and isinstance(obs_v0, Tensor):
                 eop_use = (
                     EarthOrientation(dut1_s=torch.zeros((), dtype=torch.float64))
@@ -519,16 +528,36 @@ def observers_pv_icrs(
                     else eop
                 )
                 tt64 = _tt64(_time64(t_in), eop_use).to(dev)
-                pos = _to(obs_p0, dev, torch.float64).expand(n_exp, 3).contiguous()
-                vel = _to(obs_v0, dev, torch.float64).expand(n_exp, 3).contiguous()
-                return pos, vel, tt64
-        assert observers is None or isinstance(observers, (str, Site))
-        return observer_pv_icrs(t_in, site=observers, eop=eop, pn=pn, center=center)
+                pos = (
+                    _to(obs_p0, dev, torch.float64)
+                    .expand((*t_in.shape, 3))
+                    .contiguous()
+                )
+                vel = (
+                    _to(obs_v0, dev, torch.float64)
+                    .expand((*t_in.shape, 3))
+                    .contiguous()
+                )
+                return ObserverState(
+                    pos_au=pos, vel_au_per_day=vel, mjd_tt=tt64, center=center
+                )
+        assert observer is None or isinstance(observer, (str, Site))
+        pos, vel, tt64 = _ground_observer_pv(
+            t_in, site=observer, eop=eop, pn=pn, center=center
+        )
+        return ObserverState(pos_au=pos, vel_au_per_day=vel, mjd_tt=tt64, center=center)
 
-    assert isinstance(observers, Sequence)
-    if len(observers) != n_exp:
+    assert isinstance(observer, Sequence)
+    t_in = torch.as_tensor(mjd_utc)
+    if t_in.ndim == 0:
+        t_in = t_in.unsqueeze(0)
+    if t_in.ndim != 1:
+        raise ValueError(f"mjd_utc must be 1D (E,), got shape {tuple(t_in.shape)}")
+    dev = t_in.device
+    n_exp = int(t_in.shape[0])
+    if len(observer) != n_exp:
         raise ValueError(
-            f"observers length ({len(observers)}) must match mjd_utc length ({n_exp})"
+            f"observer length ({len(observer)}) must match mjd_utc length ({n_exp})"
         )
 
     pos_out = torch.empty((n_exp, 3), dtype=torch.float64, device=dev)
@@ -540,10 +569,14 @@ def observers_pv_icrs(
     )
     tt_out = _tt64(_time64(t_in), eop_use).to(dev)
 
-    # Group ground sites to batch ERFA evaluations cleanly
     ground_groups: dict[tuple[str, Any], tuple[Site | str | None, list[int]]] = {}
-    for idx, obs in enumerate(observers):
+    for idx, obs in enumerate(observer):
         if isinstance(obs, ObserverState):
+            if obs.center != center:
+                raise ValueError(
+                    f"ObserverState at index {idx} has center={obs.center!r}, "
+                    f"expected {center!r}"
+                )
             p_i = _to(obs.pos_au, dev, torch.float64)
             v_i = _to(obs.vel_au_per_day, dev, torch.float64)
             if p_i.shape != (3,) or v_i.shape != (3,):
@@ -583,14 +616,16 @@ def observers_pv_icrs(
 
     for site_obj, idxs in ground_groups.values():
         idx_t = torch.tensor(idxs, dtype=torch.long, device=dev)
-        p_g, v_g, tt_g = observer_pv_icrs(
+        p_g, v_g, tt_g = _ground_observer_pv(
             t_in[idx_t], site=site_obj, eop=eop, pn=pn, center=center
         )
         pos_out[idx_t] = p_g
         vel_out[idx_t] = v_g
         tt_out[idx_t] = tt_g
 
-    return pos_out, vel_out, tt_out
+    return ObserverState(
+        pos_au=pos_out, vel_au_per_day=vel_out, mjd_tt=tt_out, center=center
+    )
 
 
 def tangent_basis(ra0_deg: Tensor | float, dec0_deg: Tensor | float) -> Tensor:
@@ -651,7 +686,7 @@ def bk_to_cartesian(
     *,
     ra0_deg: Tensor | float,
     dec0_deg: Tensor | float,
-    obs0_au: Tensor,
+    obs0_au: Tensor | ObserverState,
 ) -> tuple[Tensor, Tensor]:
     """Convert Bernstein-Khushalani ``(alpha, beta, gamma, alpha_dot, beta_dot, gamma_dot)`` to ICRS ``(r0, v0)``.
 
@@ -659,7 +694,8 @@ def bk_to_cartesian(
     rates are per day. Matches ``faintrail.orbit_fit.state``.
     """
     basis = _to(tangent_basis(ra0_deg, dec0_deg), alpha.device, alpha.dtype)
-    obs0 = _as_tensor(obs0_au, alpha.dtype, alpha.device)
+    obs_raw = obs0_au.pos_au if isinstance(obs0_au, ObserverState) else obs0_au
+    obs0 = _as_tensor(obs_raw, alpha.dtype, alpha.device)
     ones = torch.ones_like(alpha)
     g_inv = 1.0 / gamma
     pos_loc = torch.stack((alpha, beta, ones), dim=-1) * g_inv[..., None]
@@ -676,11 +712,12 @@ def cartesian_to_bk(
     *,
     ra0_deg: Tensor | float,
     dec0_deg: Tensor | float,
-    obs0_au: Tensor,
+    obs0_au: Tensor | ObserverState,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Inverse of :func:`bk_to_cartesian`: ICRS ``(r0, v0)`` to Bernstein-Khushalani parameters."""
     basis = _to(tangent_basis(ra0_deg, dec0_deg), r0.device, r0.dtype)
-    obs0 = _as_tensor(obs0_au, r0.dtype, r0.device)
+    obs_raw = obs0_au.pos_au if isinstance(obs0_au, ObserverState) else obs0_au
+    obs0 = _as_tensor(obs_raw, r0.dtype, r0.device)
     d_loc = torch.einsum("...ij,...j->...i", basis, r0 - obs0)
     v_loc = torch.einsum("...ij,...j->...i", basis, v0)
     z = d_loc[..., 2]
@@ -695,44 +732,78 @@ def cartesian_to_bk(
     )
 
 
-def predict_sky(
+def predict_orbit(
     r0: Tensor,
     v0: Tensor,
     t0_mjd_tdb: Tensor | float,
-    t_mjd_tdb: Tensor,
-    obs_pos_au: Tensor,
+    t_mjd_tdb: Tensor | float,
+    observer: ObserverState | Tensor,
     obs_vel_au_per_day: Tensor | None = None,
     *,
-    mu: float | Tensor = GM_BARY,
+    mu: float | Tensor | None = None,
+    center: _Center | None = None,
     light_time_iters: int = 2,
 ) -> OrbitPrediction:
-    """Predict apparent ICRS sky position, angular rate, distances, and phase angle with light travel time.
+    """Predict apparent ICRS sky position, angular rate, distances, and phase angle for a two-body orbit.
+
+    Pass an :class:`ObserverState` directly in ``observer`` (from :func:`observer_state`) to
+    supply position, velocity, and ``center`` together; when ``mu`` is omitted, it defaults to
+    ``GM_BARY`` for ``center="barycenter"`` and ``GM_SUN`` for ``center="heliocenter"``.
 
     Args:
-        r0: ``(..., 3)`` object barycentric (or heliocentric) ICRS position at ``t0_mjd_tdb`` (au).
-        v0: ``(..., 3)`` object velocity at ``t0_mjd_tdb`` (au/day).
+        r0: ``(..., 3)`` object ICRS position at ``t0_mjd_tdb`` relative to ``center`` (au).
+        v0: ``(..., 3)`` object ICRS velocity at ``t0_mjd_tdb`` relative to ``center`` (au/day).
         t0_mjd_tdb: reference epoch (TDB/TT MJD).
         t_mjd_tdb: ``(...)`` observation epoch(s) (TDB/TT MJD).
-        obs_pos_au: ``(..., 3)`` observer ICRS position at ``t_mjd_tdb`` (au) — ground or space!
-        obs_vel_au_per_day: optional ``(..., 3)`` observer ICRS velocity (au/day) for exact sky rate.
-        mu: gravitational parameter (au^3/day^2, default ``GM_BARY``).
+        observer: :class:`ObserverState`, or raw ``(..., 3)`` observer ICRS position tensor (au).
+        obs_vel_au_per_day: optional ``(..., 3)`` observer ICRS velocity (au/day) when ``observer``
+            is a raw position tensor (not allowed when ``observer`` is an :class:`ObserverState`).
+        mu: gravitational parameter (au^3/day^2). Defaults to ``GM_BARY`` (barycentric) or
+            ``GM_SUN`` (heliocentric).
+        center: optional frame origin check (``"barycenter"`` or ``"heliocenter"``). Raises
+            :class:`ValueError` if it disagrees with ``observer.center``.
         light_time_iters: light-travel-time retardation iterations (default 2: < 1e-7 arcsec).
 
     Returns:
         :class:`OrbitPrediction` with full autograd support.
     """
+    if isinstance(observer, ObserverState):
+        if obs_vel_au_per_day is not None:
+            raise ValueError(
+                "pass observer velocity inside ObserverState, not as obs_vel_au_per_day"
+            )
+        if center is not None and observer.center != center:
+            raise ValueError(
+                f"observer center {observer.center!r} does not match center={center!r}"
+            )
+        eff_center: _Center = observer.center
+        obs_pos_raw = observer.pos_au
+        obs_vel_raw: Tensor | None = observer.vel_au_per_day
+    else:
+        eff_center = "barycenter" if center is None else center
+        if eff_center not in ("barycenter", "heliocenter"):
+            raise ValueError(
+                f"center must be 'barycenter' or 'heliocenter', got {eff_center!r}"
+            )
+        obs_pos_raw = observer
+        obs_vel_raw = obs_vel_au_per_day
+
+    eff_mu: float | Tensor = (
+        (GM_BARY if eff_center == "barycenter" else GM_SUN) if mu is None else mu
+    )
+
     r0_t = torch.as_tensor(r0)
     v0_t = _as_tensor(v0, r0_t.dtype, r0_t.device)
     t0_t = _as_tensor(t0_mjd_tdb, r0_t.dtype, r0_t.device)
     t_t = _as_tensor(t_mjd_tdb, r0_t.dtype, r0_t.device)
-    obs_p = _as_tensor(obs_pos_au, r0_t.dtype, r0_t.device)
+    obs_p = _as_tensor(obs_pos_raw, r0_t.dtype, r0_t.device)
 
     dt = t_t - t0_t
-    r, v = propagate_two_body(r0_t, v0_t, dt, mu=mu)
+    r, v = propagate_two_body(r0_t, v0_t, dt, mu=eff_mu)
     lt = torch.zeros_like(dt)
     for _ in range(max(0, int(light_time_iters))):
         lt = torch.linalg.vector_norm(r - obs_p, dim=-1) / C_AU_DAY
-        r, v = propagate_two_body(r0_t, v0_t, dt - lt, mu=mu)
+        r, v = propagate_two_body(r0_t, v0_t, dt - lt, mu=eff_mu)
 
     rel = r - obs_p
     delta = torch.linalg.vector_norm(rel, dim=-1).clamp(min=1e-15)
@@ -749,8 +820,8 @@ def predict_sky(
 
     rate_e = None
     rate_n = None
-    if obs_vel_au_per_day is not None:
-        obs_v = _as_tensor(obs_vel_au_per_day, r0_t.dtype, r0_t.device)
+    if obs_vel_raw is not None:
+        obs_v = _as_tensor(obs_vel_raw, r0_t.dtype, r0_t.device)
         # Exact apparent sky velocity: d/dt [r(t - tau) - r_obs(t)] where
         # 1 - d(tau)/dt = (1 + u.v_obs/c) / (1 + u.v/c) when light-time retardation is active.
         if int(light_time_iters) > 0:
@@ -782,6 +853,7 @@ def predict_sky(
         light_time_days=lt,
         rate_east_arcsec_hr=rate_e,
         rate_north_arcsec_hr=rate_n,
+        center=eff_center,
     )
 
 
@@ -793,7 +865,7 @@ def predict_astrometric(
     parallax_arcsec: Tensor | float,
     t0_mjd_tdb: Tensor | float,
     t_mjd_tdb: Tensor | float,
-    obs_pos_au: Tensor | None = None,
+    observer: ObserverState | Tensor | None = None,
     obs_vel_au_per_day: Tensor | None = None,
 ) -> SkyTrack:
     """Predict 5-parameter astrometric motion (zero-gravity proper motion + annual parallax).
@@ -814,15 +886,31 @@ def predict_astrometric(
         parallax_arcsec: ``(...)`` annual parallax in arcsec (``>= 0``; ``0`` for infinite distance).
         t0_mjd_tdb: ``(...)`` reference epoch (MJD TDB/TT).
         t_mjd_tdb: ``(...)`` target observation epoch(s) (MJD TDB/TT).
-        obs_pos_au: optional ``(..., 3)`` barycentric observer ICRS position in au. If ``None``,
-            parallax offset is omitted (barycentric sky position).
-        obs_vel_au_per_day: optional ``(..., 3)`` barycentric observer velocity in au/day.
-            When ``obs_pos_au`` is provided, angular sky rates are returned iff
-            ``obs_vel_au_per_day`` is also provided.
+        observer: optional barycentric :class:`ObserverState`, or raw ``(..., 3)`` barycentric
+            observer ICRS position in au. Raises :class:`ValueError` if a heliocentric
+            :class:`ObserverState` is passed. If ``None``, parallax offset is omitted.
+        obs_vel_au_per_day: optional ``(..., 3)`` barycentric observer velocity in au/day when
+            ``observer`` is a raw position tensor (not allowed with :class:`ObserverState`).
 
     Returns:
         :class:`SkyTrack` with full autograd support.
     """
+    if isinstance(observer, ObserverState):
+        if obs_vel_au_per_day is not None:
+            raise ValueError(
+                "pass observer velocity inside ObserverState, not as obs_vel_au_per_day"
+            )
+        if observer.center != "barycenter":
+            raise ValueError(
+                "predict_astrometric requires a barycentric ObserverState, "
+                f"got center={observer.center!r}"
+            )
+        obs_pos_au: Tensor | None = observer.pos_au
+        obs_vel_use: Tensor | None = observer.vel_au_per_day
+    else:
+        obs_pos_au = observer
+        obs_vel_use = obs_vel_au_per_day
+
     dev, out_dtype = _resolve_device_and_dtype(
         ra0_deg,
         dec0_deg,
@@ -832,7 +920,7 @@ def predict_astrometric(
         t0_mjd_tdb,
         t_mjd_tdb,
         obs_pos_au,
-        obs_vel_au_per_day,
+        obs_vel_use,
     )
     work_dtype = (
         torch.float64 if out_dtype in (torch.float32, torch.float64) else out_dtype
@@ -860,8 +948,8 @@ def predict_astrometric(
     if obs_pos_au is not None:
         obs_p_w = _as_tensor(obs_pos_au, work_dtype, dev)
         shapes.append(obs_p_w.shape[:-1])
-    if obs_vel_au_per_day is not None:
-        obs_v_w = _as_tensor(obs_vel_au_per_day, work_dtype, dev)
+    if obs_vel_use is not None:
+        obs_v_w = _as_tensor(obs_vel_use, work_dtype, dev)
         shapes.append(obs_v_w.shape[:-1])
     b_shape = torch.broadcast_shapes(*shapes)
 
