@@ -1706,8 +1706,13 @@ def test_band_operator_keep_rows_matches_dropped_coo_entries() -> None:
 
 
 @pytest.mark.needs_float64
-def test_band_adjoint_auto_mixes_jloop_and_gather() -> None:
-    """Off CPU, ``auto`` gathers unflagged spectra; the kernel is checked on CPU."""
+@pytest.mark.parametrize("at_once", [1, 1 << 10, 1 << 24])
+def test_band_adjoint_auto_mixes_jloop_and_gather(
+    at_once: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Off CPU, ``auto`` gathers unflagged spectra; the kernel is checked on CPU,
+    with one and with several rows of every output in a step."""
+    monkeypatch.setattr(spectral_operator, "_GATHER_CHUNK", at_once)
     band = native_operator(*_band_case(), layout="band")
     assert band.strictly_increasing.tolist() == [True, False, True]
     y = torch.randn(120, 4, generator=torch.Generator().manual_seed(5), dtype=F64)

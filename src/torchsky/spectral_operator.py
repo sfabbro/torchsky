@@ -1145,6 +1145,9 @@ _INT32_COLUMNS = 1 << 31
 # w = 87, 4 CPU threads) the apply drops from 23 ms unchunked to 3.5 ms and
 # the adjoint from 78 to 36 ms. Results do not depend on it.
 _BAND_CHUNK = 1 << 20
+# Elements that one step of the output-stationary adjoint reads at once. It runs on a
+# GPU, where a step costs its launches whatever its size.
+_GATHER_CHUNK = 1 << 24
 
 
 @dataclass(frozen=True)
@@ -1267,7 +1270,8 @@ def _band_adjoint_gather(
     first and last nonempty rows of ``g`` whose window ``[start, start + w)``
     holds ``c``, masked to ``0 <= c − start_r < w``. Each output is written by
     one lane in fixed row order, so the result is deterministic on every
-    device, and the row range is exact when starts step backward.
+    device, and the row range is exact when starts step backward. A step takes as
+    many rows of every output as :data:`_GATHER_CHUNK` holds.
     """
     n_rows, width = values.shape
     stride, device = index.stride, values.device
@@ -1291,13 +1295,17 @@ def _band_adjoint_gather(
     if local.numel() == 0:
         return target, acc
     flat = values.reshape(-1)
-    for i in range(int((hi - lo).max()) + 1):
-        row = torch.minimum(lo + i, hi)
+    lo, hi, column = lo[:, None], hi[:, None], column[:, None]
+    most = int((hi - lo).max()) + 1
+    step = max(1, _GATHER_CHUNK // max(acc.numel(), 1))
+    for i in range(0, most, step):
+        at = lo + torch.arange(i, min(i + step, most), device=device)
+        row = torch.minimum(at, hi)
         offset = column - index.start[row]
-        ok = (lo + i <= hi) & (offset >= 0) & (offset < width)
+        ok = (at <= hi) & (offset >= 0) & (offset < width)
         picked = flat[row * width + offset.clamp(0, width - 1)].to(rhs.dtype)
-        picked = torch.where(ok, picked, torch.zeros_like(picked))
-        acc.addcmul_(picked.unsqueeze(-1), rhs.index_select(0, row))
+        picked = torch.where(ok, picked, 0.0)
+        acc += torch.einsum("cr,crk->ck", picked, rhs[row])
     return target, acc
 
 
