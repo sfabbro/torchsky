@@ -430,8 +430,8 @@ def test_subregion_bounds_parity_with_full_frame():
     )
 
 
-def test_matched_regression_summary_joint_seeing_colour_parity():
-    """Streaming float64 (FWHM^2, ln lambda) regression matches brute-force weighted ridge to <1e-10."""
+def test_matched_trend_joint_seeing_colour_parity():
+    """Streaming float64 (FWHM^2, ln lambda) trend matches brute-force weighted ridge to <1e-10."""
     torch.manual_seed(2026)
     n_exp = 14
     shape = (4, 5)
@@ -475,33 +475,57 @@ def test_matched_regression_summary_joint_seeing_colour_parity():
     )
     psi_all = f_true * phi_all + torch.sqrt(phi_all) * noise
 
-    # Accumulate streaming summary
-    reg = M.MatchedRegressionSummary.zeros(shape, n_covariates=2)
+    # Accumulate streaming trend
+    reg = M.MatchedTrend.zeros(shape, n_covariates=2)
     mvs = []
     for i in range(n_exp):
         mv_i = M.MatchedValues(psi=psi_all[i], phi=phi_all[i], inside=valid_all[i])
         mvs.append(mv_i)
-        reg.accumulate_(mv_i, covs[i])
+        reg.update_(mv_i, covs[i])
 
     # Leave exposure e_test strictly out and compare against independent brute-force solve!
     e_test = 5
     reg_loo = reg.without(mvs[e_test], covs[e_test])
-    reg_direct = M.MatchedRegressionSummary.zeros(shape, n_covariates=2)
+    reg_direct = M.MatchedTrend.zeros(shape, n_covariates=2)
     for i in range(n_exp):
         if i != e_test:
-            reg_direct.accumulate_(mvs[i], covs[i])
+            reg_direct.update_(mvs[i], covs[i])
     assert float((reg_loo.sum_phi - reg_direct.sum_phi).abs().max()) < 1e-12
     assert float((reg_loo.sum_phi_xx - reg_direct.sum_phi_xx).abs().max()) < 1e-12
 
     ridge = 0.002
     scales_in = torch.tensor([1.0, 1.0], dtype=torch.float64)
-    sp_e = torch.sqrt(phi_all[e_test])
-    pred = reg_loo.predict(
+    phi_e = phi_all[e_test]
+
+    # Without precision: uncapped flux_error in flux units, snr & relative variances are None
+    pred_no_p = reg_loo.predict(
         covs[e_test],
-        sp_e,
         ridge=ridge,
         min_count_for_slopes=5,
         feature_scales=scales_in,
+    )
+    assert pred_no_p.snr is None
+    assert pred_no_p.relative_variance is None
+    assert pred_no_p.leverage_variance is None
+
+    # With precision: snr, relative_variance, leverage_variance match exact identity
+    pred = reg_loo.predict(
+        covs[e_test],
+        precision=phi_e,
+        ridge=ridge,
+        min_count_for_slopes=5,
+        feature_scales=scales_in,
+    )
+    assert pred.snr is not None
+    assert pred.relative_variance is not None
+    assert pred.leverage_variance is not None
+    assert torch.allclose(pred.flux, pred_no_p.flux, atol=1e-14)
+    assert torch.allclose(pred.flux_error, pred_no_p.flux_error, atol=1e-14)
+    assert torch.allclose(
+        phi_e * pred.flux_error.square(),
+        pred.relative_variance + pred.leverage_variance,
+        rtol=1e-12,
+        atol=1e-12,
     )
 
     # Independent brute-force check at pixel (0, 0)
@@ -521,17 +545,18 @@ def test_matched_regression_summary_joint_seeing_colour_parity():
     f_hat_i = f0_ref + Xc @ beta_ref
     rss_ref = (ph * (ps / ph - f_hat_i).square()).sum()
     chi_ref = torch.sqrt(rss_ref / (len(mask_idx) - 3) + 1e-6)
-    var_lev_ref = (sp_e[0, 0] ** 2) * (
-        dx_ref @ torch.linalg.solve(C_ref + lam_ref, dx_ref)
-    )
+    lev_quad_ref = dx_ref @ torch.linalg.solve(C_ref + lam_ref, dx_ref)
+    flux_err_ref = torch.sqrt(1.0 / ph.sum() + lev_quad_ref)
+    var_lev_ref = phi_e[0, 0] * lev_quad_ref
 
     assert abs(float(pred.flux[0, 0] - f_pred_ref)) < 1e-10
+    assert abs(float(pred.flux_error[0, 0] - flux_err_ref)) < 1e-10
     assert float((pred.slopes[0, 0] - beta_ref).abs().max()) < 1e-10
     assert abs(float(pred.chi[0, 0] - chi_ref)) < 1e-10
-    assert abs(float(pred.var_leverage[0, 0] - var_lev_ref)) < 1e-10
+    assert abs(float(pred.leverage_variance[0, 0] - var_lev_ref)) < 1e-10
 
 
-def test_matched_regression_single_band_and_small_count_limits():
+def test_matched_trend_single_band_and_small_count_limits():
     """Single-band constant wavelength yields exact zero colour slope; small count disables slopes."""
     torch.manual_seed(9)
     n_exp = 8
@@ -539,8 +564,8 @@ def test_matched_regression_single_band_and_small_count_limits():
     u_vals = 0.4 + 0.6 * torch.rand(n_exp, dtype=torch.float64)
     c_const = torch.zeros(n_exp, dtype=torch.float64)  # single band!
 
-    reg_2d = M.MatchedRegressionSummary.zeros(shape, n_covariates=2)
-    reg_1d = M.MatchedRegressionSummary.zeros(shape, n_covariates=1)
+    reg_2d = M.MatchedTrend.zeros(shape, n_covariates=2)
+    reg_1d = M.MatchedTrend.zeros(shape, n_covariates=1)
     for i in range(n_exp):
         phi = 1.0 + torch.rand(shape, dtype=torch.float64)
         psi = (5.0 + 3.0 * u_vals[i]) * phi + torch.sqrt(phi) * torch.randn(
@@ -549,26 +574,41 @@ def test_matched_regression_single_band_and_small_count_limits():
         mv = M.MatchedValues(
             psi=psi, phi=phi, inside=torch.ones(shape, dtype=torch.bool)
         )
-        reg_2d.accumulate_(mv, [float(u_vals[i]), float(c_const[i])])
-        reg_1d.accumulate_(mv, [float(u_vals[i])])
+        reg_2d.update_(mv, [float(u_vals[i]), float(c_const[i])])
+        reg_1d.update_(mv, [float(u_vals[i])])
 
-    sp_e = torch.ones(shape, dtype=torch.float64)
-    p2 = reg_2d.predict([0.75, 0.0], sp_e, ridge=0.002, min_count_for_slopes=5)
-    p1 = reg_1d.predict([0.75], sp_e, ridge=0.002, min_count_for_slopes=5)
+    phi_e = torch.ones(shape, dtype=torch.float64)
+    p2 = reg_2d.predict(
+        [0.75, 0.0], precision=phi_e, ridge=0.002, min_count_for_slopes=5
+    )
+    p1 = reg_1d.predict([0.75], precision=phi_e, ridge=0.002, min_count_for_slopes=5)
 
     # Constant colour covariate must receive exact 0 slope and match 1D seeing regression!
     assert float(p2.slopes[..., 1].abs().max()) < 1e-14
     assert float((p2.flux - p1.flux).abs().max()) < 1e-12
 
     # Small count (< min_count_for_slopes) disables all slopes and matches inverse-variance mean f0
-    p_small = reg_2d.predict([0.75, 0.2], sp_e, min_count_for_slopes=10)
+    p_small = reg_2d.predict([0.75, 0.2], precision=phi_e, min_count_for_slopes=10)
+    assert p_small.leverage_variance is not None
     assert float(p_small.slopes.abs().max()) == 0.0
     assert float((p_small.flux - p_small.intercept).abs().max()) < 1e-14
-    assert float(p_small.var_leverage.abs().max()) == 0.0
+    assert float(p_small.leverage_variance.abs().max()) == 0.0
+
+    # Empty trend returns inf flux_error and None precision fields unless precision is given
+    empty = M.MatchedTrend.zeros(shape, n_covariates=2)
+    pe = empty.predict([0.75, 0.0])
+    assert bool(torch.isinf(pe.flux_error).all())
+    assert (
+        pe.snr is None and pe.relative_variance is None and pe.leverage_variance is None
+    )
+    pe_p = empty.predict([0.75, 0.0], precision=phi_e)
+    assert pe_p.relative_variance is not None and bool(
+        torch.isinf(pe_p.relative_variance).all()
+    )
 
 
-def test_chi_trim_single_cr_invariance_and_persistent_scatter():
-    """One arbitrary +100 sigma CR changes chi_trim by zero; persistent scatter fires identically."""
+def test_chi_without_worst_single_cr_invariance_and_persistent_scatter():
+    """One arbitrary +100 sigma CR changes chi_without_worst by zero; persistent scatter fires."""
     torch.manual_seed(2027)
     n_exp = 14
     shape = (4, 4)
@@ -592,49 +632,53 @@ def test_chi_trim_single_cr_invariance_and_persistent_scatter():
     psi_cr[3, 1, 1] += 100.0 * torch.sqrt(phi_all[3, 1, 1])
     psi_cr[5, 0, 1] -= 100.0 * torch.sqrt(phi_all[5, 0, 1])
 
-    # Build streaming summaries with CRs, and reference summaries literally omitting the CR exposure
-    reg_cr = M.MatchedRegressionSummary.zeros(shape, n_covariates=2)
-    reg_no3 = M.MatchedRegressionSummary.zeros(shape, n_covariates=2)
-    reg_no5 = M.MatchedRegressionSummary.zeros(shape, n_covariates=2)
+    # Build streaming trends with CRs, and reference trends literally omitting the CR exposure
+    reg_cr = M.MatchedTrend.zeros(shape, n_covariates=2)
+    reg_no3 = M.MatchedTrend.zeros(shape, n_covariates=2)
+    reg_no5 = M.MatchedTrend.zeros(shape, n_covariates=2)
     mvs_cr = []
     for i in range(n_exp):
         mv = M.MatchedValues(
             psi=psi_cr[i], phi=phi_all[i], inside=torch.ones(shape, dtype=torch.bool)
         )
         mvs_cr.append(mv)
-        reg_cr.accumulate_(mv, covs[i])
+        reg_cr.update_(mv, covs[i])
         if i != 3:
-            reg_no3.accumulate_(mv, covs[i])
+            reg_no3.update_(mv, covs[i])
         if i != 5:
-            reg_no5.accumulate_(mv, covs[i])
+            reg_no5.update_(mv, covs[i])
 
     # Leave exposure 0 out (not the CR exposure) and also test leaving exposure 3 (CR itself!) out
     e_test = 0
-    sp_e = torch.sqrt(phi_all[e_test])
-    p_cr = reg_cr.without(mvs_cr[e_test], covs[e_test]).predict(covs[e_test], sp_e)
-    p_no3 = reg_no3.without(mvs_cr[e_test], covs[e_test]).predict(covs[e_test], sp_e)
-    p_no5 = reg_no5.without(mvs_cr[e_test], covs[e_test]).predict(covs[e_test], sp_e)
+    phi_e = phi_all[e_test]
+    p_cr = reg_cr.without(mvs_cr[e_test], covs[e_test]).predict(
+        covs[e_test], precision=phi_e
+    )
+    p_no3 = reg_no3.without(mvs_cr[e_test], covs[e_test]).predict(
+        covs[e_test], precision=phi_e
+    )
+    p_no5 = reg_no5.without(mvs_cr[e_test], covs[e_test]).predict(
+        covs[e_test], precision=phi_e
+    )
 
-    # Untrimmed chi explodes > 25 on the +100 sigma CR, whereas chi_trim matches CR-omitted chi to < 1e-10!
+    # Full chi explodes > 25 on the +100 sigma CR, whereas chi_without_worst matches CR-omitted chi!
     assert float(p_cr.chi[0, 0]) > 25.0
     assert float(p_cr.chi[1, 1]) > 25.0
     assert float(p_cr.chi[0, 1]) > 25.0
-    assert abs(float(p_cr.chi_trim[0, 0] - p_no3.chi[0, 0])) < 1e-10
-    assert abs(float(p_cr.chi_trim[1, 1] - p_no3.chi[1, 1])) < 1e-10
-    assert abs(float(p_cr.chi_trim[0, 1] - p_no5.chi[0, 1])) < 1e-10
+    assert abs(float(p_cr.chi_without_worst[0, 0] - p_no3.chi[0, 0])) < 1e-10
+    assert abs(float(p_cr.chi_without_worst[1, 1] - p_no3.chi[1, 1])) < 1e-10
+    assert abs(float(p_cr.chi_without_worst[0, 1] - p_no5.chi[0, 1])) < 1e-10
 
-    # Persistent scatter at (2, 2) fires strongly in BOTH chi and chi_trim!
+    # Persistent scatter at (2, 2) fires strongly in BOTH chi and chi_without_worst!
     assert float(p_cr.chi[2, 2]) > 3.0
-    assert float(p_cr.chi_trim[2, 2]) > 3.0
+    assert float(p_cr.chi_without_worst[2, 2]) > 3.0
 
     # Leaving out exposure 3 itself promotes the 2nd-highest exposure cleanly (exact LOO!)
-    p_drop3 = reg_cr.without(mvs_cr[3], covs[3]).predict(
-        covs[3], torch.sqrt(phi_all[3])
-    )
+    p_drop3 = reg_cr.without(mvs_cr[3], covs[3]).predict(covs[3], precision=phi_all[3])
     assert float(p_drop3.chi[0, 0]) < 2.5
-    assert float(p_drop3.chi_trim[0, 0]) <= float(p_drop3.chi[0, 0]) + 1e-12
+    assert float(p_drop3.chi_without_worst[0, 0]) <= float(p_drop3.chi[0, 0]) + 1e-12
 
-    # Also verify MatchedSummary.chi_trim() on constant-flux streaming summary
+    # Also verify MatchedSummary.chi_without_worst() on constant-flux streaming summary
     s_psi = psi_cr.sum(0, keepdim=True)
     s_phi = phi_all.sum(0, keepdim=True)
     s_z2 = (psi_cr.square() / phi_all).sum(0, keepdim=True)
@@ -647,11 +691,11 @@ def test_chi_trim_single_cr_invariance_and_persistent_scatter():
         )
     ms = M.MatchedSummary(s_psi, s_phi, s_z2, cnt, ep, eq)
     assert float(ms.chi()[0, 0, 0]) > 25.0
-    assert float(ms.chi_trim()[0, 0, 0]) < 2.5
-    assert float(ms.chi_trim()[0, 2, 2]) > 3.0
+    assert float(ms.chi_without_worst()[0, 0, 0]) < 2.5
+    assert float(ms.chi_without_worst()[0, 2, 2]) > 3.0
 
 
-def test_psf_shape_metrics_exactness_and_artifact_rejection():
+def test_source_shape_exactness_and_artifact_rejection():
     """Verify < 1e-4 PSF exactness (point & trailed) and crisp rejection of CRs, halos, and dipoles."""
     from torchsky.experimental.trailed import TrailedRenderer
 
@@ -664,69 +708,71 @@ def test_psf_shape_metrics_exactness_and_artifact_rejection():
     var = torch.full((h, w), 4.0, dtype=torch.float64)
     zero_cov = torch.zeros((1, 2, 2), dtype=torch.float64)
 
-    # 1. Exact noiseless point PSF -> chi2_red < 1e-4, sharpness == 1.0, dipole_snr < 1e-3, offset < 1e-3
+    # 1. Exact noiseless point PSF -> reduced_chi2 < 1e-4, sharpness == 1.0, dipole_snr < 1e-2, offset < 1e-3
     pt = torch.tensor([[42.3, 47.8]], dtype=torch.float64)
     true_flux = 500.0
     img_pt = rend(pt, zero_cov, torch.tensor([[true_flux]], dtype=torch.float64))
     me_pt = M.MatchedExposure(img_pt, var, psf)
-    m_pt = me_pt.psf_shape_metrics(pt[:, 0], pt[:, 1], half_size=5)
+    m_pt = me_pt.source_shape(pt[:, 0], pt[:, 1], half_size=5)
+    assert isinstance(m_pt, M.SourceShape)
     assert bool(m_pt.inside.all())
-    assert float(m_pt.chi2_red[0]) < 1e-4
+    assert float(m_pt.reduced_chi2[0]) < 1e-4
     assert abs(float(m_pt.sharpness[0]) - 1.0) < 1e-3
     assert float(m_pt.dipole_snr[0]) < 1e-2
-    assert float(m_pt.centroid_offset_px[0]) < 1e-3
+    assert float(m_pt.offset[0]) < 1e-3
     assert abs(float(m_pt.flux[0]) - true_flux) / true_flux < 1e-4
+    assert abs(float(m_pt.values.flux[0]) - true_flux) / true_flux < 1e-4
 
-    # 2. Exact noiseless trailed PSF -> chi2_red < 1e-4, sharpness == 1.0, flux exact < 1e-4
+    # 2. Exact noiseless trailed PSF -> reduced_chi2 < 1e-3, sharpness == 1.0, flux exact < 1e-3
     disp = torch.tensor([[6.4, -3.2]], dtype=torch.float64)
     img_tr = trend.render(pt, disp, torch.tensor([true_flux], dtype=torch.float64))
     me_tr = M.MatchedExposure(img_tr, var, psf)
-    m_tr = me_tr.psf_shape_metrics(
+    m_tr = me_tr.source_shape(
         pt[:, 0], pt[:, 1], dx=disp[:, 0], dy=disp[:, 1], half_size=5
     )
-    assert float(m_tr.chi2_red[0]) < 1e-3
+    assert float(m_tr.reduced_chi2[0]) < 1e-3
     assert abs(float(m_tr.sharpness[0]) - 1.0) < 1e-3
     assert abs(float(m_tr.flux[0]) - true_flux) / true_flux < 1e-3
 
-    # 3. Sharp 1-pixel cosmic ray -> huge chi2_red and sharpness ~ 1.5
+    # 3. Sharp 1-pixel cosmic ray -> huge reduced_chi2 and sharpness ~ 1.5
     img_cr = torch.zeros((h, w), dtype=torch.float64)
     img_cr[48, 42] = 200.0
-    m_cr = M.psf_shape_metrics(
+    m_cr = M.source_shape(
         M.MatchedExposure(img_cr, var, psf),
         torch.tensor([42.0], dtype=torch.float64),
         torch.tensor([48.0], dtype=torch.float64),
         half_size=5,
     )
-    assert float(m_cr.chi2_red[0]) > 50.0
+    assert float(m_cr.reduced_chi2[0]) > 50.0
     assert float(m_cr.sharpness[0]) > 1.35
 
-    # 4. Broad 2.5x wider halo -> sharpness < 0.88 and high chi2_red
+    # 4. Broad 2.5x wider halo -> sharpness < 0.88 and high reduced_chi2
     psf_wide = PSFModes.gaussian(
         2.5 * sigma_psf, oversample=4, half_width=12, dtype=torch.float64
     )
     rend_wide = Renderer(psf_wide, (h, w), oversample=3, levels=1, dtype=torch.float64)
     img_halo = rend_wide(pt, zero_cov, torch.tensor([[1500.0]], dtype=torch.float64))
-    m_halo = M.MatchedExposure(img_halo, var, psf).psf_shape_metrics(
+    m_halo = M.MatchedExposure(img_halo, var, psf).source_shape(
         pt[:, 0], pt[:, 1], half_size=5
     )
     assert float(m_halo.sharpness[0]) < 0.88
-    assert float(m_halo.chi2_red[0]) > 5.0
+    assert float(m_halo.reduced_chi2[0]) > 5.0
 
-    # 5. Miscentered PSF (shifted by +0.8 px in x) -> high dipole_snr and dx_centroid ~ +0.8 px
+    # 5. Miscentered PSF (shifted by +0.8 px in x) -> high dipole_snr and dx ~ +0.8 px
     pt_shift = torch.tensor([[43.1, 47.8]], dtype=torch.float64)
     img_sh = rend(pt_shift, zero_cov, torch.tensor([[true_flux]], dtype=torch.float64))
-    m_sh = M.MatchedExposure(img_sh, var, psf).psf_shape_metrics(
+    m_sh = M.MatchedExposure(img_sh, var, psf).source_shape(
         pt[:, 0], pt[:, 1], half_size=5
     )
     assert float(m_sh.dipole_snr[0]) > 10.0
-    assert 0.5 < float(m_sh.dx_centroid[0]) < 1.1
+    assert 0.5 < float(m_sh.dx[0]) < 1.1
 
-    # 6. Gaussian noise + true PSF -> E[chi2_red] ~ 1.0
+    # 6. Gaussian noise + true PSF -> E[reduced_chi2] ~ 1.0
     noise_img = img_pt + torch.randn((h, w), dtype=torch.float64) * 2.0
-    m_noisy = M.MatchedExposure(noise_img, var, psf).psf_shape_metrics(
+    m_noisy = M.MatchedExposure(noise_img, var, psf).source_shape(
         pt[:, 0], pt[:, 1], half_size=5
     )
-    assert 0.5 < float(m_noisy.chi2_red[0]) < 1.7
+    assert 0.5 < float(m_noisy.reduced_chi2[0]) < 1.7
 
 
 @pytest.mark.parametrize("d", [1, 2, 3, 4])

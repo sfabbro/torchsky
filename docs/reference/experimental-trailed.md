@@ -7,7 +7,7 @@
     objects may change between minor releases; pin a version if you depend
     on them in production.
 
-Point sources that move during an exposure: their light drawn along a line through a tabulated PSF that varies over the detector, with exact flux, an exact adjoint and gradients in place, length and direction, and the matched sums that measure them on the native pixels.
+Point sources that move during an exposure: their light drawn along a line through a tabulated PSF that varies over the detector, with exact flux, an exact adjoint and gradients in place, length and direction.
 
 **Guides:** [records](../models/records.md), [psf-conventions](../models/psf-conventions.md)
 

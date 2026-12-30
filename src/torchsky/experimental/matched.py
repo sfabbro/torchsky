@@ -62,17 +62,18 @@ from ..spectral_measure import GaussianBeam
 from ..wcs.core import WCS, _sky_wcs
 from .record import Exposure, Response, _degrees, _knots, _sample
 from .render import PSFModes
+from .trailed import _trail_quadrature
 
 __all__ = [
     "MatchedExposure",
-    "MatchedRegressionPrediction",
-    "MatchedRegressionSummary",
     "MatchedSummary",
+    "MatchedTrend",
     "MatchedValues",
-    "PSFShapeMetrics",
+    "SourceShape",
+    "TrendPrediction",
     "matched_values",
-    "psf_shape_metrics",
     "read_exposures",
+    "source_shape",
     "summarize_exposures",
     "summarize_pixels",
 ]
@@ -232,42 +233,6 @@ class MatchedValues:
         )
 
 
-def _gauss_legendre_nodes(
-    max_length_px: float,
-    *,
-    step_px: float = 1.5,
-    order: int = 4,
-    device: torch.device,
-) -> tuple[Tensor, Tensor]:
-    """Composite Gauss-Legendre nodes ``u`` in ``(-0.5, 0.5)`` and weights summing to 1."""
-    if max_length_px <= 0.0:
-        return (
-            torch.zeros(1, dtype=torch.float64, device=device),
-            torch.ones(1, dtype=torch.float64, device=device),
-        )
-    n_seg = max(1, int(math.ceil(max_length_px / max(step_px, 1e-6))))
-    if order == 1:
-        bx = torch.zeros(1, dtype=torch.float64, device=device)
-        bw = torch.ones(1, dtype=torch.float64, device=device)
-    else:
-        idx = torch.arange(1, order, dtype=torch.float64, device=device)
-        beta = idx / torch.sqrt(4.0 * idx * idx - 1.0)
-        jacobi = torch.zeros((order, order), dtype=torch.float64, device=device)
-        jacobi.diagonal(1).copy_(beta)
-        jacobi.diagonal(-1).copy_(beta)
-        eigvals, eigvecs = torch.linalg.eigh(jacobi)
-        bx = 0.5 * eigvals
-        bw = eigvecs[0].square()
-        bw = bw / bw.sum()
-    seg_w = 1.0 / float(n_seg)
-    centres = (
-        torch.arange(n_seg, dtype=torch.float64, device=device) + 0.5
-    ) * seg_w - 0.5
-    nodes = (centres[:, None] + seg_w * bx[None, :]).reshape(-1)
-    weights = (bw[None, :] * seg_w).expand(n_seg, order).reshape(-1)
-    return nodes, weights
-
-
 def _update_extremes_(
     ext_psi: Tensor,
     ext_phi: Tensor,
@@ -399,22 +364,24 @@ def _remove_from_extremes(
 
 
 @dataclass(frozen=True, eq=False)
-class PSFShapeMetrics:
-    """Native-pixel 2D PSF-shape consistency metrics at queried positions or trails.
+class SourceShape:
+    """Native-pixel 2D shape diagnostics for point sources and trails.
+
+    Tests how well the data around a point or trailed path matches the instrument's
+    point-spread function versus cosmic rays, astrometric dipoles, or extended halos.
 
     Args:
         chi2: ``(...)`` total weighted squared residual ``sum_p w_p (y_p - f h_p)^2``.
         dof: ``(...)`` int64 degrees of freedom ``max(n_pixels - k_fit, 1)``.
-        chi2_red: ``(...)`` reduced PSF-shape chi-square ``chi2 / dof`` (0 for noiseless PSF,
-            expected 1.0 on Gaussian noise + true PSF).
+        reduced_chi2: ``(...)`` reduced PSF-shape chi-square ``chi2 / dof`` (0 for a
+            noiseless PSF, expected 1.0 on Gaussian noise + true PSF).
         sharpness: ``(...)`` scale-invariant concentration ratio ``C_obs / C_psf`` (1.0 for
             a true point or trailed PSF, ~1.5 for a 1-pixel cosmic ray, ~0.75 for a flat halo).
         dipole_snr: ``(...)`` orthogonalized first-moment dipole S/N ``sqrt(g^T J^{-1} g)``.
-        dx_centroid: ``(...)`` mask-safe x centroid offset from ``x`` in native pixels.
-        dy_centroid: ``(...)`` mask-safe y centroid offset from ``y`` in native pixels.
-        centroid_offset_px: ``(...)`` radial centroid offset ``hypot(dx_centroid, dy_centroid)``.
-        psi: ``(...)`` PSF-matched sum on the stamp (after optional ``static_stamp`` subtraction).
-        phi: ``(...)`` PSF-matched inverse variance on the stamp.
+        dx: ``(...)`` mask-safe x centroid offset from the queried ``x`` in native pixels.
+        dy: ``(...)`` mask-safe y centroid offset from the queried ``y`` in native pixels.
+        offset: ``(...)`` radial centroid offset ``hypot(dx, dy)`` in native pixels.
+        values: :class:`MatchedValues` ``(psi, phi, inside)`` measured on the native stamp.
         flux: ``(...)`` flux used to evaluate the residual (fitted ``psi / phi`` or supplied).
         n_pixels: ``(...)`` int64 number of usable pixels in the native stamp.
         inside: ``(...)`` Boolean, ``True`` where the queried position/trail intersected the detector.
@@ -422,14 +389,13 @@ class PSFShapeMetrics:
 
     chi2: Tensor
     dof: Tensor
-    chi2_red: Tensor
+    reduced_chi2: Tensor
     sharpness: Tensor
     dipole_snr: Tensor
-    dx_centroid: Tensor
-    dy_centroid: Tensor
-    centroid_offset_px: Tensor
-    psi: Tensor
-    phi: Tensor
+    dx: Tensor
+    dy: Tensor
+    offset: Tensor
+    values: MatchedValues
     flux: Tensor
     n_pixels: Tensor
     inside: Tensor
@@ -445,7 +411,7 @@ class MatchedSummary:
         sum_z2: ``(G, *S)`` float64 sum of ``z^2 = psi^2 / phi`` over valid exposures.
         count: ``(G, *S)`` int64 number of valid exposures contributing to each group.
         ext_psi: optional ``(G, *S, 4)`` float64 top-2 max-z and top-2 min-z ``psi`` values
-            for exact leave-worst-1-out outlier-immune scatter :meth:`chi_trim`.
+            for exact leave-worst-1-out scatter :meth:`chi_without_worst`.
         ext_phi: optional ``(G, *S, 4)`` float64 matching ``phi`` values for ``ext_psi``.
     """
 
@@ -505,12 +471,14 @@ class MatchedSummary:
             self.count >= 2, torch.sqrt(rss / dof + 1e-6), torch.ones_like(rss)
         )
 
-    def chi_trim(self) -> Tensor:
-        """Leave-worst-1-out outlier-immune reduced residual RMS (zero CR contamination).
+    def chi_without_worst(self) -> Tensor:
+        """Smaller reduced residual RMS after dropping either the highest-``z`` or lowest-``z`` exposure.
 
         Uses exact algebraic rank-1 downdating of the highest-``z`` and lowest-``z``
-        contributing exposures so one arbitrary cosmic ray or dead pixel changes ``chi_trim``
-        by zero while persistent star-halo or variable-star scatter fires identically.
+        contributing exposures so a single arbitrary cosmic ray or dead pixel does not
+        inflate the scatter, while persistent star-halo or variable-star scatter fires
+        normally. Because it keeps the smaller of the two drops, its expectation on pure
+        unit Gaussian noise sits slightly below ``1.0``.
         """
         full_chi = self.chi()
         if self.ext_psi is None or self.ext_phi is None:
@@ -542,33 +510,43 @@ class MatchedSummary:
 
 
 @dataclass(frozen=True, eq=False)
-class MatchedRegressionPrediction:
-    """Leave-one-out weighted multi-linear regression prediction at target covariates.
+class TrendPrediction:
+    """Weighted multi-linear trend prediction at target covariates.
 
     Args:
-        flux: ``(*S)`` predicted flux ``f_0 + (x_e - x_bar) . beta``.
-        snr: ``(*S)`` predicted matched-filter S/N ``flux * sqrt_phi_e``.
+        flux: ``(*S)`` predicted flux ``f_0 + (x - x_bar) . beta``.
+        flux_error: ``(*S)`` uncapped 1-sigma prediction uncertainty in flux units,
+            ``sqrt(1 / sum_phi + (x - x_bar)^T M^{-1} (x - x_bar))`` (``inf`` where
+            ``count == 0``).
         intercept: ``(*S)`` inverse-variance weighted mean flux ``sum_psi / sum_phi``.
         slopes: ``(*S, D)`` fitted covariate slopes ``beta`` (zeros where ``count < min_count``).
         chi: ``(*S)`` exact algebraic reduced residual RMS ``sqrt(RSS / dof)``.
-        chi_trim: ``(*S)`` leave-worst-1-out outlier-immune reduced residual RMS (immune to
-            single-exposure cosmic rays / dead pixels without requiring a near-epoch split).
-        var_loo: ``(*S)`` analytical intercept estimation variance ``phi_e / sum_phi``.
-        var_leverage: ``(*S)`` analytical covariate leverage variance at ``x_e``.
+        chi_without_worst: ``(*S)`` smaller reduced residual RMS after dropping either the
+            highest-``z`` or lowest-``z`` exposure. Because it keeps the smaller of the two
+            drops, its expectation on pure unit Gaussian noise sits slightly below ``1.0``.
         mean_covariates: ``(*S, D)`` precision-weighted mean covariates ``x_bar``.
         count: ``(*S)`` int64 valid contributing exposure count.
+        snr: optional ``(*S)`` predicted matched-filter S/N ``flux * sqrt(precision)``,
+            populated only when ``precision`` is passed to :meth:`MatchedTrend.predict`.
+        relative_variance: optional ``(*S)`` dimensionless uncapped intercept variance ratio
+            ``precision / sum_phi`` (``inf`` where ``count == 0``), populated only when
+            ``precision`` is passed.
+        leverage_variance: optional ``(*S)`` dimensionless uncapped slope leverage variance
+            ratio ``precision * (x - x_bar)^T M^{-1} (x - x_bar)``, populated only when
+            ``precision`` is passed.
     """
 
     flux: Tensor
-    snr: Tensor
+    flux_error: Tensor
     intercept: Tensor
     slopes: Tensor
     chi: Tensor
-    chi_trim: Tensor
-    var_loo: Tensor
-    var_leverage: Tensor
+    chi_without_worst: Tensor
     mean_covariates: Tensor
     count: Tensor
+    snr: Tensor | None = None
+    relative_variance: Tensor | None = None
+    leverage_variance: Tensor | None = None
 
 
 def _solve_sym_small(mat: Tensor, rhs: Tensor) -> Tensor:
@@ -692,8 +670,8 @@ def _regression_solve_and_rss(
 
 
 @dataclass(frozen=True, eq=False)
-class MatchedRegressionSummary:
-    """Streaming float64 weighted linear regression over matched exposures with exact LOO.
+class MatchedTrend:
+    """Streaming float64 weighted linear flux trend over matched exposures with exact LOO.
 
     Accumulates exact normal-equation sufficient statistics for ``f_i = c + beta . x_i``
     with precision weights ``phi_i`` (e.g. ``x_i = [FWHM_i^2, ln(lambda_i / lambda_ref)]``
@@ -701,8 +679,8 @@ class MatchedRegressionSummary:
     storing individual exposures or subtracting any static sky).
 
     Also maintains exact top-2 max-``z`` and top-2 min-``z`` extreme exposures so
-    :meth:`predict` produces leave-worst-1-out outlier-immune scatter ``chi_trim`` in
-    O(1) memory with exact LOO via :meth:`without`.
+    :meth:`predict` produces leave-worst-1-out scatter ``chi_without_worst`` in O(1) memory
+    with exact LOO via :meth:`without`.
 
     Args:
         sum_phi: ``(*S)`` float64 sum of ``phi_i``.
@@ -739,8 +717,8 @@ class MatchedRegressionSummary:
         n_covariates: int,
         *,
         device: torch.device | str | None = None,
-    ) -> MatchedRegressionSummary:
-        """Create an empty float64 regression accumulator for spatial ``shape`` and ``D`` covariates."""
+    ) -> MatchedTrend:
+        """Create an empty float64 trend accumulator for spatial ``shape`` and ``D`` covariates."""
         if (
             isinstance(n_covariates, bool)
             or not isinstance(n_covariates, int)
@@ -779,9 +757,9 @@ class MatchedRegressionSummary:
             )
         return x
 
-    def accumulate_(
+    def update_(
         self, values: MatchedValues, covariates: Tensor | Sequence[float]
-    ) -> MatchedRegressionSummary:
+    ) -> MatchedTrend:
         """In-place streaming update adding one exposure's ``MatchedValues`` at ``covariates``."""
         x = self._as_cov_vec(covariates)
         ok = values.valid.to(device=self.sum_phi.device)
@@ -821,9 +799,9 @@ class MatchedRegressionSummary:
 
     def add(
         self, values: MatchedValues, covariates: Tensor | Sequence[float]
-    ) -> MatchedRegressionSummary:
-        """Return a new summary with ``values`` added at ``covariates``."""
-        out = MatchedRegressionSummary(
+    ) -> MatchedTrend:
+        """Return a new trend with ``values`` added at ``covariates``."""
+        out = MatchedTrend(
             sum_phi=self.sum_phi.clone(),
             sum_psi=self.sum_psi.clone(),
             sum_z2=self.sum_z2.clone(),
@@ -835,12 +813,12 @@ class MatchedRegressionSummary:
             ext_phi=None if self.ext_phi is None else self.ext_phi.clone(),
             ext_x=None if self.ext_x is None else self.ext_x.clone(),
         )
-        return out.accumulate_(values, covariates)
+        return out.update_(values, covariates)
 
     def without(
         self, values: MatchedValues, covariates: Tensor | Sequence[float]
-    ) -> MatchedRegressionSummary:
-        """Return a new summary with one exposure's ``values`` at ``covariates`` removed (exact LOO)."""
+    ) -> MatchedTrend:
+        """Return a new trend with one exposure's ``values`` at ``covariates`` removed (exact LOO)."""
         x = self._as_cov_vec(covariates)
         ok = values.valid.to(device=self.sum_phi.device)
         psi64 = torch.where(
@@ -861,7 +839,7 @@ class MatchedRegressionSummary:
             ext_psi, ext_phi, ext_x = _remove_from_extremes(
                 self.ext_psi, self.ext_phi, psi64, phi64, ok, ext_x=self.ext_x
             )
-        return MatchedRegressionSummary(
+        return MatchedTrend(
             sum_phi=(self.sum_phi - phi64).clamp(min=0.0),
             sum_psi=self.sum_psi - psi64,
             sum_z2=(self.sum_z2 - z2_64).clamp(min=0.0),
@@ -877,41 +855,51 @@ class MatchedRegressionSummary:
 
     def predict(
         self,
-        covariates_e: Tensor | Sequence[float],
-        sqrt_phi_e: Tensor,
+        covariates: Tensor | Sequence[float],
         *,
+        precision: Tensor | None = None,
         ridge: float | Sequence[float] = 0.002,
         min_count_for_slopes: int = 5,
         feature_scales: Tensor | Sequence[float] | None = None,
-        var_loo_cap: float = 10.0,
-        var_leverage_cap: float = 25.0,
-    ) -> MatchedRegressionPrediction:
-        """Predict flux, S/N, reduced chi, outlier-immune ``chi_trim``, and leverage variance at ``covariates_e``.
+    ) -> TrendPrediction:
+        """Predict flux, uncapped ``flux_error``, ``chi``, and ``chi_without_worst`` at ``covariates``.
 
         Uses a centered ridge solve on the non-intercept slopes ``beta`` so the intercept
         ``f_0`` is never shrunk and any constant covariate (e.g. single-band exposures with
         zero wavelength spread) automatically receives an exact zero slope.
+
+        Pass ``precision`` (the target exposure's matched inverse variance ``phi``) to also
+        compute predicted ``snr`` and dimensionless uncapped ``relative_variance`` and
+        ``leverage_variance``.
         """
         dev = self.sum_phi.device
         d_cov = self.n_covariates
-        xe = self._as_cov_vec(covariates_e)
-        sp_e = _to(sqrt_phi_e, dev, torch.float64)
+        xe = self._as_cov_vec(covariates)
+        phi_e = (
+            None
+            if precision is None
+            else _to(precision, dev, torch.float64).clamp(min=0.0)
+        )
 
         if not bool((self.count > 0).any()):
             sh = self.sum_phi.shape
             zeros = torch.zeros(sh, dtype=torch.float64, device=dev)
             ones = torch.ones(sh, dtype=torch.float64, device=dev)
-            return MatchedRegressionPrediction(
+            infs = torch.full(sh, float("inf"), dtype=torch.float64, device=dev)
+            return TrendPrediction(
                 flux=zeros,
-                snr=zeros,
+                flux_error=infs,
                 intercept=zeros,
                 slopes=torch.zeros((*sh, d_cov), dtype=torch.float64, device=dev),
                 chi=ones,
-                chi_trim=ones,
-                var_loo=ones,
-                var_leverage=zeros,
+                chi_without_worst=ones,
                 mean_covariates=xe.expand((*sh, d_cov)).clone(),
                 count=self.count,
+                snr=None if phi_e is None else torch.zeros_like(phi_e),
+                relative_variance=None
+                if phi_e is None
+                else torch.full_like(phi_e, float("inf")),
+                leverage_variance=None if phi_e is None else torch.zeros_like(phi_e),
             )
 
         ridge_t = _as_tensor(ridge, torch.float64, dev)
@@ -937,9 +925,8 @@ class MatchedRegressionSummary:
         xe_b = xe.expand((*self.sum_phi.shape, d_cov))
         dx = xe_b - x_bar
         f_pred = f0 + (beta * dx).sum(dim=-1)
-        z_pred = f_pred * sp_e
 
-        # Leave-worst-1-out outlier-immune chi_trim (exact algebraic downdate of max-z / min-z)
+        # Leave-worst-1-out scatter chi_without_worst (exact algebraic downdate of max-z / min-z)
         if (
             self.ext_psi is not None
             and self.ext_phi is not None
@@ -976,36 +963,49 @@ class MatchedRegressionSummary:
                 return chi_k
 
             chi_best = torch.minimum(_chi_without_slot(0), _chi_without_slot(2))
-            chi_trim = torch.where(
+            chi_without_worst = torch.where(
                 self.count >= 3,
                 torch.minimum(chi_best, chi),
                 torch.ones_like(chi),
             )
         else:
-            chi_trim = chi
+            chi_without_worst = chi
 
         sphi = torch.where(has, self.sum_phi, torch.ones_like(self.sum_phi))
-        phi_e = sp_e * sp_e
-        var_loo = torch.where(has, phi_e / sphi, torch.ones_like(phi_e)).clamp(
-            0.0, float(var_loo_cap)
-        )
         inv_dx = _solve_sym_small(mat_safe, dx)
         lev_quad = (dx * inv_dx).sum(dim=-1).clamp(min=0.0)
-        var_lev = torch.where(
-            has_slopes, phi_e * lev_quad, torch.zeros_like(phi_e)
-        ).clamp(0.0, float(var_leverage_cap))
+        flux_var = (1.0 / sphi) + torch.where(
+            has_slopes, lev_quad, torch.zeros_like(lev_quad)
+        )
+        flux_error = torch.where(
+            has,
+            torch.sqrt(flux_var.clamp(min=0.0)),
+            torch.full_like(flux_var, float("inf")),
+        )
 
-        return MatchedRegressionPrediction(
+        if phi_e is None:
+            snr = None
+            rel_var = None
+            lev_var = None
+        else:
+            snr = f_pred * torch.sqrt(phi_e)
+            rel_var = torch.where(
+                has, phi_e / sphi, torch.full_like(phi_e, float("inf"))
+            )
+            lev_var = torch.where(has_slopes, phi_e * lev_quad, torch.zeros_like(phi_e))
+
+        return TrendPrediction(
             flux=f_pred,
-            snr=z_pred,
+            flux_error=flux_error,
             intercept=f0,
             slopes=beta,
             chi=chi,
-            chi_trim=chi_trim,
-            var_loo=var_loo,
-            var_leverage=var_lev,
+            chi_without_worst=chi_without_worst,
             mean_covariates=x_bar,
             count=self.count,
+            snr=snr,
+            relative_variance=rel_var,
+            leverage_variance=lev_var,
         )
 
 
@@ -1434,22 +1434,195 @@ class MatchedExposure:
 
         return torch.cat(psi_chunks, dim=0), torch.cat(phi_chunks, dim=0)
 
+    def _eval_trailed(
+        self,
+        x: Tensor,
+        y: Tensor,
+        dx: Tensor,
+        dy: Tensor,
+        *,
+        step_px: float = 1.5,
+        order: int = 4,
+        chunk_size: int = 128,
+    ) -> MatchedValues:
+        """Exact native-pixel PSF-matched sums ``(psi, phi)`` along linear trails."""
+        dev = self.device
+        out_dtype = self.dtype
+
+        x_b, y_b, dx_b, dy_b = torch.broadcast_tensors(
+            _to(x, dev, torch.float64),
+            _to(y, dev, torch.float64),
+            _to(dx, dev, torch.float64),
+            _to(dy, dev, torch.float64),
+        )
+        out_shape = x_b.shape
+        xf = x_b.reshape(-1)
+        yf = y_b.reshape(-1)
+        dxf = dx_b.reshape(-1)
+        dyf = dy_b.reshape(-1)
+        n = int(xf.numel())
+
+        h, w = self.shape
+        half = self._half_nat
+        d_side = 2 * half + 1
+
+        x_min = xf - 0.5 * dxf.abs()
+        x_max = xf + 0.5 * dxf.abs()
+        y_min = yf - 0.5 * dyf.abs()
+        y_max = yf + 0.5 * dyf.abs()
+        inside = (
+            torch.isfinite(xf)
+            & torch.isfinite(yf)
+            & torch.isfinite(dxf)
+            & torch.isfinite(dyf)
+            & (x_max >= 0.0)
+            & (x_min <= float(w - 1))
+            & (y_max >= 0.0)
+            & (y_min <= float(h - 1))
+        )
+
+        if n == 0 or not bool(inside.any()):
+            zeros = torch.zeros(out_shape, dtype=out_dtype, device=dev)
+            return MatchedValues(zeros, zeros, inside.reshape(out_shape))
+
+        xi = xf[inside]
+        yi = yf[inside]
+        dxi = dxf[inside]
+        dyi = dyf[inside]
+        n_in = int(xi.numel())
+
+        offs = torch.arange(-half, half + 1, device=dev)
+        oy, ox = torch.meshgrid(offs, offs, indexing="ij")
+        r_pad = F.pad(self._r.to(torch.float64), (half, half, half, half))
+        w_pad = F.pad(self._w.to(torch.float64), (half, half, half, half))
+        h_pad, w_pad_dim = r_pad.shape
+        r_flat = r_pad.reshape(-1)
+        w_flat = w_pad.reshape(-1)
+
+        psi_chunks: list[Tensor] = []
+        phi_chunks: list[Tensor] = []
+
+        for i0 in range(0, n_in, max(1, int(chunk_size))):
+            i1 = min(n_in, i0 + max(1, int(chunk_size)))
+            xc = xi[i0:i1]
+            yc = yi[i0:i1]
+            dxc = dxi[i0:i1]
+            dyc = dyi[i0:i1]
+            m = i1 - i0
+
+            lengths = torch.hypot(dxc.detach(), dyc.detach())
+            max_len = float(lengths.max().item())
+            u, qw = _trail_quadrature(
+                max_len, step_px=step_px, order=order, device=dev, dtype=torch.float64
+            )
+            k_quad = int(u.numel())
+
+            xk = xc[:, None] + u[None, :] * dxc[:, None]
+            yk = yc[:, None] + u[None, :] * dyc[:, None]
+            h_stamps, ixk, iyk = self._eval_psf_stamps(
+                xk.reshape(-1), yk.reshape(-1), half=half
+            )
+            h_stamps = h_stamps.reshape(m, k_quad, d_side, d_side)
+            ixk = ixk.reshape(m, k_quad)
+            iyk = iyk.reshape(m, k_quad)
+
+            wh = h_stamps * qw[None, :, None, None]
+
+            bx0 = ixk.min(dim=1).values - half
+            by0 = iyk.min(dim=1).values - half
+            bx1 = ixk.max(dim=1).values + half
+            by1 = iyk.max(dim=1).values + half
+            box_w = int((bx1 - bx0 + 1).max().item())
+            box_h = int((by1 - by0 + 1).max().item())
+
+            local_x = (ixk - bx0[:, None])[:, :, None, None] + ox[None, None, :, :]
+            local_y = (iyk - by0[:, None])[:, :, None, None] + oy[None, None, :, :]
+            local_flat = (local_y * box_w + local_x).reshape(m, -1)
+
+            canvas = torch.zeros((m, box_h * box_w), dtype=torch.float64, device=dev)
+            canvas = canvas.scatter_add(1, local_flat, wh.reshape(m, -1)).reshape(
+                m, box_h, box_w
+            )
+
+            gy = by0[:, None] + torch.arange(box_h, device=dev)[None, :] + half
+            gx = bx0[:, None] + torch.arange(box_w, device=dev)[None, :] + half
+            in_p = (
+                (gy >= 0)[:, :, None]
+                & (gy < h_pad)[:, :, None]
+                & (gx >= 0)[:, None, :]
+                & (gx < w_pad_dim)[:, None, :]
+            )
+            g_flat = (
+                gy.clamp(0, h_pad - 1)[:, :, None] * w_pad_dim
+                + gx.clamp(0, w_pad_dim - 1)[:, None, :]
+            )
+            r_box = torch.where(in_p, r_flat[g_flat], 0.0)
+            w_box = torch.where(in_p, w_flat[g_flat], 0.0)
+
+            psi_chunks.append((canvas * r_box).sum(dim=(-2, -1)))
+            phi_chunks.append(
+                (canvas * canvas * w_box).sum(dim=(-2, -1)).clamp(min=0.0)
+            )
+
+        psi = torch.zeros(n, dtype=torch.float64, device=dev)
+        phi = torch.zeros(n, dtype=torch.float64, device=dev)
+        psi[inside] = torch.cat(psi_chunks, dim=0)
+        phi[inside] = torch.cat(phi_chunks, dim=0)
+        return MatchedValues(
+            psi=psi.to(out_dtype).reshape(out_shape),
+            phi=phi.to(out_dtype).reshape(out_shape),
+            inside=inside.reshape(out_shape),
+        )
+
     def at(
         self,
         x: Tensor,
         y: Tensor,
         *,
+        dx: Tensor | None = None,
+        dy: Tensor | None = None,
         mode: Literal["auto", "map", "direct"] = "auto",
+        step_px: float = 1.5,
+        order: int = 4,
+        chunk_size: int = 128,
     ) -> MatchedValues:
-        """Evaluate matched values ``(psi, phi)`` at detector pixel positions ``(x, y)``.
+        """Evaluate matched values ``(psi, phi)`` at detector positions ``(x, y)`` or trails.
 
         Args:
             x: ``(*S,)`` column coordinates (0-indexed pixel centres).
             y: ``(*S,)`` row coordinates.
+            dx: optional ``(*S,)`` full-exposure column displacement for trailed sources.
+            dy: optional ``(*S,)`` full-exposure row displacement for trailed sources.
             mode: ``"auto"`` uses cached maps (or builds them if querying more than
-                ``4096`` points) and direct evaluation for small query counts; ``"map"``
-                forces map mode; ``"direct"`` forces direct native-pixel evaluation.
+                ``4096`` points) and direct evaluation for small query counts or trails;
+                ``"map"`` forces map mode (points only); ``"direct"`` forces direct
+                native-pixel evaluation.
+            step_px: maximum Gauss-Legendre segment length (native pixels) when trailed.
+            order: Gauss-Legendre quadrature order per segment when trailed.
+            chunk_size: number of trails processed per chunk when trailed.
         """
+        if dx is not None or dy is not None:
+            if mode == "map":
+                raise ValueError(
+                    "mode='map' is not supported for trailed queries (dx/dy); "
+                    "use mode='auto' or 'direct'"
+                )
+            if mode not in ("auto", "direct"):
+                raise ValueError(
+                    f"unknown mode {mode!r}; expected 'auto', 'map', or 'direct'"
+                )
+            dx_use = torch.zeros_like(x) if dx is None else dx
+            dy_use = torch.zeros_like(y) if dy is None else dy
+            return self._eval_trailed(
+                x,
+                y,
+                dx_use,
+                dy_use,
+                step_px=step_px,
+                order=order,
+                chunk_size=chunk_size,
+            )
+
         if x.shape != y.shape:
             raise ValueError("x and y must have the same shape")
         orig_shape = x.shape
@@ -1542,7 +1715,7 @@ class MatchedExposure:
             h_stamp = torch.einsum("nq,nqyx->nyx", c, hq)
         return h_stamp, ix, iy
 
-    def psf_shape_metrics(
+    def source_shape(
         self,
         x: Tensor,
         y: Tensor,
@@ -1555,13 +1728,13 @@ class MatchedExposure:
         step_px: float = 1.5,
         order: int = 4,
         chunk_size: int = 128,
-    ) -> PSFShapeMetrics:
-        """Evaluate native-pixel 2D PSF-shape consistency metrics at positions ``(x, y)``.
+    ) -> SourceShape:
+        """Evaluate native-pixel 2D shape diagnostics at point or trail positions ``(x, y)``.
 
         Reads a small native-pixel stamp around each point or trailed path ``(x, y, dx, dy)``,
         subtracts any optional LOO ``static_stamp`` plus the point/trailed PSF ``flux * h``,
-        and returns exact reduced PSF-shape ``chi2_red``, scale-invariant ``sharpness``,
-        orthogonalized ``dipole_snr``, and mask-safe centroid offset ``(dx_centroid, dy_centroid)``.
+        and returns exact ``reduced_chi2``, scale-invariant ``sharpness``, orthogonalized
+        ``dipole_snr``, and mask-safe centroid offset ``(dx, dy, offset)``.
         """
         dev = self.device
         out_dtype = self.dtype
@@ -1632,20 +1805,24 @@ class MatchedExposure:
         npix_out = torch.zeros(n, dtype=torch.int64, device=dev)
 
         if n == 0 or not bool(inside.any()):
-            return PSFShapeMetrics(
+            in_out = inside.reshape(out_shape)
+            return SourceShape(
                 chi2=chi2_out.to(out_dtype).reshape(out_shape),
                 dof=dof_out.reshape(out_shape),
-                chi2_red=chi2_red_out.to(out_dtype).reshape(out_shape),
+                reduced_chi2=chi2_red_out.to(out_dtype).reshape(out_shape),
                 sharpness=sharp_out.to(out_dtype).reshape(out_shape),
                 dipole_snr=dip_out.to(out_dtype).reshape(out_shape),
-                dx_centroid=dxc_out.to(out_dtype).reshape(out_shape),
-                dy_centroid=dyc_out.to(out_dtype).reshape(out_shape),
-                centroid_offset_px=torch.zeros(out_shape, dtype=out_dtype, device=dev),
-                psi=psi_out.to(out_dtype).reshape(out_shape),
-                phi=phi_out.to(out_dtype).reshape(out_shape),
+                dx=dxc_out.to(out_dtype).reshape(out_shape),
+                dy=dyc_out.to(out_dtype).reshape(out_shape),
+                offset=torch.zeros(out_shape, dtype=out_dtype, device=dev),
+                values=MatchedValues(
+                    psi=psi_out.to(out_dtype).reshape(out_shape),
+                    phi=phi_out.to(out_dtype).reshape(out_shape),
+                    inside=in_out,
+                ),
                 flux=flux_out.to(out_dtype).reshape(out_shape),
                 n_pixels=npix_out.reshape(out_shape),
-                inside=inside.reshape(out_shape),
+                inside=in_out,
             )
 
         static_flat: Tensor | None = None
@@ -1688,8 +1865,8 @@ class MatchedExposure:
 
             lengths = torch.hypot(dxc.detach(), dyc.detach())
             max_len = float(lengths.max().item())
-            u, qw = _gauss_legendre_nodes(
-                max_len, step_px=step_px, order=order, device=dev
+            u, qw = _trail_quadrature(
+                max_len, step_px=step_px, order=order, device=dev, dtype=torch.float64
             )
             k_quad = int(u.numel())
 
@@ -1832,20 +2009,24 @@ class MatchedExposure:
             npix_out[sel] = npix_c
 
         offset_out = torch.hypot(dxc_out, dyc_out)
-        return PSFShapeMetrics(
+        in_out = inside.reshape(out_shape)
+        return SourceShape(
             chi2=chi2_out.to(out_dtype).reshape(out_shape),
             dof=dof_out.reshape(out_shape),
-            chi2_red=chi2_red_out.to(out_dtype).reshape(out_shape),
+            reduced_chi2=chi2_red_out.to(out_dtype).reshape(out_shape),
             sharpness=sharp_out.to(out_dtype).reshape(out_shape),
             dipole_snr=dip_out.to(out_dtype).reshape(out_shape),
-            dx_centroid=dxc_out.to(out_dtype).reshape(out_shape),
-            dy_centroid=dyc_out.to(out_dtype).reshape(out_shape),
-            centroid_offset_px=offset_out.to(out_dtype).reshape(out_shape),
-            psi=psi_out.to(out_dtype).reshape(out_shape),
-            phi=phi_out.to(out_dtype).reshape(out_shape),
+            dx=dxc_out.to(out_dtype).reshape(out_shape),
+            dy=dyc_out.to(out_dtype).reshape(out_shape),
+            offset=offset_out.to(out_dtype).reshape(out_shape),
+            values=MatchedValues(
+                psi=psi_out.to(out_dtype).reshape(out_shape),
+                phi=phi_out.to(out_dtype).reshape(out_shape),
+                inside=in_out,
+            ),
             flux=flux_out.to(out_dtype).reshape(out_shape),
             n_pixels=npix_out.reshape(out_shape),
-            inside=inside.reshape(out_shape),
+            inside=in_out,
         )
 
     def at_sky(
@@ -1866,7 +2047,7 @@ class MatchedExposure:
         return self.at(x, y, mode=mode)
 
 
-def psf_shape_metrics(
+def source_shape(
     exposure: MatchedExposure | Exposure,
     x: Tensor,
     y: Tensor,
@@ -1880,14 +2061,14 @@ def psf_shape_metrics(
     step_px: float = 1.5,
     order: int = 4,
     chunk_size: int = 128,
-) -> PSFShapeMetrics:
-    """Evaluate native-pixel 2D PSF-shape metrics on a :class:`MatchedExposure` or :class:`Exposure`."""
+) -> SourceShape:
+    """Evaluate native-pixel 2D shape diagnostics on a :class:`MatchedExposure` or :class:`Exposure`."""
     me = (
         exposure
         if isinstance(exposure, MatchedExposure)
         else MatchedExposure.from_exposure(exposure, background=background)
     )
-    return me.psf_shape_metrics(
+    return me.source_shape(
         x,
         y,
         dx=dx,
@@ -1908,12 +2089,17 @@ def matched_values(
     x: Tensor,
     y: Tensor,
     *,
+    dx: Tensor | None = None,
+    dy: Tensor | None = None,
     background: Tensor | float = 0.0,
     mask: Tensor | None = None,
     mode: Literal["auto", "map", "direct"] = "auto",
     oversample: int | None = None,
+    step_px: float = 1.5,
+    order: int = 4,
+    chunk_size: int = 128,
 ) -> MatchedValues:
-    """One-shot PSF-matched sums ``(psi, phi)`` at detector positions ``(x, y)``."""
+    """One-shot PSF-matched sums ``(psi, phi)`` at detector positions ``(x, y)`` or trails."""
     me = MatchedExposure(
         data=data,
         variance=variance,
@@ -1922,7 +2108,16 @@ def matched_values(
         mask=mask,
         oversample=oversample,
     )
-    return me.at(x, y, mode=mode)
+    return me.at(
+        x,
+        y,
+        dx=dx,
+        dy=dy,
+        mode=mode,
+        step_px=step_px,
+        order=order,
+        chunk_size=chunk_size,
+    )
 
 
 def _as_matched(exp: MatchedExposure | Exposure) -> MatchedExposure:

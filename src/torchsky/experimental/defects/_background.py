@@ -323,9 +323,7 @@ _AMPLIFIER_CARDS = ("DSEC", "TSEC", "AMPSEC")
 _BIAS_CARDS = ("BIASSEC", "BSEC")
 
 
-def parse_fits_section(
-    section: str, shape: tuple[int, int]
-) -> tuple[int, int, int, int]:
+def _parse_section(section: str, shape: tuple[int, int]) -> tuple[int, int, int, int]:
     """Parse an IRAF/FITS 1-indexed inclusive section string ``'[x1:x2,y1:y2]'``.
 
     Handles optional whitespace and reversed axis ordering (e.g. ``'[2080:33,4612:1]'``),
@@ -371,35 +369,41 @@ def _matching_sections(
     return [v for _, v in found]
 
 
-def parse_datasec_mask(
+def illuminated_mask(
     shape: tuple[int, int],
     header: Mapping[str, Any] | None = None,
     *,
     section: str | Sequence[str] | None = None,
-    border_px: int = 0,
-    border_fwhm: float = 0.0,
-    fwhm_px: float = 0.0,
+    margin: int = 0,
     device: torch.device | str | None = None,
 ) -> Tensor:
-    """Boolean ``(H, W)`` mask of illuminated detector pixels from FITS ``DATASEC``/``TRIMSEC``.
+    """Boolean ``(H, W)`` mask of illuminated detector pixels from header data/overscan sections.
 
-    Pixels outside the illuminated data section(s), inside any ``BIASSEC``/``BSEC*`` overscan
-    region, or within ``guard = max(border_px, ceil(border_fwhm * fwhm_px))`` pixels of an
-    unilluminated boundary are set to ``False`` so matched filters never convolve overscan
-    steps.
+    Pixels outside the illuminated data section(s) (``DATASEC``/``TRIMSEC`` or amplifier
+    ``DSEC*``/``TSEC*``), inside any ``BIASSEC``/``BSEC*`` overscan region, or within
+    ``margin`` pixels of an unilluminated boundary are set to ``False`` so matched filters
+    never convolve overscan steps.
 
-    When ``header`` contains neither ``DATASEC``/``TRIMSEC`` nor amplifier ``DSEC*``/``TSEC*``
-    cards (e.g. an already-trimmed archive image), the full ``(H, W)`` detector is treated as
-    illuminated and only the ``guard`` margin around detector edges is trimmed.
+    When ``header`` contains no data-section cards (e.g. an already-trimmed archive image),
+    the full ``(H, W)`` detector is treated as illuminated and only the ``margin`` around
+    detector edges is trimmed.
+
+    Args:
+        shape: ``(H, W)`` detector image shape.
+        header: optional FITS header mapping.
+        section: explicit FITS section string(s) ``'[x1:x2,y1:y2]'`` overriding ``header``.
+        margin: number of pixels to erode inward from every unilluminated boundary (default ``0``).
+        device: target tensor device.
+
+    Returns:
+        Boolean ``(H, W)`` mask, ``True`` for illuminated pixels outside ``margin``.
     """
     h, w = int(shape[0]), int(shape[1])
     if h <= 0 or w <= 0:
         raise ValueError(f"shape must be positive, got {shape}")
-    if border_px < 0 or border_fwhm < 0.0 or fwhm_px < 0.0:
-        raise ValueError("border_px, border_fwhm, and fwhm_px must be non-negative")
+    if isinstance(margin, bool) or not isinstance(margin, int) or margin < 0:
+        raise ValueError(f"margin must be a non-negative integer, got {margin!r}")
     dev = torch.device(device) if device is not None else torch.device("cpu")
-
-    guard = max(int(border_px), int(math.ceil(float(border_fwhm) * float(fwhm_px))))
 
     if section is not None:
         sec_list = [section] if isinstance(section, str) else list(section)
@@ -407,7 +411,7 @@ def parse_datasec_mask(
             raise ValueError("section sequence must be non-empty")
         mask = torch.zeros((h, w), dtype=torch.bool, device=dev)
         for s in sec_list:
-            y0, y1, x0, x1 = parse_fits_section(s, (h, w))
+            y0, y1, x0, x1 = _parse_section(s, (h, w))
             if y1 > y0 and x1 > x0:
                 mask[y0:y1, x0:x1] = True
     elif header is not None:
@@ -416,7 +420,7 @@ def parse_datasec_mask(
         for key in ("DATASEC", "TRIMSEC"):
             val = upper.get(key)
             if _is_nonempty_section(val):
-                primary_boxes.append(parse_fits_section(str(val), (h, w)))
+                primary_boxes.append(_parse_section(str(val), (h, w)))
         if primary_boxes:
             y0 = max(b[0] for b in primary_boxes)
             y1 = min(b[1] for b in primary_boxes)
@@ -430,33 +434,33 @@ def parse_datasec_mask(
             if amp_secs:
                 mask = torch.zeros((h, w), dtype=torch.bool, device=dev)
                 for s in amp_secs:
-                    y0, y1, x0, x1 = parse_fits_section(s, (h, w))
+                    y0, y1, x0, x1 = _parse_section(s, (h, w))
                     if y1 > y0 and x1 > x0:
                         mask[y0:y1, x0:x1] = True
             else:
                 mask = torch.ones((h, w), dtype=torch.bool, device=dev)
         for bsec in _matching_sections(upper, _BIAS_CARDS):
-            by0, by1, bx0, bx1 = parse_fits_section(bsec, (h, w))
+            by0, by1, bx0, bx1 = _parse_section(bsec, (h, w))
             if by1 > by0 and bx1 > bx0:
                 mask[by0:by1, bx0:bx1] = False
     else:
         mask = torch.ones((h, w), dtype=torch.bool, device=dev)
 
-    if guard > 0:
+    if margin > 0:
         # Exact O(H * W) separable Chebyshev box erosion via 1D prefix sums: a pixel stays
-        # True iff every pixel within Chebyshev distance `guard` (treating out-of-bounds as
-        # False) is True. Bit-exact to 2D (2*guard+1)^2 box erosion in O(1) ops per pixel.
-        k = 2 * guard + 1
-        bad_h = F.pad((~mask).to(torch.int32), (guard, guard), value=1)
+        # True iff every pixel within Chebyshev distance `margin` (treating out-of-bounds as
+        # False) is True. Bit-exact to 2D (2*margin+1)^2 box erosion in O(1) ops per pixel.
+        k = 2 * margin + 1
+        bad_h = F.pad((~mask).to(torch.int32), (margin, margin), value=1)
         cs_h = F.pad(bad_h.cumsum(dim=1), (1, 0), value=0)
         ok_h = (cs_h[:, k:] - cs_h[:, :-k]) == 0
-        bad_v = F.pad((~ok_h).to(torch.int32), (0, 0, guard, guard), value=1)
+        bad_v = F.pad((~ok_h).to(torch.int32), (0, 0, margin, margin), value=1)
         cs_v = F.pad(bad_v.cumsum(dim=0), (0, 0, 1, 0), value=0)
         mask = (cs_v[k:, :] - cs_v[:-k, :]) == 0
     return mask
 
 
-def parse_amplifier_spans(
+def _amplifiers_from_header(
     shape: tuple[int, int],
     header: Mapping[str, Any] | None = None,
     *,
@@ -479,7 +483,7 @@ def parse_amplifier_spans(
     for prefix in _AMPLIFIER_CARDS:
         secs = _matching_sections(upper, (prefix,))
         if len(secs) >= 2:
-            boxes = [parse_fits_section(s, (h, w)) for s in secs]
+            boxes = [_parse_section(s, (h, w)) for s in secs]
             # Collect unique column intervals (handling vertical splits with shared x-range)
             x_ranges = sorted({(b[2], b[3]) for b in boxes if b[3] > b[2]})
             if len(x_ranges) >= 2:
@@ -557,7 +561,7 @@ def _clipped_variance_cells(ranked: Tensor) -> Tensor:
     return torch.where(known, middle, torch.nan)
 
 
-def source_free_variance(
+def background_variance(
     variance: Tensor,
     *,
     mask: Tensor | None = None,
@@ -566,14 +570,15 @@ def source_free_variance(
     stride: int = 2,
     smooth: bool = True,
 ) -> Tensor:
-    """Reconstruct smooth, strictly source-free background variance from an archive ``VARIANCE`` plane.
+    """Reconstruct smooth background + readout variance from an archive ``VARIANCE`` plane.
 
     Pre-calibrated survey archives (Rubin/LSST, Euclid, HSC, JWST) include each pixel's own
-    source Poisson counts in ``VARIANCE``. Using that variance directly leaks source flux into
-    matched-filter denominators and biases photometry. This helper estimates the smooth
-    background + readout variance per amplifier in ``cell x cell`` blocks via asymmetric
-    upper-clipped medians (rejecting bright-star Poisson spikes cleanly) followed by 3x3
-    cell-median regularization and smooth per-amplifier interpolation.
+    source Poisson counts in ``VARIANCE`` alongside the sky background and detector read noise.
+    Using that total variance directly leaks source flux into matched-filter denominators and
+    biases photometry. This helper estimates the smooth background + read-noise variance per
+    amplifier in ``cell x cell`` blocks via asymmetric upper-clipped medians (rejecting
+    bright-star Poisson spikes) followed by 3x3 cell-median regularization and smooth
+    per-amplifier interpolation.
 
     Args:
         variance: ``(H, W)`` archive variance map (floating-point).
@@ -585,7 +590,7 @@ def source_free_variance(
             amplifier; otherwise use nearest-cell values.
 
     Returns:
-        ``(H, W)`` smooth source-free background variance matching ``variance.dtype`` and device.
+        ``(H, W)`` smooth background + read-noise variance matching ``variance.dtype`` and device.
     """
     if variance.ndim != 2 or not variance.is_floating_point():
         raise ValueError("variance must be a 2D floating-point tensor")
