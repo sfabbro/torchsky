@@ -9,9 +9,9 @@ pixels under them. :func:`find_defects_many` takes several images, and searches 
 side if they are on a GPU. :func:`link_trails` follows the trails across the detectors of a
 camera. :func:`measure_crosstalk` finds the amplifiers that show copies of the bright stars
 of others, and :func:`crosstalk_light` tells :func:`find_defects` what that adds to each
-detector. :func:`measure_ghosts` finds the discs that a camera reflects around bright stars, and
-:func:`ghost_light` how bright they are on an exposure, both from what :func:`ghost_field`
-gathers. The flat field that the image was divided by may be given as well. It shows bad
+detector. :func:`measure_ghosts` finds the discs that a camera reflects around bright stars, with
+the shadows of the telescope in them, and :func:`ghost_light` how bright they are on an exposure,
+both from what :func:`ghost_field` gathers. The flat field that the image was divided by may be given as well. It shows bad
 pixels, and how noisy each pixel is where the field is shaded. :func:`calibration_files`
 reads its name in the header.
 
@@ -33,7 +33,8 @@ galaxies. It must carry light over at least half of the chord that it cuts from 
 and all limits rise with the level that random chords reach on the same image. Crosstalk is
 found by votes as well: each place where one amplifier is bright has one, of bounded size, on
 whether another one shows it. And ghosts are the sharp steps of light that lie at the same radius
-around many bright stars. Whatever is smooth is left to the stars.
+around many bright stars. Each is a picture of the mirror out of focus, so what is dark in all of
+them is the shadow of the telescope. Whatever is smooth is left to the stars.
 
 **Conventions.** Positions are 0-indexed pixel centres, ``x`` along columns and ``y`` along
 rows. A mask is ``True`` for values to use. Brightness of a line is in units of the noise of

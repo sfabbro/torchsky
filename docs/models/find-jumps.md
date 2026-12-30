@@ -273,6 +273,15 @@ Seconds for one integration, on one core:
 So a whole detector of Roman takes four minutes on one core. On MIRI's long ramps `find_jumps` takes three to
 nine times as long as the pipeline.
 
+A GPU is 30 to 50 times as fast as four cores, with the same answer: of made-up ramps like these no pixel had
+another quality bit, and no rate or variance differed by a thousandth.
+
+| | An H100 at CANFAR | Four CPU cores | Memory of the GPU |
+|---|---|---|---|
+| 2048 × 2048 pixels, 5 groups, as JWST | 0.16 s | 7.5 s | 2.6 GB |
+| 2048 × 2048 pixels, 8 groups, as JWST | 0.30 s | 10.5 s | 4.5 GB |
+| 1024 × 2048 pixels, 15 groups, as Roman | 0.42 s | 12.2 s | 4.5 GB |
+
 ## Limits
 
 - **Where it was tried.** NIRCam, NIRISS and MIRI's imager on JWST, WFC3 on Hubble, and simulated ramps of
