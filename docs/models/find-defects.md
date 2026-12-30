@@ -374,8 +374,11 @@ The pixels of a ghost have the bit `GHOST` and keep their weight. What the ghost
 tool that rather leaves these pixels out finds them by their bit.
 
 Measure the circles of a filter on whole exposures with bright stars, each divided by its flat
-field. No guess is needed. Keep the result as a table: it belongs to the filter and the camera,
-and is good for years.
+field. No guess is needed. Use at least two of them, because one with few ghosts is not enough:
+849647p, on which three stars have a clear ghost, alone gives a widest circle of 958 ± 5 pixels,
+and one of 453 pixels that should not be there. With a second exposure, whichever of two, the
+first is 948 or 949 ± 1 and the other is gone. Keep the result as a table: it belongs to the
+filter and the camera, and is good for years.
 
 ```python
 # fragment: lists with one entry per detector of an exposure; `exposures` holds some with one filter
