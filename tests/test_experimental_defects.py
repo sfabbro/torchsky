@@ -617,6 +617,38 @@ def test_two_bright_rows_are_no_trail(above, below):
     assert flagged(found, QualityBit.BAD_PIXEL)[400].all()
 
 
+def test_the_spike_of_a_star_with_a_masked_core_is_no_trail():
+    """Its full wells tell that it is one, and a mask often leaves them out."""
+    y, x = grid()
+    well = star(300.0, 400.0, 3e6, 3.9, x)
+    away = (y - 400) - 0.6 * (x - 300)
+    spike = 4e4 * NOISE / (400 + (x - 300) ** 2) * torch.exp(-((away / 2.5) ** 2))
+    image = expose(well + spike + stars(40, 8), 8)
+    core = (x - 300) ** 2 + (y - 400) ** 2 < 100
+    assert image[~core].max() < 0.9 * FULL
+    found = find_defects(image, Detector(GAIN, FULL), mask=~core)
+    assert [line.kind for line in found.lines] == ["spike"]
+
+
+def striped(seed: int, strength: float) -> torch.Tensor:
+    """Every row is off by itself, and a little like its neighbours."""
+    rows = torch.randn(ROWS + 4, generator=draw(100 + seed)).unfold(0, 5, 1).sum(1)
+    return strength * NOISE * rows[:, None] / math.sqrt(5)
+
+
+@pytest.mark.parametrize("seed", [1, 3])
+def test_stripes_of_the_readout_are_no_trail(seed):
+    image = expose(stars(40, seed), seed) + striped(seed, 0.6)
+    assert not find_defects(image, Detector(GAIN, FULL)).trails
+
+
+def test_a_trail_along_the_rows_is_found_between_stripes():
+    line = trail(6.0, (0.0, 400.0), (COLUMNS - 1.0, 410.0), 5.0)
+    image = expose(stars(40, 1) + line, 1) + striped(1, 0.6)
+    (found,) = find_defects(image, Detector(GAIN, FULL)).trails
+    assert off_line(found, (0.0, 400.0), (COLUMNS - 1.0, 410.0)) < 1
+
+
 # ------------------------------------------------------------------ trails along the axes
 @pytest.mark.parametrize("climb", [0.0, 5.0, 25.0])
 def test_a_trail_along_the_rows_keeps_its_light(climb):
@@ -1939,6 +1971,18 @@ def test_a_small_image_shows_its_bad_columns_and_no_others():
     quiet[0, :, 33] -= 3.0
     flagged_, _ = bad_columns(quiet[0], torch.ones_like(quiet[0]), 4.0)
     assert flagged_[:, 33].all() and flagged_.sum() == 160
+
+
+@pytest.mark.parametrize("strength", [0.2, 0.5])
+def test_only_the_worst_of_many_columns_is_flagged(strength):
+    """The others are good once their offset is taken into account."""
+    columns = strength * NOISE * torch.randn(COLUMNS, generator=draw(200))
+    columns[77] = 5 * NOISE
+    image = expose(stars(40, 5), 5) + columns
+    found = find_defects(image, DETECTOR, trails=False)
+    bad = flagged(found, QualityBit.BAD_PIXEL)
+    assert bad[:, 77].all() and bad.sum() < 1.1 * ROWS
+    assert sum(column.flagged for column in found.columns) == 1 < len(found.columns)
 
 
 def test_a_dark_column_and_a_dark_row_are_flagged_as_a_whole():

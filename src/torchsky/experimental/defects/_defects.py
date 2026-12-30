@@ -25,13 +25,13 @@ from ._background import (
 )
 from ._crosstalk import CrosstalkLight
 from ._detector import (
-    FLAGGED,
     SAMPLED,
     Column,
     bad_columns,
     bleeding,
     bounded,
     dead_pixels,
+    hidden_wells,
     row_offsets,
     sharper_than_stars,
     star_width,
@@ -405,7 +405,7 @@ class Defects:
         return changed
 
     def _faint_columns(self) -> list[Column]:
-        return [c for c in self.columns if abs(c.level) <= FLAGGED]
+        return [c for c in self.columns if not c.flagged]
 
 
 @lru_cache(maxsize=4)
@@ -591,6 +591,9 @@ def _steps(
     # Rules. The pixels of a dark column or row tell on it, so dead ones go last.
     wells = full & good
     bleeds = bleeding(wells, residual)
+    cores = wells  # the full wells, seen or not, of the stars that have spikes
+    if mask is not None:
+        cores = wells | hidden_wells(~mask, residual)
     sure = torch.ones_like(good)
     if crosstalk is not None:
         sure[place] = crosstalk.variance.sqrt() < _VISIBLE * background.noise()[place]
@@ -614,13 +617,13 @@ def _steps(
         for line in lines:
             take_out(line, weight, apart)
         known = weight.masked_fill(dead, 0.0)
-        along = find_column_trails(residual, bent, known, stars=fwhm, wells=wells)
+        along = find_column_trails(residual, bent, known, stars=fwhm, wells=cores)
         along = shadows.told(along)
         for line in along:
             take_out(line, weight, known)
         lines += along
         along = find_cut_trails(
-            residual, bent, known, amplifiers, columns=True, stars=fwhm, wells=wells
+            residual, bent, known, amplifiers, columns=True, stars=fwhm, wells=cores
         )
         along = shadows.told(along)
         for line in along:
@@ -630,13 +633,13 @@ def _steps(
     off, columns = bad_columns(bent * weight, weight, width)
     if trails:
         known = weight.masked_fill(off | dead, 0.0)
-        along = find_row_trails(residual, bent, known, stars=fwhm, wells=wells)
+        along = find_row_trails(residual, bent, known, stars=fwhm, wells=cores)
         along = shadows.told(along)
         for line in along:
             take_out(line, weight, known)
         lines += along
         along = find_cut_trails(
-            residual, bent, known, amplifiers, columns=False, stars=fwhm, wells=wells
+            residual, bent, known, amplifiers, columns=False, stars=fwhm, wells=cores
         )
         along = shadows.told(along)
         for line in along:
@@ -676,7 +679,7 @@ def _steps(
             return residual
 
         residual = levelled(residual)
-        lines = yield Search(residual, weight, amplifiers, fwhm, wells, lines, shadows)
+        lines = yield Search(residual, weight, amplifiers, fwhm, cores, lines, shadows)
         # A flare may fill the wells on a short part of the chord.
         flares = [line.kind == "trail" and fills_wells(wells, line) for line in lines]
         if any(flares):

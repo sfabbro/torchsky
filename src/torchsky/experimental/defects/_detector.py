@@ -21,11 +21,17 @@ from ._background import Amplifiers
 FWHM = math.sqrt(8 * math.log(2))
 
 # A column offset above this many units of the noise is flagged. Below it the values are
-# still good once the offset is taken into account, so it is only written down.
-FLAGGED = 0.4
+# still good once the offset is taken into account, so it is only written down. Where many
+# columns are off, as on a bright sky with a flat that is not exact, none is worse than the
+# others up to so many times the scatter of all.
+FLAGGED, _PATTERN = 0.4, 4.0
 
 # Bleeds: a pixel this far above the sky, beside a full well, belongs to its bleed.
 _BLEED = 8.0
+
+# The light beside the full wells of a star that a mask leaves out is brighter than this, in
+# units of the noise.
+_HIDDEN = 20.0
 
 # A pixel this far below those around it has lost its light: no source is darker than the
 # sky, and no noise reaches so far. The pixels around it are taken in eight directions at
@@ -112,6 +118,33 @@ def bleeding(core: Tensor, residual: Tensor) -> Tensor:
 
 
 # ------------------------------------------------------------------ dead pixels
+def hidden_wells(hidden: Tensor, residual: Tensor) -> Tensor:
+    """What a mask leaves out in the middle of bright light. The full wells of a star are
+    often left out so, and the spikes of the star are then all that is seen of it.
+
+    Args:
+        hidden: ``(H, W)`` Boolean, ``True`` for a pixel that is left out.
+        residual: ``(H, W)`` data minus sky, in units of the noise.
+
+    Returns:
+        ``(H, W)`` Boolean, ``True`` for a pixel that is left out and has bright light on both
+        sides along its row.
+    """
+    found = torch.zeros_like(hidden)
+    rows = torch.nonzero(hidden.any(1))[:, 0]
+    if not len(rows):
+        return found
+    gone, light = hidden[rows], F.pad(residual[rows], (1, 1))
+    place = torch.arange(1, hidden.shape[1] + 1, device=hidden.device).expand_as(gone)
+    before = torch.where(gone, 0, place).cummax(1).values
+    after = (
+        torch.where(gone, hidden.shape[1] + 1, place).flip(1).cummin(1).values.flip(1)
+    )
+    beside = torch.minimum(light.gather(1, before), light.gather(1, after))
+    found[rows] = gone & (beside > _HIDDEN)
+    return found
+
+
 def dead_pixels(residual: Tensor, good: Tensor) -> Tensor:
     """Pixels, and blocks of them, that are far darker than all around them.
 
@@ -153,12 +186,15 @@ class Column:
         first: first row.
         last: last row plus one.
         level: the offset in units of the noise of the sky.
+        flagged: whether its pixels are left out. The others are good once the offset is
+            taken into account.
     """
 
     x: int
     first: int
     last: int
     level: float
+    flagged: bool = True
 
 
 def bad_columns(
@@ -211,13 +247,17 @@ def bad_columns(
     runs = torch.stack(best_run(torch.cat((ratio, counted)))).cpu()
     table = torch.stack((counted, one, sharp, excess.expand_as(one))).cpu()
     flagged = torch.zeros_like(votes, dtype=torch.bool)
+    pattern = MAD_TO_SIGMA * float(table[3, 0].median(0).values.abs().median())
+    limit = max(FLAGGED, _PATTERN * pattern)
     found = []
     for n in range(2):
         known: dict[int, Column] = {}
         for x, a, b in _long(runs[:, n]) + _sharp(runs[:, 2 + n], *table[:3, n]):
             level = float(table[3, n, a:b, x].median())
-            column = Column(x, a * size, rows if b == segments else b * size, level)
-            strong, before = abs(level) > FLAGGED, known.get(x)
+            strong, before = abs(level) > limit, known.get(x)
+            column = Column(
+                x, a * size, rows if b == segments else b * size, level, strong
+            )
             if before is not None and not (strong and _adds(column, before)):
                 continue
             known[x] = column
@@ -230,7 +270,7 @@ def bad_columns(
 def _adds(column: Column, before: Column) -> bool:
     """Whether it has rows that the one before does not flag."""
     inside = before.first <= column.first and column.last <= before.last
-    return not (inside and abs(before.level) > FLAGGED)
+    return not (inside and before.flagged)
 
 
 def best_run(ratio: Tensor) -> tuple[Tensor, Tensor, Tensor]:
