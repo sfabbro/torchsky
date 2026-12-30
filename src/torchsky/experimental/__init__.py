@@ -14,6 +14,9 @@ Modules (imported on first access):
 
 * :mod:`torchsky.experimental.defects`: cosmic rays, satellite trails, bad columns and
   full wells on a single exposure, as bits, odds and the light that trails add.
+* :mod:`torchsky.experimental.forward`: sky, instrument and noise as three parts that can
+  each be known or learned, with no assumption that the instrument is linear or the noise
+  Gaussian.
 * :mod:`torchsky.experimental.learned`: a prior for the fits of a record that public
   exposures have taught to three small networks. One line turns any record into a sky.
 * :mod:`torchsky.experimental.matched`: PSF-matched values ``(psi, phi)`` on native pixels
@@ -44,6 +47,7 @@ from typing import TYPE_CHECKING, Any
 
 _MODULES = (
     "defects",
+    "forward",
     "learned",
     "matched",
     "orbits",
@@ -73,6 +77,7 @@ def __dir__() -> list[str]:
 if TYPE_CHECKING:
     from . import (
         defects as defects,
+        forward as forward,
         learned as learned,
         matched as matched,
         orbits as orbits,

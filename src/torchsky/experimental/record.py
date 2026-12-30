@@ -954,6 +954,15 @@ def _noise(exposure: Exposure, target: Target) -> Tensor:
     return _to(torch.cat([out, wrong]), like.device, like.dtype)
 
 
+def _with_pixel(table: Tensor, oversample: int) -> Tensor:
+    """Tables ``(Q, M, M)`` of an optical blur, averaged over a detector pixel. They grow by
+    one pixel on every side."""
+    table = F.pad(table, [oversample] * 4)
+    f = torch.fft.fftfreq(table.shape[-1], dtype=table.dtype, device=table.device)
+    box = torch.sinc(f * oversample)
+    return torch.fft.ifft2(torch.fft.fft2(table) * (box[:, None] * box)).real
+
+
 def _kernel(exposure: Exposure, target: Target) -> Tensor:
     """The blur of an exposure on the cells of ``target``, ``(Q, K, K)``.
 
@@ -968,10 +977,7 @@ def _kernel(exposure: Exposure, target: Target) -> Tensor:
     table = _to(psf.modes, device, torch.float64)
     table = table * psf.oversample**2 / table[0].sum()
     if not psf.pixel_integrated:
-        table = F.pad(table, [psf.oversample] * 4)
-        f = torch.fft.fftfreq(table.shape[-1], dtype=torch.float64, device=device)
-        box = torch.sinc(f * psf.oversample)
-        table = torch.fft.ifft2(torch.fft.fft2(table) * (box[:, None] * box)).real
+        table = _with_pixel(table, psf.oversample)
     pixels = torch.linalg.inv(_cells(exposure, target))  # detector pixels per cell
     middle = table.shape[-1] // 2
     reach = (middle - _NODES // 2) / psf.oversample

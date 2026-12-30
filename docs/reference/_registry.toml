@@ -420,6 +420,13 @@ related = ["models/find-defects.md", "models/records.md"]
 intro = "What is wrong with the pixels of a single exposure: cosmic rays, trails of satellites and aircraft, bad columns, dead pixels, full wells and crosstalk, as quality bits, log odds, and the light that trails and crosstalk add with its variance. The image is never changed."
 
 [[module]]
+name = "torchsky.experimental.forward"
+slug = "experimental-forward"
+tier = "experimental"
+related = ["models/sky-instrument-noise.md", "models/fields.md", "models/likelihoods.md"]
+intro = "Sky, instrument and noise as three parts that can each be known or learned: a camera with a blur that changes over place and colour, a detector that need not be linear, a noise whose size is learned, and the misfit that joins them."
+
+[[module]]
 name = "torchsky.experimental.galaxies"
 slug = "experimental-galaxies"
 tier = "experimental"
