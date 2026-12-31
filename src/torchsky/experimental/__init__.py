@@ -12,8 +12,8 @@ changelog entry and, where it claims parity or speed, evidence in
 
 Modules (imported on first access):
 
-* :mod:`torchsky.experimental.defects`: cosmic rays, satellite trails, bad columns and
-  full wells on a single exposure, as bits, odds and the light that trails add.
+* :mod:`torchsky.experimental.defects`: cosmic rays, satellite trails, bad columns, full
+  wells and ghosts on a single exposure, as bits, odds and the light that trails add.
 * :mod:`torchsky.experimental.forward`: sky, instrument and noise as three parts that can
   each be known or learned, with no assumption that the instrument is linear or the noise
   Gaussian.

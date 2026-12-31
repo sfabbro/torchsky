@@ -2233,8 +2233,10 @@ def test_cuda_reads_the_same_from_a_flat(shaded):
     here = find_defects(image, DETECTOR, flat=flat)
     there = find_defects(image.cuda(), DETECTOR, flat=flat.float().cuda())
     assert there.response.device.type == "cuda"
-    assert (there.bits.cpu() == here.bits).float().mean() > 0.9995
-    assert torch.allclose(there.ivar().cpu(), here.ivar(), rtol=1e-2)
+    # half precision puts a pixel that is right at the threshold on the other side of it
+    same = there.bits.cpu() == here.bits
+    assert same.float().mean() > 0.9999
+    assert torch.allclose(there.ivar().cpu()[same], here.ivar()[same], rtol=1e-2)
 
 
 # ------------------------------------------------------------------ crosstalk

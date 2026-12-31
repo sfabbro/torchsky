@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from concurrent.futures import Executor
 from dataclasses import dataclass, field, replace
 from statistics import median
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import Tensor
@@ -21,7 +21,6 @@ from torch import Tensor
 from ...quality import DEFAULT_ZERO_WEIGHT_BITS
 from ...wcs.alignment import TangentPlaneFrame
 from ...wcs.core import _sky_wcs
-from ._defects import Defects
 from ._detector import bounded
 from ._fit import NARROW, OFFSETS, Line, Start, fit_lines
 from ._light import measure_light
@@ -36,6 +35,9 @@ from ._trails import (
     take_out,
 )
 from ._votes import Point, chord, distance, sources
+
+if TYPE_CHECKING:
+    from ._defects import Defects
 
 # Signal-to-noise ratio of the best piece of a trail that is followed, of a new piece, and of
 # one that is no accident even if only a part of the detector shows it.

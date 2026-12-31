@@ -36,6 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   detector, for `find_defects` to flag and to model. For tools that take no mask,
   `Defects.restored` guesses the hidden pixels from the width of the stars, with an error.
   Guide: [Find Defects and Trails](../models/find-defects.md).
+- Ghosts in `torchsky.experimental.defects` (experimental): `measure_ghosts` finds the discs
+  of light that a camera reflects around its bright stars, and the shadows of the telescope in
+  them, from a few exposures in a filter. `ghost_light` measures how bright those of each star
+  are on an exposure, and how far the telescope is turned. `find_defects` takes the answer as
+  `ghosts=`, flags the pixels and adds the light to `Defects.mean`.
+- `QualityBit.GHOST` (128), for pixels that hold light of a ghost. They keep their weight in
+  `build_weight_product`, because the light is known and can be modelled.
 - `QualityBit.CROSSTALK` (64), for pixels that show light of another amplifier. It is one of
   `DEFAULT_ZERO_WEIGHT_BITS`, so `build_weight_product` gives such pixels no weight.
 - `torchsky.experimental.ramps` (experimental): `find_jumps` finds cosmic rays in the ramps of

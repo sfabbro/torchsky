@@ -39,6 +39,7 @@ from ._detector import (
 from ._fill import predict
 from ._fit import NARROW, Line
 from ._flat import noise_of_pixels, response_of, with_response
+from ._ghosts import GhostLight
 from ._network import STEPS, CompiledNetwork, DefectNetwork, packed
 from ._noise import at_own_rate, without_tails
 from ._sky import measure_sky
@@ -61,6 +62,8 @@ _NARROWEST = 32
 # stays in the model. Where the error of crosstalk is larger than that, the pixel does not
 # count in the search for columns, rows and trails.
 _VISIBLE = 0.3
+# Ghosts cover so many pixels that far less counts.
+_FAINT = 0.01
 # A pixel with more than so many times the noise that is typical round it does not count in the
 # search for columns, rows and trails.
 _NOISIER = 1.25
@@ -205,8 +208,8 @@ class Defects:
 
     Args:
         bits: ``(H, W)`` unsigned bytes, the sum of :class:`~torchsky.quality.QualityBit`
-            values: ``BAD_PIXEL``, ``SATURATED``, ``COSMIC_RAY``, ``STREAK`` and
-            ``CROSSTALK``.
+            values: ``BAD_PIXEL``, ``SATURATED``, ``COSMIC_RAY``, ``STREAK``,
+            ``CROSSTALK`` and ``GHOST``.
         packed_log_odds: ``(H, W)`` signed bytes: log odds that the pixel is a cosmic ray or
             a bad one, in steps of 1/16 and up to eight either way. They hold for the share of
             the pixels that is hit on this image, which was found from the image.
@@ -223,6 +226,8 @@ class Defects:
         response: ``(H, W)`` how much of the light each pixel records, compared with the median
             of its amplifier, in half precision, and zero for one that the flat shows as bad.
             ``None`` without a flat.
+        ghosts: light of bright stars that the camera reflects, as it was given to
+            :func:`find_defects`.
     """
 
     bits: Tensor
@@ -235,6 +240,7 @@ class Defects:
     rows: Tensor | None
     crosstalk: CrosstalkLight | None = None
     response: Tensor | None = None
+    ghosts: GhostLight | None = None
 
     @property
     def trails(self) -> tuple[Line, ...]:
@@ -246,7 +252,7 @@ class Defects:
         return self.packed_log_odds.to(torch.float32) / STEPS
 
     def mean(self, *, rows: bool = False) -> Tensor:
-        """What trails, crosstalk and faint columns are expected to add to each pixel.
+        """What trails, crosstalk, ghosts and faint columns are expected to add to each pixel.
 
         Args:
             rows: whether to add the offsets of the rows too.
@@ -262,6 +268,8 @@ class Defects:
             total[run, column.x] += column.level * noise[run, column.x]
         if (light := self.crosstalk) is not None:
             total[light.rows, light.columns] += light.mean
+        if self.ghosts is not None:
+            total += self.ghosts.maps(total.device)[0]
         if rows and self.rows is not None:
             for (first, last), offset in zip(
                 self.background.amplifiers, self.rows, strict=True
@@ -301,6 +309,8 @@ class Defects:
             total[run, column.x] += error**2
         if (light := self.crosstalk) is not None:
             total[light.rows, light.columns] += light.variance
+        if self.ghosts is not None:
+            total += self.ghosts.maps(total.device)[1]
         return total
 
     def ivar(
@@ -421,6 +431,7 @@ def find_defects(
     mask: Tensor | None = None,
     flat: Tensor | None = None,
     crosstalk: CrosstalkLight | None = None,
+    ghosts: GhostLight | None = None,
     network: DefectNetwork | CompiledNetwork | None = None,
     fwhm: float | None = None,
     threshold: float = 0.5,
@@ -445,6 +456,8 @@ def find_defects(
             that how noisy it is where the field is shaded and how full its well.
         crosstalk: light of other amplifiers, from :func:`crosstalk_light`. Without it the
             copy of a bright star passes for a star, or for bad pixels if it is dark.
+        ghosts: light that the camera reflects around bright stars, from :func:`ghost_light`.
+            Without it the wide discs count as sky, and their edges stay.
         network: the network to use. If not given, the one that comes with the package.
         fwhm: width of the stars in pixels. If not given it is measured.
         threshold: probability from which a pixel is flagged as a cosmic ray or a bad one.
@@ -458,7 +471,7 @@ def find_defects(
             is one of a larger image, or if an argument is out of range.
         TypeError: if the mask is not Boolean.
     """
-    job = (image, detector, mask, flat, crosstalk)
+    job = (image, detector, mask, flat, crosstalk, ghosts)
     steps = _steps(*job, network, fwhm, threshold, trails)
     return _finished([steps])[0]
 
@@ -471,6 +484,7 @@ def find_defects_many(
     masks: Sequence[Tensor | None] | None = None,
     flats: Sequence[Tensor | None] | None = None,
     crosstalk: Sequence[CrosstalkLight | None] | None = None,
+    ghosts: Sequence[GhostLight | None] | None = None,
     network: DefectNetwork | CompiledNetwork | None = None,
     fwhm: float | None = None,
     threshold: float = 0.5,
@@ -489,6 +503,7 @@ def find_defects_many(
         masks: the mask of each, ``None`` for one without.
         flats: the flat of each, ``None`` for one without.
         crosstalk: the light of other amplifiers on each, as :func:`crosstalk_light` gives it.
+        ghosts: the ghosts on each, as :func:`ghost_light` gives them.
         network: the network to use for all of them.
         fwhm: width of the stars in pixels, if it is known and the same on all of them. If
             not given it is measured on each.
@@ -510,19 +525,23 @@ def find_defects_many(
     masks = [None] * count if masks is None else masks
     flats = [None] * count if flats is None else flats
     crosstalk = [None] * count if crosstalk is None else crosstalk
-    if not count == len(detectors) == len(masks) == len(flats) == len(crosstalk):
+    ghosts = [None] * count if ghosts is None else ghosts
+    if any(len(x) != count for x in (detectors, masks, flats, crosstalk, ghosts)):
         raise ValueError(
-            "images, detectors, masks, flats and crosstalk must have the same length"
+            "images, detectors, masks, flats, crosstalk and ghosts must have the same length"
         )
     if together is None:
         together = _TOGETHER if any(i.device.type != "cpu" for i in images) else 1
     if together < 1:
         raise ValueError("together must be positive")
-    jobs = list(zip(images, detectors, masks, flats, crosstalk, strict=True))
-    for image, detector, mask, flat, light in jobs:
-        _check(image, mask, flat, light, fwhm, threshold)
+    steps = []
+    for image, detector, mask, flat, light, ghost in zip(
+        images, detectors, masks, flats, crosstalk, ghosts, strict=True
+    ):
+        _check(image, mask, flat, light, ghost, fwhm, threshold)
         detector.spans(image.shape[1])
-    steps = [_steps(*job, network, fwhm, threshold, trails) for job in jobs]
+        known = (mask, flat, light, ghost, network, fwhm, threshold, trails)
+        steps.append(_steps(image, detector, *known))
     return _finished(steps, together)
 
 
@@ -558,6 +577,7 @@ def _steps(
     mask: Tensor | None,
     flat: Tensor | None,
     crosstalk: CrosstalkLight | None,
+    ghosts: GhostLight | None,
     network: DefectNetwork | CompiledNetwork | None,
     fwhm: float | None,
     threshold: float,
@@ -565,7 +585,7 @@ def _steps(
 ) -> Generator[Search, list[Line], Defects]:
     """The steps of :func:`find_defects`. The search for trails is left to the caller, who
     may have several images for it, and sends the lines back."""
-    _check(image, mask, flat, crosstalk, fwhm, threshold)
+    _check(image, mask, flat, crosstalk, ghosts, fwhm, threshold)
     values = data = image.to(torch.float32)
     amplifiers = detector.spans(data.shape[1])
     gain, limit = detector.gain, detector.saturation
@@ -577,6 +597,9 @@ def _steps(
     if crosstalk is not None:
         place = (crosstalk.rows, crosstalk.columns)
         data = data.index_put(place, -crosstalk.mean, accumulate=True)
+    if ghosts is not None:
+        reflected = ghosts.maps(data.device)[0]
+        data = data - reflected
     background, good = measure_sky(data, good, full, amplifiers)
     if response is not None:
         sky = good & ~full
@@ -710,6 +733,9 @@ def _steps(
         seen = crosstalk.mean.abs() > _VISIBLE * background.noise()[place]
         copy = int(QualityBit.CROSSTALK)
         bits[crosstalk.rows[seen], crosstalk.columns[seen]] |= copy
+    if ghosts is not None:
+        seen = reflected.abs() > _FAINT * background.noise()
+        bits |= seen.to(torch.uint8) * int(QualityBit.GHOST)
     found = Defects(
         bits,
         odds,
@@ -721,6 +747,7 @@ def _steps(
         rows,
         crosstalk,
         None if response is None else response.half(),
+        ghosts,
     )
     return found.with_lines(tuple(lines))
 
@@ -765,6 +792,7 @@ def _check(
     mask: Tensor | None,
     flat: Tensor | None,
     crosstalk: CrosstalkLight | None,
+    ghosts: GhostLight | None,
     fwhm: float | None,
     threshold: float,
 ) -> None:
@@ -775,6 +803,8 @@ def _check(
         last = (int(crosstalk.rows.max()), int(crosstalk.columns.max()))
         if last[0] >= image.shape[0] or last[1] >= image.shape[1]:
             raise ValueError("crosstalk must be the light on this image")
+    if ghosts is not None and ghosts.shape != tuple(image.shape):
+        raise ValueError("ghosts must be the light on this image")
     if fwhm is not None and not (math.isfinite(fwhm) and fwhm > 0):
         raise ValueError("fwhm must be finite and positive")
     if not 0 < threshold < 1:
