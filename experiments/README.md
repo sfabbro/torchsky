@@ -34,7 +34,8 @@ without it.
 
 Working notes and results:
 
-- `onesky.md`: summary, formulation (version 7), history, lessons and past experiments. Start here.
+- `HANDOFF.md`: where every track stands on 31 December 2026, and what comes next. Start here to continue the work.
+- `onesky.md`: summary, formulation (version 7), history, lessons and past experiments. Start here to learn the model.
 - `calculations/`: small scripts behind the numbers marked *calculated* in `onesky.md`.
 - `spherex_data_notes.md`: SPHEREx level-2 files as measured: structure, variance, flags, PSF, wavelengths.
 - `ROADMAP_AND_HANDOFF.md`: runs, findings and next steps in detail.

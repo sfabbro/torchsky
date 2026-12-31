@@ -113,7 +113,8 @@ def test_zensus_field_counts_end_to_end(tmp_path):
         },
     )
     out = tmp_path / "counts.json"
-    env = {**os.environ, "PYTHONPATH": str(_HERE)}
+    path = os.pathsep.join([str(_HERE), os.environ.get("PYTHONPATH", "")])
+    env = {**os.environ, "PYTHONPATH": path.rstrip(os.pathsep)}
     subprocess.run(
         [
             sys.executable,

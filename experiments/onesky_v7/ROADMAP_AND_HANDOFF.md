@@ -1,5 +1,8 @@
 # One Sky v7 — Handoff, Verified Status & Roadmap (`experiments/onesky_v7/`)
 
+> **Newer:** [`HANDOFF.md`](HANDOFF.md) has the state of every track on 31 December 2026. This file holds the details of the runs up to
+> 21 December.
+
 **Last updated:** 2026-11-28 (private repo `sfabbro/torchsky-lab`, branch `onesky`)
 **Verified test suite:** `74/74 PASS` (`ruff check experiments/onesky_v7/` clean)
 **Canonical CANFAR / ARC root:** `/arc/projects/astroai/torchsky/` (`arc:projects/astroai/torchsky/` or `vos:astroai/torchsky/`)
