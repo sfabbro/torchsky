@@ -23,24 +23,30 @@ same frame, and columns with many hits are left out. An isolated hot pixel can p
   are of 2015 to 2026, so none matches.
 - Instead, the master of each CCD is the median of the eight nearest raw darks of the same exposure time (median
   distance 5 days, `megacam_darks/plan.json`).
-- On the first four CCDs, 0.2 to 2.6% of the hits have their brightest pixel on one that is bright in the master as
-  well. So hot pixels look rare. The count on all 115 CCDs is not done yet.
+- Counted on all 144 435 hits of the 115 CCDs: 0.5% have their brightest pixel on one that holds more than half of that
+  charge in the master as well (at most 4% on any CCD). The master holds 0.9% of the charge of all hits.
+- Another 18% are single or double pixels with a peak below 10 times the noise, about 35 electrons, that do not come
+  back. The noisier amplifiers have more of them: at least 8% of all hits are more than the other half of the same CCD
+  has. So these are partly noise or pixels that flicker, not cosmic rays. They hold 0.3% of the charge.
+- Neither makes a wrong label: in the training this charge is added to an image, so the pixel is contaminated by what
+  the label says. Single bright pixels are added on purpose as well. **No new training for this reason.** At the next
+  training, leave out both groups.
 
-### Next Steps
+The scripts: `get.sh ID CCD` fetches a raw dark (1 003 files of 5 MB, public), `python hot.py k/115` compares the hits
+of one CCD with its master (one CCD per process, or the memory fills up), `plan.py` chooses the darks out of tables that
+`tap.sh` asks for, and needs `crlib.npz`, which `crlib.py` makes.
 
-1. Fetch the raw darks (1 019 files of 5 MB, public): lines `ID CCD` out of `plan.json` to `get.sh`, which puts them in
-   `/dev/shm/md`.
-2. `python hot.py k/n` in the folder of `plan.json` compares each hit with the master at the same pixels. It needs the
-   library `crlib.npz`, which `crlib.py` makes, only for `plan.py`. Tables of raw darks for `plan.py` come from
-   `tap.sh`.
-3. If one to three in a hundred hits are hot pixels, a new training for this reason alone is not worth it. If it is
-   far more, clean the library, train again, and test on the frames of `torchsky-harness` before a pull request.
+### Next Step
+
+Train on the Hubble set of deepCR below, if that is wanted: each folder holds the same stamps of all exposures of a
+field, so an exposure minus the median of the others gives the charge of real hits on real skies. Then compare on the
+frames of `torchsky-harness` before a pull request.
 
 ## Labelled Cosmic Rays of Others
 
 | Set | Labels | Licence | Use |
 | --- | --- | --- | --- |
-| [deepCR, Hubble ACS](https://zenodo.org/records/4295902), 51 sets of 2 to 8 exposures in F435W, F606W and F814W; stamps of 256 pixels with image, mask and pixels to ignore, in folders by programme and visit | astrodrizzle against the median of the exposures, 5 and 1.5 times the noise | CC BY 4.0 | The best one that is not used yet. First check that none of the ACS frames of `torchsky-harness` is in it |
+| [deepCR, Hubble ACS](https://zenodo.org/records/4295902), 51 sets of 2 to 8 exposures in F435W, F606W and F814W; stamps of 256 pixels with image, mask and pixels to ignore, in folders by programme and visit | astrodrizzle against the median of the exposures, 5 and 1.5 times the noise | CC BY 4.0 | The best one that is not used yet. The programmes seen so far (10190, 10260, 13671, and 10420, 10584, 10775, 12213 in the paper) hold none of the 12 ACS frames of `torchsky-harness`; the list for F435W and F814W is still to be read |
 | [Las Cumbres](https://zenodo.org/records/5034763), over 4 500 images | repeated exposures, looked through by the authors | CC BY 2.0 | In use: 70 of its training files. The rest of its training part is free, its test part is in `torchsky-harness` |
 | [deepCR, Hubble WFC3](https://doi.org/10.17909/xpmc-7m26), 15 darks of 900 s and 140 exposures | darks above 3 times the noise | public at MAST | Darks of a space telescope: tracks are longer and more frequent |
 | [Gaia](https://www.cosmos.esa.int/web/gaia/cosmic-ray-detections-on-gaia-ccds), 152 frames without sky | none, only tracks | asks for an acknowledgement | Tracks to lay on images |
