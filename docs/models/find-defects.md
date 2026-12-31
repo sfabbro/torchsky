@@ -599,8 +599,10 @@ One exposure of MegaCam takes 32 to 47 seconds on four CPU cores, from the file 
 trails. The median of five exposures is 40 seconds. Crosstalk adds 2.5 seconds to that if a
 table is at hand, and nine more on an exposure where it is measured, or 18 if all 236
 neighbours in the readout are asked for. Ghosts add 14 to 20 seconds if their table is known, and
-half a minute on OmegaCAM, where the angle of the detectors is searched as well. To measure the
-table takes 5 to 20 minutes on one core, once for each filter.
+half a minute on OmegaCAM, where the angle of the detectors is searched as well. The fit itself
+stays on the CPU, whatever the images are on. An H100 gathers the light of 36 detectors in 0.3
+seconds instead of 4.5, and draws their ghosts in less than 0.1. To measure the table takes 5 to 20
+minutes on one core, once for each filter.
 
 ### Against Other Tools
 
