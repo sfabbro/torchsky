@@ -36,17 +36,31 @@ The scripts: `get.sh ID CCD` fetches a raw dark (1 003 files of 5 MB, public), `
 of one CCD with its master (one CCD per process, or the memory fills up), `plan.py` chooses the darks out of tables that
 `tap.sh` asks for, and needs `crlib.npz`, which `crlib.py` makes.
 
-### Next Step
+## In Work: Training on Hubble
 
-Train on the Hubble set of deepCR below, if that is wanted: each folder holds the same stamps of all exposures of a
-field, so an exposure minus the median of the others gives the charge of real hits on real skies. Then compare on the
-frames of `torchsky-harness` before a pull request.
+Decided on 31 December 2026: the network learns from deepCR's Hubble ACS images too, on a CANFAR GPU, and is compared
+with the present one on all frames of `torchsky-harness` before a pull request.
+
+- The training archive holds 120 exposures of 38 visits (F435W, F606W, F814W), each cut into 15 by 14 stamps, seven
+  rows of stamps to a chip. The exposures of a visit are shifted against each other, so the charge of a hit is the image
+  minus the level next to the hit, not minus another exposure.
+- Left out: visit 1 of programme 14164, because one `acs` frame of `torchsky-harness` is of that programme; three visits
+  whose hits are nearly all among the pixels to ignore (9490 a2 and a3, 10190 13); two visits where light of the sky is
+  labelled as a hit (9583 99, a satellite trail; 9450 14, a bright star).
+- 440 windows of 512 pixels, spread evenly over the other 32 visits, and 112 921 hits that stand alone in dark places.
+  Not judged: deepCR's pixels to ignore, the rim of a hit, light along a column from a full well, and sharp peaks above
+  4 times the noise without a label. Of these there are up to 13 000 on a chip, warm pixels or hits that deepCR missed.
+- The library of hits from the darks of MegaCam is now without the hot pixels and the faint noise peaks above (18%).
+- The version is chosen on 81 frames of ground cameras and on 24 chips of deepCR's test archive (12 visits), none of
+  them in `torchsky-harness`. There, the present network finds 76%, 50% and 72% of the pixels that deepCR marks in
+  F435W, F606W and F814W, and 99.4%, 99.7% and 98.7% of what it marks is right. Many of deepCR's pixels are faint edges.
+- After this training, the Hubble frames of `torchsky-harness` count as "asked again after training".
 
 ## Labelled Cosmic Rays of Others
 
 | Set | Labels | Licence | Use |
 | --- | --- | --- | --- |
-| [deepCR, Hubble ACS](https://zenodo.org/records/4295902), 51 sets of 2 to 8 exposures in F435W, F606W and F814W; stamps of 256 pixels with image, mask and pixels to ignore, in folders by programme and visit | astrodrizzle against the median of the exposures, 5 and 1.5 times the noise | CC BY 4.0 | The best one that is not used yet. The programmes seen so far (10190, 10260, 13671, and 10420, 10584, 10775, 12213 in the paper) hold none of the 12 ACS frames of `torchsky-harness`; the list for F435W and F814W is still to be read |
+| [deepCR, Hubble ACS](https://zenodo.org/records/4295902), 51 sets of 2 to 8 exposures in F435W, F606W and F814W; stamps of 256 pixels with image, mask and pixels to ignore, in folders by programme and visit | astrodrizzle against the median of the exposures, 5 and 1.5 times the noise | CC BY 4.0 | In the training that runs now, see above |
 | [Las Cumbres](https://zenodo.org/records/5034763), over 4 500 images | repeated exposures, looked through by the authors | CC BY 2.0 | In use: 70 of its training files. The rest of its training part is free, its test part is in `torchsky-harness` |
 | [deepCR, Hubble WFC3](https://doi.org/10.17909/xpmc-7m26), 15 darks of 900 s and 140 exposures | darks above 3 times the noise | public at MAST | Darks of a space telescope: tracks are longer and more frequent |
 | [Gaia](https://www.cosmos.esa.int/web/gaia/cosmic-ray-detections-on-gaia-ccds), 152 frames without sky | none, only tracks | asks for an acknowledgement | Tracks to lay on images |
@@ -56,8 +70,7 @@ MaxiMask, the tracks of [Rubin and PFS](https://arxiv.org/abs/2306.11235). The r
 
 ## Open Decisions
 
-- Whether to train on Hubble and JWST images too. If so, the Hubble frames of `torchsky-harness` count as "asked again
-  after training" from then on.
+- Whether to train on JWST images too.
 
 ## Good to Know
 
