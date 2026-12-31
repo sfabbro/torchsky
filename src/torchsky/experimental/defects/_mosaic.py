@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from concurrent.futures import Executor
 from dataclasses import dataclass, field, replace
 from statistics import median
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import Tensor
@@ -21,15 +21,31 @@ from torch import Tensor
 from ...quality import DEFAULT_ZERO_WEIGHT_BITS
 from ...wcs.alignment import TangentPlaneFrame
 from ...wcs.core import _sky_wcs
-from ._defects import Defects
-from ._fit import NARROW, OFFSETS, Line, fit_line
+from ._detector import bounded
+from ._fit import NARROW, OFFSETS, Line, Start, fit_lines
 from ._light import measure_light
-from ._trails import hugs_border, same_line, short_and_even, take_out
-from ._votes import Point, chord, distance
+from ._trails import (
+    DIM,
+    VOTE,
+    hugs_border,
+    is_faint,
+    measured_apart,
+    same_line,
+    short_and_even,
+    take_out,
+)
+from ._votes import Point, chord, distance, sources
+
+if TYPE_CHECKING:
+    from ._defects import Defects
 
 # Signal-to-noise ratio of the best piece of a trail that is followed, of a new piece, and of
 # one that is no accident even if only a part of the detector shows it.
 _KNOWN, _TAKEN, _CLEAR = 8.0, 5.0, 15.0
+# The same for a new piece that shows only without the light of stars and galaxies. Of 3,623
+# places on real exposures where no trail is, 12 reached 5.1 to 7.1 there, and 14 of the 18
+# pieces that are found this way have more than this.
+_HIDDEN = 7.5
 # A chord shorter than this many pixels is not looked at. The segments of the fit are short
 # on short chords.
 _SHORTEST, _LONG = 60.0, 400.0
@@ -346,34 +362,42 @@ def _follow(
     """The trails of other detectors that go on here and were not known."""
     known = [line for line in lines if line.kind == "trail"]
     new: list[Line] = []
-    residual = weight = None
+    residual = weight = bright = None
     for place in sorted(crossings, key=lambda c: c.away):
         if any(place.holds(o) for o in known + new):
             continue
         if residual is None or weight is None:
             residual, weight = _residual(image, defects, known)
         here = _fit_crossing(residual, weight, place) or _refused(lines, place)
+        if here is None and is_faint(place.peak, place.fwhm):
+            # The light of stars and galaxies may hide it.
+            if bright is None:
+                bright = sources(bounded(residual, VOTE) * weight, weight)
+            here = _fit_crossing(residual, weight * ~bright, place, _HIDDEN)
         if here is None or any(same_line(here, o) for o in known + new):
             continue
         here = replace(here, kind="trail", linked=True)
         here = replace(here, light=measure_light(residual, weight, here))
+        if here.peak < DIM:
+            (here,) = measured_apart(residual, weight, [here], [True], [True])
         take_out(here, weight)
         new.append(here)
     return new
 
 
-def _fit_crossing(residual: Tensor, weight: Tensor, place: _Crossing) -> Line | None:
-    """The line at the place where it is expected, if it looks like the known trail."""
+def _fit_crossing(
+    residual: Tensor, weight: Tensor, place: _Crossing, least: float = _TAKEN
+) -> Line | None:
+    """The line at the place where it is expected, if it looks like the known trail and has at
+    least this signal-to-noise ratio."""
     length = math.dist(place.start, place.end)
     width = max(place.fwhm, 3.0)
     # The first round of the fit looks as far as a piece may lie from the trail.
     step = (_NEAR + width / 2) / OFFSETS * 6 / width
-    here = fit_line(
-        residual,
-        weight,
-        place.start,
-        place.end,
-        fwhm=width,
+    (here,) = fit_lines(
+        residual[None],
+        weight[None],
+        [Start(0, place.start, place.end, width)],
         reach=40 if width < NARROW else max(100, int(2.4 * width)),
         segment=32 if length > _LONG else 12,
         steps=(step, step / 2, step / 4),
@@ -382,7 +406,7 @@ def _fit_crossing(residual: Tensor, weight: Tensor, place: _Crossing) -> Line | 
     shape = (residual.shape[0], residual.shape[1])
     if here is None or not place.holds(here) or hugs_border(here, shape):
         return None
-    if here.snr < _TAKEN or not 0.2 < here.peak / place.peak < 5:
+    if here.snr < least or not 0.2 < here.peak / place.peak < 5:
         return None
     # Noise alone puts the 90th percentile 1.28 errors of a segment above the median. A star
     # adds to that, but does no harm if it is in one place.

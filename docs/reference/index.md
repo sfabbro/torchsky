@@ -56,12 +56,10 @@ reference pages carry the contracts.
 | `torchsky.transforms` | core | 20 | [reference](transforms.md) |
 | `torchsky.wcs` | core | 147 | [reference](wcs.md) |
 | `torchsky.encoders` | experimental | 8 | [reference](encoders.md) |
-| `torchsky.experimental` | experimental | 7 | [reference](experimental.md) |
+| `torchsky.experimental` | experimental | 12 | [reference](experimental.md) |
 | `torchsky.field` | experimental | 53 | [reference](field.md) |
 | `torchsky.filter_profiles` | experimental | 6 | [reference](filter-profiles.md) |
-| `torchsky.instrument` | experimental | 11 | [reference](instrument.md) |
 | `torchsky.map.evidence` | experimental | 1 | [reference](map-evidence.md) |
-| `torchsky.map.exposure_fit` | experimental | 11 | [reference](map-exposure-fit.md) |
 | `torchsky.map.field.chromatic` | experimental | 4 | [reference](map-field-chromatic.md) |
 | `torchsky.map.field.gaussian` | experimental | 1 | [reference](map-field-gaussian.md) |
 | `torchsky.map.field.shared_nuisance_likelihood` | experimental | 1 | [reference](map-field-shared-nuisance-likelihood.md) |
@@ -95,13 +93,23 @@ reference pages carry the contracts.
 | `torchsky.map.operators.background` | experimental | [reference](map-operators-background.md) |
 | `torchsky.map.operators.stellar_photometry` | experimental | [reference](map-operators-stellar-photometry.md) |
 | `torchsky.map.operators.noise` | experimental | [reference](map-operators-noise.md) |
+| `torchsky.experimental.crowded` | experimental | [reference](experimental-crowded.md) |
 | `torchsky.experimental.defects` | experimental | [reference](experimental-defects.md) |
-| `torchsky.experimental.exposure_fit` | experimental | [reference](experimental-exposure-fit.md) |
+| `torchsky.experimental.forward` | experimental | [reference](experimental-forward.md) |
+| `torchsky.experimental.galaxies` | experimental | [reference](experimental-galaxies.md) |
 | `torchsky.experimental.learned` | experimental | [reference](experimental-learned.md) |
+| `torchsky.experimental.matched` | experimental | [reference](experimental-matched.md) |
+| `torchsky.experimental.optics` | experimental | [reference](experimental-optics.md) |
+| `torchsky.experimental.orbits` | experimental | [reference](experimental-orbits.md) |
 | `torchsky.experimental.psf` | experimental | [reference](experimental-psf.md) |
+| `torchsky.experimental.ramps` | experimental | [reference](experimental-ramps.md) |
 | `torchsky.experimental.record` | experimental | [reference](experimental-record.md) |
 | `torchsky.experimental.render` | experimental | [reference](experimental-render.md) |
-| `torchsky.experimental.scene_fit` | experimental | [reference](experimental-scene-fit.md) |
+| `torchsky.experimental.sequence` | experimental | [reference](experimental-sequence.md) |
+| `torchsky.experimental.shapes` | experimental | [reference](experimental-shapes.md) |
+| `torchsky.experimental.telescopes` | experimental | [reference](experimental-telescopes.md) |
+| `torchsky.experimental.tiles` | experimental | [reference](experimental-tiles.md) |
+| `torchsky.experimental.trailed` | experimental | [reference](experimental-trailed.md) |
 
 Every public name in these namespaces is listed exactly once. The
 `api-manifest.json` artifact is the frozen name-level contract checked in CI.

@@ -177,72 +177,11 @@ jobs:
       run: pixi run -e test -- pip install -e . --no-build-isolation
     - name: Native spectral contracts
       run: pixi run -e test -- pytest -n auto -v --tb=short tests/test_sphere_spectral.py tests/test_healpix_spectral.py
-  map-contracts:
-    name: Native map contracts (${{ matrix.shard }})
-    runs-on: ubuntu-latest
+  map-tests:
+    name: Map tests
     needs: pre-commit
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-        - shard: fundamentals
-          tests: tests/test_map_adjoints.py tests/test_map_background_ops.py tests/test_map_residual_background.py tests/test_map_fft_affine_ldu.py tests/test_map_fft_resample.py tests/test_map_image_plane_tiling.py tests/test_map_image_plane_stacking.py tests/test_map_image_plane_uncertainty.py tests/test_map_coadd_edge_weights.py tests/test_map_image_plane_kernels.py tests/test_map_image_plane_products.py tests/test_map_operator_bundle.py tests/test_map_operator_execution.py tests/test_map_periodic_affine.py tests/test_map_product.py tests/test_map_solvers.py tests/test_map_harmonic_priors.py tests/test_map_units.py
-          pytest_args: ''
-        - shard: field-components
-          tests: tests/test_map_field_rendering.py tests/test_map_field_decomposition.py tests/test_map_field_optimization.py tests/test_map_field_wavelength_models.py tests/test_map_field_encoders.py tests/test_map_field_domain_bandpass.py
-          pytest_args: -k component
-        - shard: field-training-sampling
-          tests: tests/test_map_field_rendering.py tests/test_map_field_decomposition.py tests/test_map_field_optimization.py tests/test_map_field_wavelength_models.py tests/test_map_field_encoders.py tests/test_map_field_domain_bandpass.py
-          pytest_args: -k 'not component and fit_field_model and (training or pretraining)'
-        - shard: field-training-core
-          tests: tests/test_map_field_rendering.py tests/test_map_field_decomposition.py tests/test_map_field_optimization.py tests/test_map_field_wavelength_models.py tests/test_map_field_encoders.py tests/test_map_field_domain_bandpass.py
-          pytest_args: -k 'not component and fit_field_model and not training and not pretraining'
-        - shard: field-model-fits-base
-          tests: tests/test_map_field_rendering.py tests/test_map_field_decomposition.py tests/test_map_field_optimization.py tests/test_map_field_wavelength_models.py tests/test_map_field_encoders.py tests/test_map_field_domain_bandpass.py
-          pytest_args: -k 'not component and not fit_field_model and (fit or training or pretraining) and not hashgrid and not sky_encoder and not feature_atlas'
-        - shard: field-model-feature-atlas
-          tests: tests/test_map_field_rendering.py tests/test_map_field_decomposition.py tests/test_map_field_optimization.py tests/test_map_field_wavelength_models.py tests/test_map_field_encoders.py tests/test_map_field_domain_bandpass.py
-          pytest_args: -k 'not component and not fit_field_model and (fit or training or pretraining) and feature_atlas'
-        - shard: field-model-sky-encoder
-          tests: tests/test_map_field_rendering.py tests/test_map_field_decomposition.py tests/test_map_field_optimization.py tests/test_map_field_wavelength_models.py tests/test_map_field_encoders.py tests/test_map_field_domain_bandpass.py
-          pytest_args: -k 'not component and not fit_field_model and (fit or training or pretraining) and sky_encoder'
-        - shard: field-model-hashgrid
-          tests: tests/test_map_field_rendering.py tests/test_map_field_decomposition.py tests/test_map_field_optimization.py tests/test_map_field_wavelength_models.py tests/test_map_field_encoders.py tests/test_map_field_domain_bandpass.py
-          pytest_args: -k 'not component and not fit_field_model and (fit or training or pretraining) and hashgrid'
-        - shard: field-contracts
-          tests: tests/test_map_field_rendering.py tests/test_map_field_decomposition.py tests/test_map_field_optimization.py tests/test_map_field_wavelength_models.py tests/test_map_field_encoders.py tests/test_map_field_domain_bandpass.py
-          pytest_args: -k 'not component and not fit and not training and not pretraining'
-        - shard: field-auxiliary
-          tests: tests/test_map_field_render_scale.py tests/test_map_field_strainer.py tests/test_map_learned_ops.py tests/test_map_scene_representations.py tests/test_map_target_render_spec.py
-          pytest_args: ''
-        - shard: sky-model
-          tests: tests/test_map_sky.py tests/test_map_sky_accuracy.py tests/test_map_sky_corrector.py tests/test_map_sky_polynomial.py
-          pytest_args: ''
-        - shard: native-likelihood
-          tests: tests/test_native_epsf.py tests/test_source_quadrature_response.py tests/test_field_gaussian_likelihood.py tests/test_gaussian_likelihood.py tests/test_shared_nuisance_likelihood.py tests/test_linear_query.py tests/test_continuous_response.py tests/test_detector_response.py tests/test_pixel_calibration.py tests/test_nuisance_precision.py tests/test_nuisance_device_gradients.py tests/test_nuisance_spectral_device.py tests/test_query_spectral_device.py tests/test_evidence_lifecycle.py tests/test_calibration_evidence.py
-          pytest_args: ''
-        - shard: native-physical
-          tests: tests/test_poisson_gaussian_boundary.py tests/test_poisson_gaussian_positive_nll.py tests/test_additive_stage_contract.py tests/test_calibration_helpers.py
-          pytest_args: ''
-        - shard: integration
-          tests: tests/test_map_healpix_coadd_bridge_smoke.py tests/test_map_healpix_native_tan.py tests/test_map_radio_fixture.py tests/test_map_radio_smoke.py tests/test_map_spectral_affine.py tests/test_map_spectral_nonuniform.py tests/test_map_spectral_nufft.py tests/test_map_sphere_sh_map_smoke.py
-          pytest_args: ''
-        - shard: products-geometry
-          tests: tests/test_map_adaptive_reprojection.py tests/test_map_clean_api.py tests/test_map_cube_spectral_axis.py tests/test_map_dq_parity.py tests/test_map_geometry_scalability.py tests/test_map_healpix_coadd.py tests/test_map_healpix_overlap.py tests/test_map_ifu_cube.py tests/test_map_ifu_variance.py tests/test_map_ifu_vectorised.py tests/test_map_plan.py
-          pytest_args: ''
-        - shard: operators-extra
-          tests: tests/test_map_operator_chunking.py tests/test_map_operator_coverage.py tests/test_map_operator_foundations.py tests/test_map_operator_noise.py tests/test_map_stellar_photometry.py tests/test_map_iterative_stellar_scene.py
-          pytest_args: ''
-        - shard: field-foam
-          tests: tests/test_map_field_foam.py tests/test_map_field_foam_intersection.py tests/test_map_field_foam_model.py tests/test_map_field_foam_spectral.py
-          pytest_args: ''
-        - shard: field-render-extra
-          tests: tests/test_map_field_frequency_adaptive.py tests/test_map_field_gaussian.py tests/test_map_field_grid.py tests/test_map_field_losses.py tests/test_map_field_render_precision.py tests/test_map_field_render_tiling.py tests/test_map_field_streamed_tiles.py tests/test_map_scene_clean_breaks.py
-          pytest_args: ''
-        - shard: tiling-resampling
-          tests: tests/test_map_auto_tiling.py tests/test_map_drizzle_overlap.py tests/test_map_drizzle_semantics.py tests/test_map_field_chromatic.py tests/test_map_flux_area_window.py tests/test_map_footprint_window.py tests/test_map_interpolated_mapping.py tests/test_map_resampling_fused.py tests/test_map_audit_regression.py
-          pytest_args: ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
     - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa
@@ -252,18 +191,8 @@ jobs:
       run: pixi install --frozen -e test
     - name: Build editable torchsky (C++ extension)
       run: pixi run -e test -- pip install -e . --no-build-isolation
-    - name: Run retained native map tests
-      run: |
-        pixi run -e test -- pytest -n auto -v --tb=short \
-          ${{ matrix.tests }} ${{ matrix.pytest_args }} &
-        pytest_pid=$!
-        (while kill -0 "$pytest_pid" 2>/dev/null; do
-          sleep 60
-          kill -0 "$pytest_pid" 2>/dev/null && echo "torchsky map pytest is still running"
-        done) &
-        heartbeat_pid=$!
-        trap 'kill "$heartbeat_pid" 2>/dev/null || true' EXIT
-        wait "$pytest_pid"
+    - name: Run map suite
+      run: pixi run -e test -- pytest -n auto -v --tb=short tests/test_map_*.py
 # Never at a push to main (seb, 2026-12-24): tests run on CANFAR or narval first,
 # GitHub comes last, on a pull request or by hand.
 'on':

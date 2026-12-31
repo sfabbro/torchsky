@@ -86,14 +86,10 @@ def _fixture(tmp_path):
         entry[f"{kind}_path"] = path.name
         entry[f"{kind}_sha256"] = "sha256:" + _sha(path)
         entry[f"{kind}_count"] = len(rows)
-        entry[f"{kind}_schema"] = {
-            key: str(dtype)
-            for key, dtype in pl.scan_parquet(path).collect_schema().items()
-        }
     (release / "manifest.json").write_text(
         json.dumps(
             {
-                "schema_version": "xmatch.observations.release.v1",
+                "schema_version": "xmatch.observations.release.v2",
                 "release_id": "synthetic-example-only",
                 "sources": [entry],
             }

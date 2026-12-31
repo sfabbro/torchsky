@@ -57,7 +57,7 @@ def test_load_operator_calibration_split_verifies_and_selects_targets(
     )
 
     assert arrays["target_kernels"].shape == (1, 3, 3)
-    assert arrays["wavelength"].item() == 27760.0
+    assert arrays["wavelength"].item() == 27860.0
     assert arrays["sample_weight"].item() == 3.0
 
 

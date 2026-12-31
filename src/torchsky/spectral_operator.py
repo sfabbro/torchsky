@@ -1373,12 +1373,14 @@ def _native_apply(
     ptr, i64 = ctypes.c_void_p, ctypes.c_int64
 
     def rows(r0: int, r1: int) -> None:
-        lib.band_apply(
+        failed = lib.band_apply(
             i64(r0), i64(r1), i64(n_rows), i64(n_pix), ptr(values.data_ptr()),
             i64(w), ptr(start.data_ptr()), ptr(block.data_ptr()), i64(n_c),
             i64(n_m), i64(block.stride(0)), i64(block.stride(1)),
             ptr(out.data_ptr()),
         )  # fmt: skip
+        if failed:
+            raise MemoryError("band_apply")
 
     grain = max(256, 65536 // max(n_m * w, 1))
     _native_kernels.parallel_rows(rows, n_rows, grain=grain)

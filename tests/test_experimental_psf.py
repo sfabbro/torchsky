@@ -12,6 +12,7 @@ from dataclasses import replace
 import pytest
 import torch
 
+from torchsky.experimental.optics import Optics
 from torchsky.experimental.psf import MeasuredPSF, StarField, measure_psf
 from torchsky.experimental.record import Exposure, Response, gather
 from torchsky.experimental.render import PSFModes
@@ -75,6 +76,8 @@ def test_a_blur_that_changes_over_the_detector_is_found():
         assert error(psf, x, y, 1.4, 0.12) < 0.02
     assert error(psf, 200, 200, 1.4, 0.0) > 0.05  # the change is a real one
     assert psf.error < 0.02
+    # over the light of a star, and not over its brightest pixel, as seen for a Gaussian
+    assert psf.response.error == pytest.approx(math.sqrt(2) * psf.error, rel=0.05)
 
 
 def test_one_blur_for_all_places_stays_one():
@@ -187,6 +190,33 @@ def test_a_record_measures_with_the_blur():
     torch.testing.assert_close(got, flux, rtol=0.03, atol=0)
 
 
+def test_an_exposure_and_a_list_of_stars_are_enough():
+    """The stars are given on the sky, and some of them are not on the exposure."""
+    x, y, flux = places(30, 14)
+    field = expose(x, y, flux, 14)
+    header = {"CTYPE1": "RA---TAN", "CTYPE2": "DEC--TAN", "CRVAL1": 30.0, "CRVAL2": 5.0}
+    header |= {"CRPIX1": 100.0, "CRPIX2": 90.0, "CDELT1": -1e-4, "CDELT2": 1e-4}
+    far = torch.tensor([-300.0, SIDE + 5.0], dtype=F64)
+    sky = exposure_wcs(header).pixel_to_world(
+        torch.cat([far, field.x]), torch.cat([far, field.y])
+    )
+    unit = 1e-3  # the light in another unit, and what a photon adds as an image
+    exposure = Exposure(
+        *(
+            field.data * unit,
+            field.variance * unit**2,
+            header,
+            Response(torch.ones(1, 1, 1)),
+        ),
+        "r",
+        photon=torch.full_like(field.data, unit),
+    )
+    got = measure_psf(StarField.of(exposure, *sky), RADIUS, order=0)
+    want = measure_psf(field, RADIUS, order=0)
+    torch.testing.assert_close(got.at(9, 9), want.at(9, 9), atol=1e-6, rtol=0)
+    assert torch.equal(got.stars.source, want.stars.source)
+
+
 def exposure_wcs(header: dict):
     from torchsky.wcs import WCS
 
@@ -221,3 +251,69 @@ def test_wrong_input_is_refused():
         replace(field, photon=-1.0)
     with pytest.raises(TypeError, match="mask"):
         replace(field, mask=torch.ones(SIDE, SIDE))
+
+
+def airy(x: float, y: float, scale: float, hole: float) -> torch.Tensor:
+    """Share of a star's light in every pixel behind a round mirror with a round hole, from
+    the closed form with Bessel functions. ``scale`` is lambda over D in pixels."""
+    fine = 9
+    p = (torch.arange(SIDE * fine, dtype=F64) + 0.5) / fine - 0.5
+    v = math.pi * torch.hypot(p - x, (p - y)[:, None]).clamp(min=1e-9) / scale
+    field = 2 * torch.special.bessel_j1(v) / v
+    field -= hole**2 * 2 * torch.special.bessel_j1(hole * v) / (hole * v)
+    peak = math.pi / 4 / scale**2 / (1 - hole**2)
+    return peak * torch.nn.functional.avg_pool2d(field[None] ** 2, fine)[0]
+
+
+def test_a_blur_for_the_colour_of_a_source():
+    """Red stars are wider here. The blur of a colour has the width of that colour, also for
+    galaxies that are redder than the stars."""
+    r = torch.Generator().manual_seed(4)
+    x, y = (torch.rand(25, generator=r, dtype=F64) * 200 for _ in range(2))
+    wavelength = 0.67 + 0.06 * torch.rand(25, generator=r, dtype=F64)
+    edges = torch.arange(201, dtype=F64) - 0.5
+    sigma = 2.0 * wavelength[:, None]  # pixels
+
+    def across(center):
+        return torch.erf((edges - center[:, None]) / (sigma * 2**0.5)).diff() / 2
+
+    light = torch.einsum("sy,sx->yx", across(y), across(x)) * 2e5
+    data = torch.poisson(light + LEVEL, generator=r) - LEVEL
+    variance = torch.full_like(data, LEVEL)
+    field = StarField(data, variance, x, y, photon=1.0, wavelength=wavelength)
+    psf = measure_psf(field, 8, order=0)
+
+    def width(table):
+        o = (torch.arange(len(table), dtype=F64) - len(table) // 2) / psf.oversample
+        return float(((table * o**2).sum() / table.sum() - 1 / 12).sqrt())
+
+    for colour in (0.62, 0.78):
+        assert abs(width(psf.at(100, 100, colour)) / (2 * colour) - 1) < 0.01
+    assert abs(width(psf.at(100, 100)) / (2 * float(wavelength.mean())) - 1) < 0.01
+
+
+def test_diffraction_tells_the_light_in_the_wings():
+    """Six stars tell the optics, and with it the light that a level under them hides."""
+    x, y = (torch.tensor(v, dtype=F64) for v in ([40.3, 121, 200.6], [50.1, 180.8]))
+    x, y = (v.flatten() for v in torch.meshgrid(x, y, indexing="ij"))
+    flux = torch.linspace(3e5, 6e5, 6, dtype=F64)
+    shares = [airy(*at, 1.2, 0.35) for at in zip(x.tolist(), y.tolist(), strict=True)]
+    r = torch.Generator().manual_seed(8)
+    light = sum(f * s for f, s in zip(flux, shares, strict=True))
+    data = torch.poisson(light + LEVEL, generator=r) - LEVEL
+    field = StarField(data, torch.full_like(data, LEVEL), x, y, photon=1.0)
+    near = [
+        s[round(b) - RADIUS :, round(a) - RADIUS :][: 2 * RADIUS + 1, : 2 * RADIUS + 1]
+        for s, a, b in zip(shares, x.tolist(), y.tolist(), strict=True)
+    ]
+    inside = torch.stack([s.sum() for s in near])
+    # lambda / D is 1.2 pixels of 0.1 arcsec at 2 micron
+    diameter = 2e-6 / (math.radians(0.12 / 3600))
+    optics = Optics.round(diameter, 0.1, (2.0, 0.01), hole=0.35, spread=0.0)
+    off = {}
+    for name, start in (("mirror", optics), ("round", None)):
+        psf = measure_psf(field, RADIUS, order=0, start=start)
+        stars = psf.stars
+        ratio = stars.flux / (flux * inside)[stars.source] - 1
+        off[name] = float(ratio.abs().median())
+    assert off["mirror"] < 0.005 < 0.01 < off["round"]

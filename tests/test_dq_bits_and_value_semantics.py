@@ -1,4 +1,4 @@
-"""Regression tests for the data-quality bit contract, instrument bit tables,
+"""Regression tests for the data-quality bit contract,
 ``FieldObservation.value_semantics`` validation, ``FieldObservation.to`` precision and
 shared-sky cropping of far-away and partially shared exposures."""
 
@@ -9,11 +9,6 @@ import torch
 from torch import nn
 
 from torchsky import WCS
-from torchsky.instrument import (
-    ACSWFCDataQuality,
-    JWSTDataQuality,
-    WFC3IRDataQuality,
-)
 from torchsky.map.field.observation_ops import (
     crop_field_observation_to_shared_sky_patch,
 )
@@ -105,58 +100,7 @@ def test_quality_product_stores_the_unsigned_pattern() -> None:
     assert product.dq.tolist() == [[2**31, 3]]
 
 
-# ---------------------------------------------------------- 3. instrument bit tables
-
-
-@pytest.mark.parametrize(
-    "table", [JWSTDataQuality, WFC3IRDataQuality, ACSWFCDataQuality]
-)
-def test_bit_tables_are_single_distinct_bits(table: type) -> None:
-    values = [int(member) for member in table]
-    assert all(v > 0 and v & (v - 1) == 0 for v in values)
-    assert len(values) == len(set(values))
-    assert (
-        table.__doc__
-        and "Source" in table.__doc__
-        or "handbook" in table.__doc__.lower()
-    )
-
-
-def test_jwst_table_matches_the_documented_bits() -> None:
-    assert JWSTDataQuality.DO_NOT_USE == 1
-    assert JWSTDataQuality.SATURATED == 2
-    assert JWSTDataQuality.JUMP_DET == 4
-    assert JWSTDataQuality.OUTLIER == 16
-    assert JWSTDataQuality.NON_SCIENCE == 512
-    assert JWSTDataQuality.REFERENCE_PIXEL == 2**31
-    assert not any(int(m) == 128 for m in JWSTDataQuality)  # reserved, not named
-
-
-def test_hst_tables_name_only_the_certain_bits() -> None:
-    assert WFC3IRDataQuality.BAD_DETECTOR_PIXEL == 4
-    assert WFC3IRDataQuality.FULL_WELL_SATURATION == 256
-    assert ACSWFCDataQuality.HOT_PIXEL == 16
-    assert ACSWFCDataQuality.FULL_WELL_SATURATION == 256
-    assert ACSWFCDataQuality.AD_SATURATION == 2048
-
-
-def test_tables_compose_into_a_dq_policy() -> None:
-    reject = JWSTDataQuality.DO_NOT_USE | JWSTDataQuality.SATURATED
-    policy = DQPolicy(reject_bits=reject)
-    assert policy.reject_bits == 3 and type(policy.reject_bits) is int
-    dq = torch.tensor([0, 1, 2, 4, 2**31, 6], dtype=torch.uint32)
-    assert policy.usability_mask(dq).tolist() == [True, False, False, True, True, False]
-    hst = DQPolicy(reject_bits=ACSWFCDataQuality.FULL_WELL_SATURATION | 4096)
-    assert hst.usability_mask(
-        torch.tensor([256, 4096, 16], dtype=torch.int16)
-    ).tolist() == [
-        False,
-        False,
-        True,
-    ]
-
-
-# ------------------------------------------------------------ 5. value_semantics
+# ------------------------------------------------------------ 3. value_semantics
 
 
 def _observation(**kwargs) -> FieldObservation:

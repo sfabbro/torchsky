@@ -17,6 +17,9 @@ dropped the aliases that 0.6 deprecated.
 
 Planned for a later release:
 
+- One model of the sky for many instruments, whose blur, detector and noise are released
+  to be learned as the data become more diverse. The goal and the approaches so far are in
+  [Sky, Instrument and Noise](../models/sky-instrument-noise.md).
 - A Python 3.15 CI lane. PyPI has PyTorch wheels for it, and the integer roots on paths
   traced by `torch.compile(fullgraph=True)` no longer use `math.isqrt`, which Dynamo
   rejects there. The lane needs conda-forge builds of PyTorch and of the comparison
@@ -46,7 +49,7 @@ The goals below still define what a release ships.
 | Map and scenes | Product planning and rendering, coadds, observation operators, bounded-memory execution | [Map](../maps/index.md), [scene](../models/scenes.md) |
 | Continuous fields | Differentiable field models and calibration-fit operators | [Field](../models/fields.md), [encoders](../models/encoders.md) |
 | Spectral data | Spectral axes, cubes, transforms, and photometric utilities | [Spectra](../spectra/index.md) |
-| Experimental | Work under test outside the stable API (`torchsky.experimental`), promoted once tested on real data | [Exposure fit](../models/exposure_fit.md) |
+| Experimental | Work under test outside the stable API (`torchsky.experimental`), promoted once tested on real data | [Records](../models/records.md) |
 | Runtime and interchange | `torchfits` boundary, transforms, visualization adapters | [Concepts](../introduction/concepts.md), [Encoders and ML](../models/encoders.md) |
 
 ---

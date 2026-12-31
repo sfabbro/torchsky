@@ -540,32 +540,70 @@ SAMPLES: dict[str, dict[str, Any]] = {
             ),
         )
     },
+    # Under the names that torchsky.experimental.telescopes looks for.
     **{
-        f"jwst_blur_nrcbl_{band}": {
-            "url": f"{_STDPSF}/NIRCam/LWC/STDPSF_NRCBL_{band.upper()}.fits",
+        f"STDPSF_NRC{detector}_{band}": {
+            "url": f"{_STDPSF}/NIRCam/{wave}/{folder}STDPSF_NRC{detector}_{band}.fits",
             "bytes": 1025280,
             "sha256": digest,
             "magic": _FITS,
             "suffix": ".fits",
             "large": False,
             "description": (
-                f"Blur of JWST NIRCam's long-wave detector of module B in {band.upper()}, "
-                "at 5 x 5 places of the detector, four samples per pixel along each axis."
+                f"Blur of JWST NIRCam's detector {detector} in {band}, at 5 x 5 places of the "
+                "detector, four samples per pixel along each axis."
             ),
             "license": "public STDPSF library of STScI (J. Anderson, JWST1PASS)",
         }
-        for band, digest in (
+        for wave, folder, detector, band, digest in (
             (
-                "f277w",
+                "LWC",
+                "",
+                "BL",
+                "F277W",
                 "2e022476d25e10c0d0c494bef603508784f6d93686949edb952ffa3557293ea9",
             ),
             (
-                "f356w",
+                "LWC",
+                "",
+                "BL",
+                "F356W",
                 "727525d7f3d536e481cb247665e078126a800a168b6396a87c69649382dc63fe",
             ),
             (
-                "f444w",
+                "LWC",
+                "",
+                "BL",
+                "F444W",
                 "c11334dd3f18063bb83ae1b2f6feb7b1ce4a137902092c0737e433ea205d7eee",
+            ),
+            (
+                "SWC",
+                "F200W/",
+                "B1",
+                "F200W",
+                "4e45d8e330ade7a7d18589bb2d583a500e2e951b25f875ee0c60f44fae36c83c",
+            ),
+            (
+                "SWC",
+                "F200W/",
+                "B2",
+                "F200W",
+                "e2e9a5480f47fbf55debdb52a67c6e2e4e4b23c2df3720d40f6d0981b100a351",
+            ),
+            (
+                "SWC",
+                "F200W/",
+                "B3",
+                "F200W",
+                "d66bf750aff15e5f5301348a1139bdd4641a3dfd4a64a7b2468b54488b7d46c7",
+            ),
+            (
+                "SWC",
+                "F200W/",
+                "B4",
+                "F200W",
+                "b1deda0547d8a4486f8fa7b2f57cd0f52a90de7ed724f3b303650ab33d1e2d9a",
             ),
         )
     },

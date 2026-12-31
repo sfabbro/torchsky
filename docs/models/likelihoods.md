@@ -239,7 +239,9 @@ conversions are declared by the caller; none is inferred from labels.
 ## Limits
 
 - Correlated read noise, nonlinear detector effects (saturation,
-  brighter-fatter, persistence), and up-the-ramp reads are not modelled.
+  brighter-fatter, persistence), and up-the-ramp reads are not modelled. For
+  ramps, [Find Jumps in Ramps](find-jumps.md) gives a rate and a variance per
+  pixel first.
 - Uncertainties are fixed-model sampling uncertainties. They do not account
   for model misspecification or the choice of templates.
 - Real-instrument products (HST, JWST, CFHT MegaCam) are validated for

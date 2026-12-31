@@ -42,6 +42,11 @@ observation operators, scenes, catalogs, and field models. Prefer designs that
 stay viable at survey scale. Do not reduce it to a wrapper around astropy,
 healpy, swarp, scamp, or similar packages.
 
+The models of sky, instrument and noise tried so far, the goal they serve and the
+interfaces they share are in `docs/models/sky-instrument-noise.md`. Read it before
+adding or changing one: the linear, fixed-blur record is a special case, and no
+interface may assume a linear instrument or a Bayesian solve.
+
 ## I/O boundary
 
 FITS file and table I/O belongs to the sibling

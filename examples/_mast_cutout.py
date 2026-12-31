@@ -13,8 +13,10 @@ pipeline writes into the ``SCI`` header.
 Each cutout is written once, with torchfits, to the example sample cache
 (:func:`_sample_data.cache_dir`) as a small multi-extension FITS file whose
 ``SCI`` header carries the shifted WCS and the provenance cards
-(``ORIGFILE``, ``CAL_VER``, ``CRDS_CTX``, ``CUTX0``/``CUTY0``). It obeys the
-same network policy as :func:`_sample_data.fetch_sample`: under
+(``ORIGFILE``, ``CAL_VER``, ``CRDS_CTX``, ``CUTX0``/``CUTY0``).
+:func:`torchsky.experimental.telescopes.open_exposures` opens a cutout like the
+whole file, and :func:`fetch_blurs` gets the public blur tables that it needs.
+Everything here obeys the same network policy as :func:`_sample_data.fetch_sample`: under
 ``TORCHSKY_EXAMPLE_FAST=1`` an uncached cutout raises
 :class:`_sample_data.SampleUnavailable`.
 
@@ -27,6 +29,7 @@ here to find byte offsets; the cutout itself is written and read with torchfits.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from math import prod
 from pathlib import Path
 from typing import Any
@@ -43,6 +46,7 @@ from _sample_data import (
     SampleUnavailable,
     cache_dir,
     fast_mode,
+    fetch_sample,
 )
 
 MAST_FILE = "https://mast.stsci.edu/api/v0.1/Download/file?uri=mast:JWST/product/"
@@ -53,25 +57,52 @@ _SMACS_LICENCE = (
 )
 SMACS_CENTRE = (110.8349, -73.4545)  # deg, ICRS: east of the cluster BCG, on NRCBLONG
 SMACS_ACTIVITIES = {"f444w": "02105", "f277w": "02101", "f356w": "02103"}
+SUPERNOVA = (53.144989, -27.778279)  # deg, ICRS: in GOODS-South
+# Date, the four fields of the product name that a visit shares, its exposures, detector.
+SUPERNOVA_VISITS = {
+    "2023-10": ("jw01180016001_10101", (2, 7, 8), "nrcb4"),
+    "2025-10": ("jw07336001002_02101", (1, 2, 3), "nrcb3"),
+    "2025-11": ("jw08060003001_02101", (1, 2, 3), "nrcb2"),
+    "2025-12": ("jw08060006001_02101", (1, 2, 3), "nrcb1"),
+}
 
 # One entry per cutout: MAST product, extensions to copy, sky centre, size.
 CUTOUTS: dict[str, dict[str, Any]] = {
     **{
         f"smacs0723_{band}_cal_{k}": {
             "product": f"jw02736001001_{activity}_0000{k}_nrcblong_cal.fits",
-            "extensions": ("SCI", "ERR", "VAR_RNOISE"),
+            "extensions": ("SCI", "ERR", "DQ", "VAR_POISSON", "VAR_RNOISE"),
             "centre": SMACS_CENTRE,
             "size": 256,
             "license": _SMACS_LICENCE,
             "description": (
                 f"JWST NIRCam {band.upper()} calibrated exposure {k} of the 9-point "
                 "INTRAMODULEBOX dither (NRCBLONG, 837 s), 256 x 256 px cutout of "
-                "SCI, ERR and VAR_RNOISE (MJy/sr) with the pipeline SIP WCS; pixels flagged "
-                "DO_NOT_USE are NaN in SCI"
+                "SCI, its error, flags and variances (MJy/sr) with the pipeline SIP WCS; "
+                "pixels flagged DO_NOT_USE are NaN in SCI"
             ),
         }
         for band, activity in SMACS_ACTIVITIES.items()
         for k in (1, 2, 3, 4)
+    },
+    **{
+        f"supernova_f200w_{month}_{n}": {
+            "product": f"{visit}_{k:05d}_{detector}_cal.fits",
+            "extensions": ("SCI", "DQ", "VAR_POISSON", "VAR_RNOISE"),
+            "centre": SUPERNOVA,
+            "size": 150,
+            "license": (
+                f"JWST programme {int(visit[2:7])}, public via MAST (STScI); "
+                "acknowledge MAST/STScI"
+            ),
+            "description": (
+                f"JWST NIRCam F200W calibrated exposure of {month} ({detector.upper()}) in "
+                "GOODS-South, 150 x 150 px cutout of SCI, its flags and variances (MJy/sr) "
+                "with the pipeline SIP WCS"
+            ),
+        }
+        for month, (visit, exposures, detector) in SUPERNOVA_VISITS.items()
+        for n, k in enumerate(exposures, 1)
     },
     "smacs0723_f444w_i2d": {
         "product": "jw02736-o001_t001_nircam_clear-f444w_i2d.fits",
@@ -239,7 +270,7 @@ def _rows(
     nb = abs(bitpix) // 8
     raw = _get(url, offset + y0 * width * nb, offset + y1 * width * nb)
     arr = np.frombuffer(raw, dtype=_DTYPES[bitpix]).reshape(y1 - y0, width)[:, x0:x1]
-    arr = arr.astype(arr.dtype.newbyteorder("="))
+    arr = arr.astype(arr.dtype.newbyteorder("=") if bitpix < 0 else np.int64)
     bzero, bscale = header.get("BZERO", 0), header.get("BSCALE", 1)
     if bzero or bscale != 1:
         arr = arr * bscale + bzero
@@ -277,8 +308,8 @@ def _build(spec: dict[str, Any], dest: Path) -> None:
         header, offset = exts[name]
         if (int(header["NAXIS1"]), int(header["NAXIS2"])) != (width, height):
             raise SampleUnavailable(f"{spec['product']}: {name} shape differs from SCI")
-        if int(header["BITPIX"]) != -32:
-            raise SampleUnavailable(f"{spec['product']}: {name} is not a float32 image")
+        if int(header["BITPIX"]) != (32 if name == "DQ" else -32):
+            raise SampleUnavailable(f"{spec['product']}: {name} has another type")
         data = _rows(url, header, offset, y0, y0 + size, x0, x0 + size)
         card: dict[str, Any] = {"EXTNAME": name}
         if name == "SCI":
@@ -288,6 +319,9 @@ def _build(spec: dict[str, Any], dest: Path) -> None:
             card["CRPIX1"] = float(sci["CRPIX1"]) - x0
             card["CRPIX2"] = float(sci["CRPIX2"]) - y0
             card.update({"ORIGFILE": spec["product"], "CUTX0": x0, "CUTY0": y0})
+            # the first pixel on the whole detector, which can be a part of it already
+            card["SUBSTRT1"] = int(primary.get("SUBSTRT1", 1)) + x0
+            card["SUBSTRT2"] = int(primary.get("SUBSTRT2", 1)) + y0
         hdus.append(torchfits.TensorHDU(data, torchfits.Header(card)))
     tmp = dest.with_name(dest.name + ".partial")
     torchfits.HDUList(hdus).write(str(tmp), overwrite=True)
@@ -332,3 +366,11 @@ def fetch_cutout(name: str, *, allow_download: bool | None = None) -> Path:
             f"MAST cutout {name!r} failed validation after the build"
         )
     return dest
+
+
+def fetch_blurs(files: Sequence[Path]) -> Path:
+    """The folder with the public blur tables that some exposures need, each fetched once."""
+    from torchsky.experimental.telescopes import blur_files
+
+    tables = [fetch_sample(name.removesuffix(".fits")) for name in blur_files(files)]
+    return tables[0].parent

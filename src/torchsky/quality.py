@@ -24,6 +24,8 @@ class QualityBit(IntFlag):
     DETECTED = 1 << 3
     STREAK = 1 << 4
     INVALID_VARIANCE = 1 << 5
+    CROSSTALK = 1 << 6
+    GHOST = 1 << 7
 
 
 DEFAULT_ZERO_WEIGHT_BITS = (
@@ -32,6 +34,7 @@ DEFAULT_ZERO_WEIGHT_BITS = (
     | QualityBit.COSMIC_RAY
     | QualityBit.STREAK
     | QualityBit.INVALID_VARIANCE
+    | QualityBit.CROSSTALK
 )
 
 

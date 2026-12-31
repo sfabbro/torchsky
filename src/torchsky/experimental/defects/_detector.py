@@ -21,11 +21,17 @@ from ._background import Amplifiers
 FWHM = math.sqrt(8 * math.log(2))
 
 # A column offset above this many units of the noise is flagged. Below it the values are
-# still good once the offset is taken into account, so it is only written down.
-FLAGGED = 0.4
+# still good once the offset is taken into account, so it is only written down. Where many
+# columns are off, as on a bright sky with a flat that is not exact, none is worse than the
+# others up to so many times the scatter of all.
+FLAGGED, _PATTERN = 0.4, 4.0
 
 # Bleeds: a pixel this far above the sky, beside a full well, belongs to its bleed.
 _BLEED = 8.0
+
+# The light beside the full wells of a star that a mask leaves out is brighter than this, in
+# units of the noise.
+_HIDDEN = 20.0
 
 # A pixel this far below those around it has lost its light: no source is darker than the
 # sky, and no noise reaches so far. The pixels around it are taken in eight directions at
@@ -86,23 +92,18 @@ def bounded(x: Tensor, limit: float | Tensor) -> Tensor:
 
 
 # ------------------------------------------------------------------ full wells
-def saturation(
-    data: Tensor, good: Tensor, full: float, residual: Tensor
-) -> tuple[Tensor, Tensor]:
-    """Pixels at full well, and the same with the bleed that hangs together with them.
+def bleeding(core: Tensor, residual: Tensor) -> Tensor:
+    """Pixels at full well with the bleed that hangs together with them.
 
     Args:
-        data: ``(H, W)`` values.
-        good: ``(H, W)`` Boolean, ``True`` for the values to use.
-        full: value from which a well counts as full.
+        core: ``(H, W)`` Boolean, ``True`` for the full wells.
         residual: ``(H, W)`` data minus sky, in units of the noise.
 
     Returns:
-        Two ``(H, W)`` Boolean maps.
+        ``(H, W)`` Boolean.
     """
-    core = good & (data >= full)
     if not core.any():
-        return core, core
+        return core
     columns = torch.nonzero(core.any(0))[:, 0]
     wells = core[:, columns]
     bright = (residual[:, columns] > _BLEED) | wells
@@ -113,10 +114,37 @@ def saturation(
     hit.index_put_((run[wells], column), hit.new_ones(()))
     bleed = torch.zeros_like(core)
     bleed[:, columns] = bright & hit.gather(0, run.long())
-    return core, bleed | core
+    return bleed | core
 
 
 # ------------------------------------------------------------------ dead pixels
+def hidden_wells(hidden: Tensor, residual: Tensor) -> Tensor:
+    """What a mask leaves out in the middle of bright light. The full wells of a star are
+    often left out so, and the spikes of the star are then all that is seen of it.
+
+    Args:
+        hidden: ``(H, W)`` Boolean, ``True`` for a pixel that is left out.
+        residual: ``(H, W)`` data minus sky, in units of the noise.
+
+    Returns:
+        ``(H, W)`` Boolean, ``True`` for a pixel that is left out and has bright light on both
+        sides along its row.
+    """
+    found = torch.zeros_like(hidden)
+    rows = torch.nonzero(hidden.any(1))[:, 0]
+    if not len(rows):
+        return found
+    gone, light = hidden[rows], F.pad(residual[rows], (1, 1))
+    place = torch.arange(1, hidden.shape[1] + 1, device=hidden.device).expand_as(gone)
+    before = torch.where(gone, 0, place).cummax(1).values
+    after = (
+        torch.where(gone, hidden.shape[1] + 1, place).flip(1).cummin(1).values.flip(1)
+    )
+    beside = torch.minimum(light.gather(1, before), light.gather(1, after))
+    found[rows] = gone & (beside > _HIDDEN)
+    return found
+
+
 def dead_pixels(residual: Tensor, good: Tensor) -> Tensor:
     """Pixels, and blocks of them, that are far darker than all around them.
 
@@ -158,12 +186,15 @@ class Column:
         first: first row.
         last: last row plus one.
         level: the offset in units of the noise of the sky.
+        flagged: whether its pixels are left out. The others are good once the offset is
+            taken into account.
     """
 
     x: int
     first: int
     last: int
     level: float
+    flagged: bool = True
 
 
 def bad_columns(
@@ -197,32 +228,36 @@ def bad_columns(
     root = torch.where(count > size / 4, count.clamp_min(1).sqrt(), 0.0)
     score = excess * root
     noise = (MAD_TO_SIGMA * score[:, ::3].abs().median()).clamp_min(1.0)
-    score = score / noise
     # The columns two to six away on one side, and those on the other: where the light has a
     # step, a column stands off only one of them.
     medians = wide.unfold(1, _BESIDE - 1, 1).median(2).values
-    left, right = medians[:, :width], medians[:, _BESIDE + 2 :][:, :width]
+    sides = torch.stack((medians[:, :width], medians[:, _BESIDE + 2 :][:, :width]))
     three = wide[:, _BESIDE - 1 : _BESIDE + 1 + width].unfold(1, 3, 1)
-    three = three * (root / noise)[..., None]
+    # Bright columns first, then dark ones: ``(2, S, X)``.
+    sign = score.new_tensor([1.0, -1.0])[:, None, None]
+    unit = sign * (root / noise)
+    three = three * unit[..., None]
+    one = (score / noise * sign).clamp(-3, 6)
+    typical = one.median(1, keepdim=True).values.clamp(1.2, 4.0)
+    ratio = (one * typical - typical**2 / 2).clamp(-_VOTE, _VOTE)
+    low, high = (sides[:, None] * unit).aminmax(dim=0)
+    sharp = narrower_than_stars(three, low, fwhm)
+    sure = (three[..., 1] - high).clamp(max=6) * typical - typical**2 / 2
+    counted = torch.where(sharp, ratio.maximum(sure.clamp(max=_SURE)), ratio)
+    runs = torch.stack(best_run(torch.cat((ratio, counted)))).cpu()
+    table = torch.stack((counted, one, sharp, excess.expand_as(one))).cpu()
     flagged = torch.zeros_like(votes, dtype=torch.bool)
+    pattern = MAD_TO_SIGMA * float(table[3, 0].median(0).values.abs().median())
+    limit = max(FLAGGED, _PATTERN * pattern)
     found = []
-    excess = excess.cpu()
-    for sign in (1.0, -1.0):
-        one = (score * sign).clamp(-3, 6)
-        typical = one.median(0).values.clamp(1.2, 4.0)
-        ratio = (one * typical - typical**2 / 2).clamp(-_VOTE, _VOTE)
-        runs = _runs(ratio)
-        low, high = torch.stack((left, right)).mul(sign * root / noise).aminmax(dim=0)
-        sharp = narrower_than_stars(three * sign, low, fwhm)
-        clear = (three[..., 1] * sign - high).clamp(max=6)
-        sure = (clear * typical - typical**2 / 2).clamp(max=_SURE)
-        ratio = torch.where(sharp, torch.maximum(ratio, sure), ratio)
-        runs += _sharp_runs(ratio, one, sharp)
+    for n in range(2):
         known: dict[int, Column] = {}
-        for x, a, b in runs:
-            level = float(excess[a:b, x].median())
-            column = Column(x, a * size, rows if b == segments else b * size, level)
-            strong, before = abs(level) > FLAGGED, known.get(x)
+        for x, a, b in _long(runs[:, n]) + _sharp(runs[:, 2 + n], *table[:3, n]):
+            level = float(table[3, n, a:b, x].median())
+            strong, before = abs(level) > limit, known.get(x)
+            column = Column(
+                x, a * size, rows if b == segments else b * size, level, strong
+            )
             if before is not None and not (strong and _adds(column, before)):
                 continue
             known[x] = column
@@ -235,40 +270,38 @@ def bad_columns(
 def _adds(column: Column, before: Column) -> bool:
     """Whether it has rows that the one before does not flag."""
     inside = before.first <= column.first and column.last <= before.last
-    return not (inside and abs(before.level) > FLAGGED)
+    return not (inside and before.flagged)
 
 
-def _runs(ratio: Tensor) -> list[tuple[int, int, int]]:
-    """Every column whose best interval has a large enough sum: the column, the first segment
-    of that interval, and its last one plus one."""
-    best, first, last = (q.cpu() for q in _best_run(ratio))
-    columns = torch.nonzero(best > _COLUMN_SCORE)[:, 0].tolist()
-    return [(x, int(first[x]), int(last[x])) for x in columns]
+def best_run(ratio: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    """The interval of every column of ``(N, S, X)`` with the largest sum: that sum, its first
+    row, and its last row plus one."""
+    total = F.pad(ratio.cumsum(1), (0, 0, 1, 0))
+    lowest = total.cummin(1)
+    best, last = (total - lowest.values).max(1)
+    return best, lowest.indices.gather(1, last[:, None])[:, 0], last
 
 
-def _sharp_runs(
-    ratio: Tensor, score: Tensor, sharp: Tensor
+def _long(runs: Tensor) -> list[tuple[int, int, int]]:
+    """Every column whose best run has a large enough sum: the column, the first segment of
+    that run, and its last one plus one."""
+    columns = torch.nonzero(runs[0] > _COLUMN_SCORE)[:, 0].tolist()
+    return [(x, int(runs[1, x]), int(runs[2, x])) for x in columns]
+
+
+def _sharp(
+    runs: Tensor, ratio: Tensor, score: Tensor, sharp: Tensor
 ) -> list[tuple[int, int, int]]:
     """The same where segments that are sharper than the stars count more. Each run is cut to
     its light, which must be sharp for the most part and enough on its own."""
-    ratio, score, sharp = ratio.cpu(), score.cpu(), sharp.cpu()
     found = []
-    for x, a, b in _runs(ratio):
+    for x, a, b in _long(runs):
         first, last = _core(score[a:b, x])
         core = slice(a + first, a + last)
         enough = float(ratio[core, x].sum()) > _COLUMN_SCORE
-        if enough and float(sharp[core, x].float().mean()) > 0.5:
+        if enough and float(sharp[core, x].mean()) > 0.5:
             found.append((x, core.start, core.stop))
     return found
-
-
-def _best_run(ratio: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-    """The interval of every column of ``(S, X)`` with the largest sum: that sum, its first
-    row, and its last row plus one."""
-    total = F.pad(ratio.cumsum(0), (0, 0, 1, 0))
-    lowest = total.cummin(0)
-    best, last = (total - lowest.values).max(0)
-    return best, lowest.indices.gather(0, last[None])[0], last
 
 
 def _core(score: Tensor) -> tuple[int, int]:
@@ -303,35 +336,21 @@ def row_offsets(
         ``(A, H)`` Boolean, ``True`` for bad rows, and ``(A, H)`` offsets in units of the
         noise, or ``None`` if there are none to speak of.
     """
-    flagged, shared = zip(
-        *(_rows(residual[:, a:b], weight[:, a:b]) for a, b in amplifiers), strict=True
+    level = torch.stack(
+        [_part_levels(residual[:, a:b], weight[:, a:b]) for a, b in amplifiers]
     )
-    offsets = torch.stack(shared)
-    return torch.stack(flagged), offsets if float(offsets.std()) > _WORTH else None
-
-
-def _rows(residual: Tensor, weight: Tensor) -> tuple[Tensor, Tensor]:
-    rows, width = residual.shape[0], residual.shape[1] // _PARTS
-    values = residual[:, : width * _PARTS].reshape(rows, _PARTS, width)
-    used = weight[:, : width * _PARTS].reshape(rows, _PARTS, width)
-    count = used.sum(2)
-    total = (values.clamp(-_QUIET, _QUIET) * used).sum(2)
-    quiet = ((values.abs() < _QUIET) * used).sum(2)
-    level = total / torch.maximum(quiet, 0.25 * count)
-    level = torch.where(count > 0.25 * width, level, torch.nan)
-    middle = level.nanmedian(1).values
-    padded = F.pad(middle[None, None], (_RUNNING // 2,) * 2, value=torch.nan)[0, 0]
-    level = level - padded.unfold(0, _RUNNING, 1).nanmedian(1).values[:, None]
+    middle = level.nanmedian(2).values
+    padded = F.pad(middle, (_RUNNING // 2,) * 2, value=torch.nan)
+    running = padded.unfold(1, _RUNNING, 1).nanmedian(2).values
+    level = level - running[..., None]
     flagged = _lone_rows(level)
-    halves = (
-        torch.where(flagged, 0.0, torch.nan_to_num(half.nanmean(1))).clamp(-1.0, 1.0)
-        for half in level.chunk(2, 1)
-    )
-    left, right = (torch.fft.rfft(half) for half in halves)
+    halves = torch.stack([half.nanmean(2) for half in level.chunk(2, 2)])
+    halves = torch.where(flagged, 0.0, torch.nan_to_num(halves)).clamp(-1.0, 1.0)
+    left, right = torch.fft.rfft(halves)
 
     def band(power: Tensor) -> Tensor:
-        padded = F.pad(power[None, None], (_BAND // 2,) * 2, mode="reflect")
-        return F.avg_pool1d(padded, _BAND, 1)[0, 0]
+        padded = F.pad(power[:, None], (_BAND // 2,) * 2, mode="reflect")
+        return F.avg_pool1d(padded, _BAND, 1)[:, 0]
 
     power = (left.abs() ** 2 + right.abs() ** 2) / 2
     common = left.real * right.real + left.imag * right.imag
@@ -340,23 +359,47 @@ def _rows(residual: Tensor, weight: Tensor) -> tuple[Tensor, Tensor]:
     chance = 2 / math.sqrt(_BAND)
     common = ((common - chance) / (1 - chance)).clamp(0, 1)
     # Where one half holds a share c of signal, the mean of both holds 2 c / (1 + c).
-    return flagged, torch.fft.irfft((left + right) * common / (1 + common), n=rows)
+    both = (left + right) * common / (1 + common)
+    offsets = torch.fft.irfft(both, n=level.shape[1])
+    return flagged, offsets if float(offsets.std()) > _WORTH else None
+
+
+def _part_levels(residual: Tensor, weight: Tensor) -> Tensor:
+    """Level of every part of every row of an amplifier, ``(H, P)``, NaN for one with too
+    few pixels."""
+    rows, width = residual.shape[0], residual.shape[1] // _PARTS
+    values = residual[:, : width * _PARTS].reshape(rows, _PARTS, width)
+    used = weight[:, : width * _PARTS].reshape(rows, _PARTS, width)
+    count = used.sum(2)
+    total = (values.clamp(-_QUIET, _QUIET) * used).sum(2)
+    quiet = ((values.abs() < _QUIET) * used).sum(2)
+    level = total / torch.maximum(quiet, 0.25 * count)
+    return torch.where(count > 0.25 * width, level, torch.nan)
 
 
 def _lone_rows(level: Tensor) -> Tensor:
     """Rows of which all parts but one stand off the rows around them by the same sign. The
-    sides of a bad row are sharp, and those of light never are."""
-    rows = level.shape[0]
-    wide = F.pad(level.T, (8, 8), value=torch.nan).T
+    sides of a bad row are sharp, and those of light never are.
+
+    Args:
+        level: ``(A, H, P)`` of every part of every row, minus its running median.
+
+    Returns:
+        ``(A, H)`` Boolean.
+    """
+    rows = level.shape[1]
+    wide = F.pad(level, (0, 0, 8, 8), value=torch.nan)
     around = torch.stack(
-        [wide[8 + o : 8 + o + rows] for o in (*range(-8, -3), *range(4, 9))]
+        [wide[:, 8 + o : 8 + o + rows] for o in (*range(-8, -3), *range(4, 9))]
     )
     excess = level - around.nanmedian(0).values
-    ranked = torch.nan_to_num(excess).sort(1).values
-    limit = max(FLAGGED, 6 * float(excess.abs().nanmedian()))
-    off = (ranked[:, 1] > limit) | (ranked[:, -2] < -limit)
-    size = F.pad(torch.nan_to_num(excess.nanmedian(1).values).abs(), (3, 3))
-    return off & (size[3:-3] > 4 * torch.maximum(size[:-6], size[6:]))
+    ranked = torch.nan_to_num(excess).sort(2).values
+    limit = 6 * excess.abs().flatten(1).nanmedian(1, keepdim=True).values
+    limit = torch.nan_to_num(limit).clamp_min(FLAGGED)
+    off = (ranked[..., 1] > limit) | (ranked[..., -2] < -limit)
+    size = F.pad(torch.nan_to_num(excess.nanmedian(2).values).abs(), (3, 3))
+    beside = torch.maximum(size[:, :-6], size[:, 6:])
+    return off & (size[:, 3:-3] > 4 * beside)
 
 
 # ------------------------------------------------------------------ stars
@@ -378,43 +421,50 @@ def star_width(residual: Tensor, electrons: float = math.inf) -> float | None:
         The width, or ``None`` if there are too few stars to tell.
     """
     rows, columns = residual.shape
-    middle = residual[2:-2, 2:-2]
+    middle, values = residual[2:-2, 2:-2], residual.reshape(-1)
     y, x = torch.nonzero((middle > _FAINTEST) & (middle < _BRIGHTEST), as_tuple=True)
+    place = (y + 2) * columns + x + 2
+    steps = torch.tensor([0, 1, -1, columns, -columns], device=place.device)
+    near = values[place[:, None] + steps]
+    peak = (near[:, :1] >= near).all(1)
+    place, near = place[peak], near[peak]
+    if len(place) > _PEAKS:
+        some = torch.linspace(0, len(place) - 1, _PEAKS, device=place.device).long()
+        place, near = place[some], near[some]
+    # What follows are many small steps on few numbers, so they are taken on the CPU.
+    place = place.cpu()
+    top, right, left, below, above = near.cpu().T
     flat = (FWHM / _WIDEST) ** 2  # curvature of the widest star
-
-    def light(dy: Tensor | int, dx: Tensor | int) -> Tensor:
-        at = (y + 2 + dy).clamp(0, rows - 1), (x + 2 + dx).clamp(0, columns - 1)
-        return residual[at]
-
-    top = light(0, 0)
-    peak = torch.ones_like(top, dtype=torch.bool)
-    for dy, dx in ((0, 1), (1, 0), (0, -1), (-1, 0)):
-        peak &= top >= light(dy, dx)
-    y, x, top = y[peak], x[peak], top[peak]
-    if len(y) > _PEAKS:
-        some = torch.linspace(0, len(y) - 1, _PEAKS, device=y.device).long()
-        y, x, top = y[some], x[some], top[some]
 
     def noise(q: Tensor) -> Tensor:
         """Variance of the log of the light."""
         return (1 + q / electrons) / q**2
 
-    def curvature(*sides: tuple[int, int]) -> tuple[Tensor, Tensor]:
+    def curvature(one: Tensor, other: Tensor) -> tuple[Tensor, Tensor]:
         """Of the log of the light at the peak, and its relative variance."""
-        one, other = (light(*side).clamp_min(0.5) for side in sides)
+        one, other = one.clamp_min(0.5), other.clamp_min(0.5)
         falls = (2 * top.log() - one.log() - other.log()).clamp_min(flat)
         return falls, (4 * noise(top) + noise(one) + noise(other)) / falls**2
 
-    across, one = curvature((0, 1), (0, -1))
-    along, other = curvature((1, 0), (-1, 0))
+    across, one = curvature(right, left)
+    along, other = curvature(below, above)
     width = FWHM / (across * along) ** 0.25
     error = (one + other).sqrt() / 4
     away = (1.5 * width).round().long().clamp_min(2)
-    around = [light(away, 0), light(-away, 0), light(0, away), light(0, -away)]
-    star = torch.stack(around).sort(0).values[1:3].mean(0) < _ENDS * top
+    y, x = place // columns, place % columns
+    around = torch.stack(
+        [
+            (y + away).clamp_max(rows - 1) * columns + x,
+            (y - away).clamp_min(0) * columns + x,
+            y * columns + (x + away).clamp_max(columns - 1),
+            y * columns + (x - away).clamp_min(0),
+        ]
+    )
+    around = values[around.to(values.device)].cpu()
+    star = around.sort(0).values[1:3].mean(0) < _ENDS * top
     star &= (across / along).log().abs() < 2 * _ROUND
     star &= (error < _CERTAIN) & (across > flat) & (along > flat)
-    width, error = width[star].cpu(), error[star].cpu()
+    width, error = width[star], error[star]
     # How many peaks agree on each width. One with a large error counts for less.
     grid = torch.arange(0.0, math.log(_WIDEST), 0.01)
     blur = (error**2 + _SPREAD**2).sqrt()
@@ -446,22 +496,25 @@ def narrower_than_stars(three: Tensor, level: Tensor, fwhm: float) -> Tensor:
     return 2 * top - before - after > most + 2 * math.sqrt(6)
 
 
-def sharper_than_stars(residual: Tensor, hits: Tensor, fwhm: float) -> Tensor:
+def sharper_than_stars(
+    residual: Tensor, hits: Tensor, good: Tensor, fwhm: float
+) -> Tensor:
     """The hits that no star could make.
 
     The brightest pixel of a hit must fall off faster than a star of three quarters of the
     width would, in at least one direction and with one standard deviation of noise allowed
-    for. Light that came through the air and the telescope cannot do that.
+    for. Light that came through the air and the telescope cannot do that. A direction tells
+    nothing where it leaves the image or meets a bad pixel, for a star may be cut there.
 
     Args:
         residual: ``(H, W)`` data minus sky, in units of the noise.
         hits: ``(H, W)`` Boolean.
+        good: ``(H, W)`` Boolean, ``True`` for the values to use.
         fwhm: width of the stars in pixels.
 
     Returns:
         ``(H, W)`` Boolean, the hits that stay.
     """
-    rows, columns = residual.shape
     y, x = torch.nonzero(hits, as_tuple=True)
     count = len(y)
     if not count:
@@ -470,26 +523,30 @@ def sharper_than_stars(residual: Tensor, hits: Tensor, fwhm: float) -> Tensor:
     number = torch.arange(count, device=residual.device)
     rank = torch.empty_like(number)
     rank[value.argsort(stable=True)] = number
-    place = torch.full((rows + 2, columns + 2), -1, device=residual.device)
-    place[y + 1, x + 1] = number
-    near = [place[y + 1 + a, x + 1 + b] for a in (-1, 0, 1) for b in (-1, 0, 1)]
-    beside = torch.stack(near)
+    # On an image with a margin of one pixel.
+    padded = F.pad(residual, (1, 1, 1, 1)) + 1  # one standard deviation of noise
+    columns = padded.shape[1]
+    place = (y + 1) * columns + x + 1
+    around = torch.tensor(
+        [columns * a + b for a in (-1, 0, 1) for b in (-1, 0, 1)], device=place.device
+    )
+    around = place + around[:, None]
+    numbers = torch.full((padded.numel(),), -1, device=residual.device)
+    numbers[place] = number
+    beside = numbers[around]
     best = torch.where(beside >= 0, rank[beside], -1).argmax(0, keepdim=True)
     up = beside.gather(0, best)[0]
     for _ in range(7):  # every pixel climbs to the peak of its hit
         up = up[up]
-    padded = F.pad(residual, (1, 1, 1, 1)) + 1  # one standard deviation of noise
-
-    def log(dy: int, dx: int) -> Tensor:
-        return padded[y + 1 + dy, x + 1 + dx].clamp_min(0.5).log()
-
+    light = padded.reshape(-1)[around].clamp_min(0.5).log()
     top = value.clamp_min(1.0).log()
-    falls = [
-        (2 * top - log(dy, dx) - log(-dy, -dx)) / (dy * dy + dx * dx)
-        for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1))
-    ]
+    # The last four neighbours, and those on the opposite side of the pixel.
+    after, before = light[5:], light[:4].flip(0)
+    away = light.new_tensor([1.0, 2.0, 1.0, 2.0])[:, None]  # distances squared
+    known = F.pad(good, (1, 1, 1, 1)).reshape(-1)[around]
+    falls = (2 * top - after - before) / away * (known[5:] & known[:4].flip(0))
     star = 8 * math.log(2) / (0.75 * fwhm) ** 2
-    sharp = (torch.stack(falls).amax(0) > star) | (value <= 0)
+    sharp = (falls.amax(0) > star) | (value <= 0)
     kept = torch.zeros_like(hits)
     kept[y, x] = sharp[up]
     return kept

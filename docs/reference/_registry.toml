@@ -296,13 +296,6 @@ related = ["models/likelihoods.md"]
 intro = "A continuous sky sampled at caller-supplied source nodes and transported by an explicit quadrature and calibration into detector pixels, with fixed Gaussian evidence."
 
 [[namespace]]
-name = "torchsky.map.exposure_fit"
-slug = "map-exposure-fit"
-tier = "experimental"
-related = ["models/exposure_fit.md"]
-intro = "Item-sky fit to individual exposures of several instruments: load_exposures, fit_sky, SkyFit, predict_exposure, the sky product with its standard deviation (SkyFit.product, SkyProduct, ProductSolver) and its check on two halves of the exposures (split_halves, half_difference) and the response readers (catalogues are not available yet)."
-
-[[namespace]]
 name = "torchsky.scene"
 slug = "scene"
 tier = "experimental"
@@ -409,29 +402,64 @@ related = ["models/encoders.md"]
 name = "torchsky.experimental"
 slug = "experimental"
 tier = "experimental"
-related = ["models/exposure_fit.md"]
+related = ["models/records.md"]
 intro = "Work under test, outside the stable API. Names may change or disappear without a deprecation period; a module is promoted once it has been tested on real data."
+
+[[module]]
+name = "torchsky.experimental.crowded"
+slug = "experimental-crowded"
+tier = "experimental"
+related = ["models/measure-psf.md"]
+intro = "The blur of a crowded field and all of its stars, measured in turn: the faint neighbours that a list lacks are found and taken off, and the blur is measured again without their light."
 
 [[module]]
 name = "torchsky.experimental.defects"
 slug = "experimental-defects"
 tier = "experimental"
 related = ["models/find-defects.md", "models/records.md"]
-intro = "What is wrong with the pixels of a single exposure: cosmic rays, trails of satellites and aircraft, bad columns, dead pixels and full wells, as quality bits, log odds, and the light that trails add with its variance. The image is never changed."
+intro = "What is wrong with the pixels of a single exposure: cosmic rays, trails of satellites and aircraft, bad columns, dead pixels, full wells, crosstalk and ghosts, as quality bits, log odds, and the light that trails, crosstalk and ghosts add with its variance. The image is never changed."
 
 [[module]]
-name = "torchsky.experimental.exposure_fit"
-slug = "experimental-exposure-fit"
+name = "torchsky.experimental.forward"
+slug = "experimental-forward"
 tier = "experimental"
-related = ["models/exposure_fit.md"]
-intro = "Exposure-fit experiments under test on real data: cross-instrument response fits, kernels started from point sources, item compression, and response summaries."
+related = ["models/sky-instrument-noise.md", "models/fields.md", "models/likelihoods.md"]
+intro = "Sky, instrument and noise as three parts that can each be known or learned: a camera with a blur that changes over place and colour, a detector that need not be linear, a noise whose size is learned, and the misfit that joins them."
+
+[[module]]
+name = "torchsky.experimental.galaxies"
+slug = "experimental-galaxies"
+tier = "experimental"
+related = ["models/records.md"]
+intro = "Galaxies fitted to a record of exposures: the place and the Sersic profile of each source and all its light in every band, solved together with its neighbours and the level of the sky, each with its error."
 
 [[module]]
 name = "torchsky.experimental.learned"
 slug = "experimental-learned"
 tier = "experimental"
 related = ["models/learned-prior.md", "models/records.md"]
-intro = "A prior on the sky that two small networks learned from public exposures: it turns a record of any telescope, pixel size and depth into the sky of every filter with its variance, and predicts filters that have no exposures."
+intro = "A prior on the sky that three small networks learned from public exposures: it turns a record of any telescope, pixel size and depth into the sky of every filter with its variance and the errors that cells share, and predicts filters that have no exposures."
+
+[[module]]
+name = "torchsky.experimental.matched"
+slug = "experimental-matched"
+tier = "experimental"
+related = ["models/records.md"]
+intro = "The flux of a point or trailed source at any place of a detector, its error, shape diagnostics, and multi-exposure flux trends, from sums over the native pixels with masks and a blur that varies over the detector. Other exposures are read at the same places of the sky, without resampling."
+
+[[module]]
+name = "torchsky.experimental.optics"
+slug = "experimental-optics"
+tier = "experimental"
+related = ["models/measure-psf.md"]
+intro = "The blur that the mirror of a telescope in space makes, fitted to a few stars: the start of a measured blur, which also tells how much light lies in its faint wings."
+
+[[module]]
+name = "torchsky.experimental.orbits"
+slug = "experimental-orbits"
+tier = "experimental"
+related = ["coordinates/observed-place.md"]
+intro = "Two-body orbits of any energy, bound or not, with gradients: the state of a body at another time, where an observer on the ground or in space sees it and how fast it moves on the sky, light travel time included, and the orbit in the tangent-plane numbers of Bernstein and Khushalani."
 
 [[module]]
 name = "torchsky.experimental.psf"
@@ -439,6 +467,13 @@ slug = "experimental-psf"
 tier = "experimental"
 related = ["models/measure-psf.md", "models/records.md", "models/psf-conventions.md"]
 intro = "The blur of an instrument, measured from the stars on its exposures: finer than the pixels, changing over the detector where the stars show it, with its error at stars left out of the fit, and ready for a record."
+
+[[module]]
+name = "torchsky.experimental.ramps"
+slug = "experimental-ramps"
+tier = "experimental"
+related = ["models/find-jumps.md", "models/find-defects.md"]
+intro = "Ramps of detectors that are read many times without a reset, as those of JWST: which steps between the reads hold a cosmic ray, and the rate of each pixel from the clean ones, with its variance."
 
 [[module]]
 name = "torchsky.experimental.record"
@@ -455,11 +490,39 @@ related = ["models/psf-conventions.md"]
 intro = "Gaussian and point items rendered through a tabulated PSF with shape modes onto detector pixels: exact flux at every sub-pixel position, an exact adjoint, closed-form centre and covariance gradients, tiling, and kernel learning."
 
 [[module]]
-name = "torchsky.experimental.scene_fit"
-slug = "experimental-scene-fit"
+name = "torchsky.experimental.sequence"
+slug = "experimental-sequence"
 tier = "experimental"
-related = ["models/scenes.md", "models/psf-conventions.md"]
-intro = "One sky of points and Gaussians, with proper motions and fluxes per band, fitted to exposures that each have their own projection, PSF and noise law: non-negative fluxes with profiled pedestals, the exact sparse Fisher matrix, slides of positions, motions and shapes, PSF kernel learning, and catalogue-free births and removals by likelihood ratio."
+related = ["models/measure-psf.md"]
+intro = "Planets beside a star whose blur changes from frame to frame: both fitted at once, so the star's changes take none of the planets' light."
+
+[[module]]
+name = "torchsky.experimental.shapes"
+slug = "experimental-shapes"
+tier = "experimental"
+related = ["models/records.md"]
+intro = "How the light of a source is spread on the sky, as a sum of Gaussians: a point, a Sersic profile of any index from 1/2 to 8, or several of them. A blur, a turn and a stretch act on such a sum exactly."
+
+[[module]]
+name = "torchsky.experimental.telescopes"
+slug = "experimental-telescopes"
+tier = "experimental"
+related = ["models/records.md", "models/learned-prior.md"]
+intro = "The calibrated exposures of any telescope, opened by one function that follows a table with one entry for each instrument: the same unit, noise, frame and flags whatever the archive. It has JWST NIRCam, Hubble ACS and WFC3, Euclid, WISE, GALEX, XMM-Newton and ZTF, with the public tables of their blur, and takes entries of your own."
+
+[[module]]
+name = "torchsky.experimental.tiles"
+slug = "experimental-tiles"
+tier = "experimental"
+related = ["models/records.md", "sphere/healpix.md"]
+intro = "The sky in tiles: a flat target with a margin for every pixel of a HEALPix grid, the tile that owns a position, and the tiles that some images see, so that the sky of a survey can be made in parts that join without gaps or doubles."
+
+[[module]]
+name = "torchsky.experimental.trailed"
+slug = "experimental-trailed"
+tier = "experimental"
+related = ["models/records.md", "models/psf-conventions.md"]
+intro = "Point sources that move during an exposure: their light drawn along a line through a tabulated PSF that varies over the detector, with exact flux, an exact adjoint and gradients in place, length and direction."
 
 [[namespace]]
 name = "torchsky.filter_profiles"
@@ -473,13 +536,6 @@ name = "torchsky.transforms"
 slug = "transforms"
 tier = "core"
 related = ["models/encoders.md"]
-
-[[namespace]]
-name = "torchsky.instrument"
-slug = "instrument"
-tier = "experimental"
-related = ["models/exposure_fit.md"]
-intro = "Instrument facts: data-quality bit tables, NIRCam band metadata, and the descriptions used to load and fit exposures."
 
 [[namespace]]
 name = "torchsky.quality"

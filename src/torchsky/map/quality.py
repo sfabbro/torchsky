@@ -40,8 +40,8 @@ class DQPolicy:
       the default.
 
     Bits are read as an unsigned bit field whatever the integer dtype of the DQ
-    plane (see :meth:`_coerce`). Instrument bit tables live in
-    :mod:`torchsky.instrument`.
+    plane (see :meth:`_coerce`). What a bit means is for the archive of the
+    exposure to say.
     """
 
     reject_bits: int | None = None
