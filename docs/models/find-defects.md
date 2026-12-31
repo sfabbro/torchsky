@@ -752,10 +752,10 @@ simulated ones.
 
 The second one went on from there with 1 139 windows of 512 × 512 pixels from real exposures:
 257 detectors of MegaCam, 107 of OmegaCAM, 105 images out of the 210 of Las Cumbres, 16 of
-ZTF, and 12 of FORS2 and VIMOS on which hits of their own dark frames were laid. On the others
-the first network said what is a hit beyond doubt, and what is in doubt did not count. Then
-these hits were dimmed, or got up to four times the noise. So it learned from hits that are
-hard to see, but whose truth is known.
+ZTF, and 12 of FORS2 and VIMOS. The first network said what is a hit beyond doubt, and what is
+in doubt did not count. Then these hits were dimmed, or got up to four times the noise, and
+hits of the first one's dark frames were laid on as well. So it learned from hits that are hard
+to see, but whose truth is known. The dark frames of FORS2 and VIMOS were used for tests alone.
 
 No exposure that is used under [Accuracy](#accuracy) for cosmic rays is among all these.
 

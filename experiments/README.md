@@ -10,6 +10,11 @@ promoted from there (see `src/torchsky/experimental/__init__.py`).
 How these approaches relate to those in torchsky, and to the goal of a learned, possibly
 non-linear instrument, is in `docs/models/sky-instrument-noise.md`.
 
+## `defects`
+
+Where the work on `torchsky.experimental.defects` stands and what comes next (`HANDOFF.md`), and the scripts that
+check the cosmic rays of MegaCam dark frames from which its network learned.
+
 ## `onesky_v7`
 
 One sky fitted to many exposures and instruments, with learned rest-frame
